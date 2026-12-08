@@ -40,6 +40,10 @@ def test_desktop_startup_checkpoints_cover_recovery_boundaries() -> None:
         "protection_reconciliation_completed",
         "warrior_lifecycle_restore_started",
         "warrior_lifecycle_restore_completed",
+        "optional_research_created",
+        "memory_observability_created",
+        "symbol_intelligence_bundle_created",
+        "desktop_runtime_finalized",
     )
     assert all(phases.count(label) == 1 for label in required)
     # AST traversal preserves the relative order of the calls in this
