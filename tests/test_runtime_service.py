@@ -323,3 +323,33 @@ def test_stop_signals_worker_before_blocked_shutdown_observer() -> None:
     assert not stop_thread.is_alive()
     assert service.wait(timeout_seconds=2)
     assert service.status is RuntimeServiceStatus.STOPPED
+
+
+def test_stop_signal_not_blocked_by_driver_factory_lock() -> None:
+    """A startup factory holding the lifecycle lock cannot hide cancellation."""
+    factory_entered = Event()
+    release_factory = Event()
+
+    def slow_factory():
+        factory_entered.set()
+        assert release_factory.wait(timeout=2)
+        return SimulatedPaperRuntimeDriver(interval_seconds=0.005)
+
+    service = RuntimeService(OperationsBus(), slow_factory)
+    start_thread = Thread(target=service.start, name="synthetic-start")
+    stop_thread = Thread(target=service.stop, name="synthetic-stop")
+    try:
+        start_thread.start()
+        assert factory_entered.wait(timeout=1)
+        stop_thread.start()
+        wait_until(lambda: service._stop_event.is_set(), timeout_seconds=1)
+    finally:
+        release_factory.set()
+        start_thread.join(timeout=2)
+        stop_thread.join(timeout=2)
+        service.stop()
+        service.wait(timeout_seconds=2)
+
+    assert not start_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert service.status is RuntimeServiceStatus.STOPPED
