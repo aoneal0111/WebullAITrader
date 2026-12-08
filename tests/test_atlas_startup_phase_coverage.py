@@ -17,7 +17,7 @@ def test_desktop_startup_checkpoints_cover_recovery_boundaries() -> None:
     tree = ast.parse(source)
     phases = [
         call.args[1].value
-        for call in ast.walk(tree)
+        for call in sorted(ast.walk(tree), key=lambda node: node.lineno if hasattr(node, "lineno") else -1)
         if isinstance(call, ast.Call)
         and isinstance(call.func, ast.Name)
         and call.func.id == "_composition_startup_phase"
@@ -46,7 +46,7 @@ def test_desktop_startup_checkpoints_cover_recovery_boundaries() -> None:
         "desktop_runtime_finalized",
     )
     assert all(phases.count(label) == 1 for label in required)
-    # AST traversal preserves the relative order of the calls in this
-    # straight-line function. Fail if any recovery boundaries are inverted.
+    # AST nodes are explicitly sorted by source line before checking order.
+    # Fail if any recovery boundaries are inverted.
     indices = [phases.index(label) for label in required]
     assert indices == sorted(indices)
