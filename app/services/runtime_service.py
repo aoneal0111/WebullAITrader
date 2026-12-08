@@ -185,9 +185,11 @@ class RuntimeService:
             # sinks and OperationsBus subscribers are not trusted to return
             # promptly during a stalled startup or shutdown. Do not defer the
             # stop signal until after those observers run.
+            stop_event_was_set = self._stop_event.is_set()
             self._stop_event.set()
 
             self._record_shutdown_request(
+                stop_event_already_set=stop_event_was_set,
                 origin=origin,
                 reason=shutdown_reason,
                 component=initiating_component,
@@ -380,13 +382,17 @@ class RuntimeService:
         failure_present: bool,
         operator_initiated: bool,
         exception_class: str | None = None,
+        stop_event_already_set: bool | None = None,
     ) -> None:
         self._safe_diagnostic_call(
             "record_shutdown_request",
             origin=origin,
             reason=reason,
             component=component,
-            stop_event_already_set=self._stop_event.is_set(),
+            stop_event_already_set=(
+                self._stop_event.is_set()
+                if stop_event_already_set is None else stop_event_already_set
+            ),
             failure_present=failure_present,
             operator_initiated=operator_initiated,
             runtime_session_id=self._runtime_session_id,
