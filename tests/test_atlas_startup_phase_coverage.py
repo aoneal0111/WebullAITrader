@@ -39,6 +39,8 @@ def test_desktop_startup_checkpoints_cover_recovery_boundaries() -> None:
         "working_buy_quarantine_completed",
         "protection_reconciliation_completed",
         "paper_strategy_wiring_completed",
+        "taxonomy_recovery_started",
+        "taxonomy_recovery_completed",
         "warrior_sidecar_construction_started",
         "warrior_sidecar_constructed",
         "warrior_control_bound",
