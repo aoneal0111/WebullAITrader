@@ -594,6 +594,7 @@ def create_desktop_composition(
         optional_research.crypto_catalyst_acquisition_runtime
     )
     crypto_intelligence_runtime = optional_research.crypto_intelligence_runtime
+    _composition_startup_phase(_startup_started, "optional_research_created")
 
     runtime_driver_metrics = RuntimeDriverMetricsSource()
 
@@ -611,6 +612,7 @@ def create_desktop_composition(
         observability_factory=MemoryObservability,
     )
 
+    _composition_startup_phase(_startup_started, "memory_observability_created")
     if warrior_forward_sidecar.enabled or trade_intelligence_observer.enabled:
         market_event_observer = CompositeMarketEventObserver(
             market_event_observer, warrior_forward_sidecar,
@@ -634,6 +636,7 @@ def create_desktop_composition(
         shadow_runtime_factory=shadow_runtime_factory,
         symbol_intelligence_factory=create_symbol_intelligence_composition,
     )
+    _composition_startup_phase(_startup_started, "symbol_intelligence_bundle_created")
     symbol_intelligence = symbol_intelligence_bundle.symbol_intelligence
     symbol_intelligence_activation_state = (
         symbol_intelligence_bundle.activation_state
@@ -654,6 +657,7 @@ def create_desktop_composition(
         symbol_intelligence=symbol_intelligence,
         memory_observability=memory_observability,
     )
+    _composition_startup_phase(_startup_started, "desktop_runtime_finalized")
     if paper_trading_commands is not None:
         trading_service = paper_trading_commands.trading_service
     elif configuration.runtime_mode.value == "PAPER":
