@@ -34,6 +34,32 @@ def test_gui_construction_phase_boundaries_cover_initialization_order() -> None:
     ]
 
 
+def test_widget_build_subphases_are_monotonic_and_complete() -> None:
+    path = Path(__file__).resolve().parents[1] / "app" / "gui" / "main_window.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    window = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                  and node.name == "MainWindow")
+    build = next(node for node in window.body
+                 if isinstance(node, ast.FunctionDef) and node.name == "_build")
+    phases = [
+        (node.lineno, node.args[1].value)
+        for node in ast.walk(build)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_gui_construction_phase"
+        and len(node.args) == 2
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    ]
+    assert [value for _, value in sorted(phases)] == [
+        "build_sidebar_created",
+        "build_asset_navigation_created",
+        "build_dashboard_created",
+        "build_secondary_pages_created",
+        "build_controls_wired",
+    ]
+
+
 def test_gui_construction_logging_cannot_change_startup() -> None:
     path = Path(__file__).resolve().parents[1] / "app" / "gui" / "main_window.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
