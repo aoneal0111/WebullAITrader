@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 import logging
+from time import monotonic
 
 from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QGuiApplication, QResizeEvent
@@ -85,6 +86,7 @@ class MainWindow(QMainWindow):
         asset_modules=None,
     ) -> None:
         super().__init__()
+        _construction_started = monotonic()
         self._asset_modules = asset_modules
         self._selected_asset = AssetType.EQUITY
         self._bus = bus
@@ -114,6 +116,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1024, 640)
         self.resize(1440, 900)
         self._build()
+        _gui_construction_phase(_construction_started, "build_completed")
         self._layout_save_timer = QTimer(self)
         self._layout_save_timer.setSingleShot(True)
         self._layout_save_timer.setInterval(250)
@@ -133,18 +136,24 @@ class MainWindow(QMainWindow):
                 self._schedule_layout_save
             )
         self._restore_layout()
+        _gui_construction_phase(_construction_started, "layout_restored")
         self._build_presentation()
+        _gui_construction_phase(_construction_started, "presentation_created")
         self.setStyleSheet(application_stylesheet())
+        _gui_construction_phase(_construction_started, "stylesheet_applied")
         self._render_state(state_store.snapshot())
+        _gui_construction_phase(_construction_started, "initial_state_rendered")
         self._warrior_refresh_timer = QTimer(self)
         self._warrior_refresh_timer.setInterval(1000)
         self._warrior_refresh_timer.timeout.connect(self._refresh_warrior_paper)
         self._warrior_refresh_timer.start()
         self._refresh_warrior_paper()
+        _gui_construction_phase(_construction_started, "initial_warrior_rendered")
         if replay_workspace is not None:
             self._wire_replay_workspace(replay_workspace)
             self._render_replay_state(replay_workspace.state)
         self.sidebar.buttons["Dashboard"].setFocus()
+        _gui_construction_phase(_construction_started, "construction_completed")
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         # Recover workspace width on common laptop displays while retaining
@@ -746,6 +755,17 @@ class MainWindow(QMainWindow):
         self._state_bridge.close()
         _log_gui_close_phase("accepted")
         event.accept()
+
+
+def _gui_construction_phase(started: float, phase: str) -> None:
+    """Record bounded, payload-free elapsed GUI construction timing."""
+    try:
+        logging.getLogger("atlas.startup").info(
+            "ATLAS_GUI_CONSTRUCTION_PHASE phase=%s elapsed_ms=%d",
+            phase, max(0, round((monotonic() - started) * 1000)),
+        )
+    except Exception:
+        pass
 
 
 def _log_gui_close_phase(phase: str) -> None:
