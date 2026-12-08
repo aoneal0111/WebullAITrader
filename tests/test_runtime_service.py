@@ -1,7 +1,7 @@
 ﻿from __future__ import annotations
 
 from collections.abc import Callable
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 
 import pytest
@@ -13,6 +13,7 @@ from app.operations_core import (
     RuntimePhase,
     RuntimeStarted,
     RuntimeStopped,
+    RuntimeStopping,
 )
 from app.services import (
     RuntimeService,
@@ -278,3 +279,47 @@ def test_runtime_service_validates_stop_reason() -> None:
 def test_simulated_driver_rejects_negative_interval() -> None:
     with pytest.raises(ValueError, match="nonnegative"):
         SimulatedPaperRuntimeDriver(interval_seconds=-1)
+
+
+def test_stop_signals_worker_before_blocked_shutdown_observer() -> None:
+    """A slow OperationsBus subscriber must not delay the stop Event."""
+    worker_started = Event()
+    worker_saw_stop = Event()
+    observer_entered = Event()
+    release_observer = Event()
+
+    class CooperativeDriver:
+        environment = "PAPER"
+        active_model = "synthetic"
+        cycles_completed = 0
+
+        def run(self, *, stop_event, cycle_sink):
+            worker_started.set()
+            if stop_event.wait(timeout=2):
+                worker_saw_stop.set()
+
+    bus = OperationsBus()
+
+    def blocking_shutdown_observer(_event):
+        observer_entered.set()
+        assert release_observer.wait(timeout=2)
+
+    bus.subscribe(RuntimeStopping, blocking_shutdown_observer)
+    service = RuntimeService(bus, CooperativeDriver)
+    assert service.start()
+    assert worker_started.wait(timeout=1)
+
+    stop_thread = Thread(target=service.stop, name="synthetic-stop-request")
+    try:
+        stop_thread.start()
+        assert observer_entered.wait(timeout=1)
+        assert worker_saw_stop.wait(timeout=1), (
+            "runtime cancellation must not wait for shutdown subscribers"
+        )
+    finally:
+        release_observer.set()
+        stop_thread.join(timeout=2)
+
+    assert not stop_thread.is_alive()
+    assert service.wait(timeout_seconds=2)
+    assert service.status is RuntimeServiceStatus.STOPPED
