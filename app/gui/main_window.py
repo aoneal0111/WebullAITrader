@@ -708,8 +708,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.asset_navigation.task is not None:
-            if "asset_task" not in self._close_wait_logged:
-                self._close_wait_logged.add("asset_task")
+            close_wait_logged = getattr(self, "_close_wait_logged", None)
+            if close_wait_logged is not None and "asset_task" not in close_wait_logged:
+                close_wait_logged.add("asset_task")
                 _log_gui_close_phase("waiting_for_asset_task")
             event.ignore()
             QTimer.singleShot(50, self.close)
@@ -718,8 +719,9 @@ class MainWindow(QMainWindow):
         # market-data worker most needs a responsive shutdown path. Request a
         # cooperative stop and poll status through the event loop instead.
         if self._runtime_service.is_active:
-            if "runtime" not in self._close_wait_logged:
-                self._close_wait_logged.add("runtime")
+            close_wait_logged = getattr(self, "_close_wait_logged", None)
+            if close_wait_logged is not None and "runtime" not in close_wait_logged:
+                close_wait_logged.add("runtime")
                 _log_gui_close_phase("waiting_for_runtime")
             if not self._close_requested:
                 self._close_requested = True
