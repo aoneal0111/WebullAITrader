@@ -710,9 +710,7 @@ class MainWindow(QMainWindow):
         if self.asset_navigation.task is not None:
             if "asset_task" not in self._close_wait_logged:
                 self._close_wait_logged.add("asset_task")
-                logging.getLogger("atlas.startup").info(
-                    "ATLAS_GUI_CLOSE phase=waiting_for_asset_task"
-                )
+                _log_gui_close_phase("waiting_for_asset_task")
             event.ignore()
             QTimer.singleShot(50, self.close)
             return
@@ -722,9 +720,7 @@ class MainWindow(QMainWindow):
         if self._runtime_service.is_active:
             if "runtime" not in self._close_wait_logged:
                 self._close_wait_logged.add("runtime")
-                logging.getLogger("atlas.startup").info(
-                    "ATLAS_GUI_CLOSE phase=waiting_for_runtime"
-                )
+                _log_gui_close_phase("waiting_for_runtime")
             if not self._close_requested:
                 self._close_requested = True
                 self._runtime_service.stop(
@@ -746,10 +742,16 @@ class MainWindow(QMainWindow):
             self._replay_state_bridge.close()
         self._save_layout()
         self._state_bridge.close()
-        logging.getLogger("atlas.startup").info(
-            "ATLAS_GUI_CLOSE phase=accepted"
-        )
+        _log_gui_close_phase("accepted")
         event.accept()
+
+
+def _log_gui_close_phase(phase: str) -> None:
+    """Never let diagnostics interfere with the GUI close path."""
+    try:
+        logging.getLogger("atlas.startup").info("ATLAS_GUI_CLOSE phase=%s", phase)
+    except Exception:
+        pass
 
 
 def _application_version() -> str:
