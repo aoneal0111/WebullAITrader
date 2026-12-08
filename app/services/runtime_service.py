@@ -181,6 +181,12 @@ class RuntimeService:
             if self._status is RuntimeServiceStatus.STOPPED:
                 return False
 
+            # First make cancellation visible to the runtime worker. Diagnostic
+            # sinks and OperationsBus subscribers are not trusted to return
+            # promptly during a stalled startup or shutdown. Do not defer the
+            # stop signal until after those observers run.
+            self._stop_event.set()
+
             self._record_shutdown_request(
                 origin=origin,
                 reason=shutdown_reason,
@@ -204,8 +210,6 @@ class RuntimeService:
                     "record_shutdown_stopping",
                     runtime_state=self._status.value,
                 )
-
-            self._stop_event.set()
 
         return True
 
