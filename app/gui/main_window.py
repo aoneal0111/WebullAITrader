@@ -198,6 +198,7 @@ class MainWindow(QMainWindow):
         return source(symbol) if callable(source) else None
 
     def _build(self) -> None:
+        _build_started = monotonic()
         root = QWidget()
         root.setObjectName("appRoot")
         outer = QHBoxLayout(root)
@@ -205,6 +206,7 @@ class MainWindow(QMainWindow):
         outer.setSpacing(0)
         self.sidebar = Sidebar()
         outer.addWidget(self.sidebar)
+        _gui_construction_phase(_build_started, "build_sidebar_created")
 
         content = QWidget()
         content.setObjectName("contentArea")
@@ -213,6 +215,7 @@ class MainWindow(QMainWindow):
         content_layout.setSpacing(0)
         self.asset_navigation = AssetNavigation(self._asset_modules)
         content_layout.addWidget(self.asset_navigation)
+        _gui_construction_phase(_build_started, "build_asset_navigation_created")
         self.asset_surface = QStackedWidget()
         self._asset_pages = {}
         self._market_pages = {}
@@ -230,6 +233,7 @@ class MainWindow(QMainWindow):
             "Version", _application_version()
         )
         self.pages.addWidget(self.dashboard)  # 0
+        _gui_construction_phase(_build_started, "build_dashboard_created")
         self.positions = PositionsPanel()
         self.pages.addWidget(self.positions)  # 1
         self.orders = OrdersPage(
@@ -263,6 +267,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.replay)  # 8
         self.operations = self.dashboard.operator_workspace
         self.pages.addWidget(self.operations)  # 9
+        _gui_construction_phase(_build_started, "build_secondary_pages_created")
         self.asset_surface.addWidget(self.pages)
         content_layout.addWidget(self.asset_surface, 1)
         self.account_totals = QStackedWidget()
@@ -313,6 +318,7 @@ class MainWindow(QMainWindow):
         self.status_label.setVisible(False)
         status.addWidget(self.status_label)
         self.setStatusBar(status)
+        _gui_construction_phase(_build_started, "build_controls_wired")
 
     def _show_menu(self) -> None:
         menu = QMenu(self)
