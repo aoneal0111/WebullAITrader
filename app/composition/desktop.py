@@ -2,7 +2,6 @@ from __future__ import annotations
 from app.asset_modules.paper_profiles import GROK_CONTROL_PROFILES
 
 import logging
-import os
 from time import monotonic
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -38,6 +37,7 @@ from app.strategies.warrior_momentum.quick_scalper_runtime import (
 from app.strategies.warrior_momentum.forward_runtime import management_context_available
 from app.trade_intelligence.taxonomy_paper_bridge import TaxonomyPaperExecutionBridge
 from app.trade_intelligence.decision_intelligence import HistoricalDecisionIntelligence
+from app.trade_intelligence.decision_intelligence.service import configured_historical_decision_intelligence
 from app.trade_intelligence.decision_intelligence.entry_timing import (
     EntryIntelligenceConfig, HistoricalPaperEntryTimingPolicy, PAPER_ONLY,
 )
@@ -98,16 +98,6 @@ def _composition_startup_phase(started: float, phase: str) -> None:
         )
     except Exception:
         pass
-
-
-def _configured_decision_intelligence() -> HistoricalDecisionIntelligence:
-    """Keep the historical journal default unless a diagnostic path is explicit."""
-    journal_override = os.environ.get(
-        "ATLAS_DECISION_INTELLIGENCE_JOURNAL_PATH", ""
-    ).strip()
-    return HistoricalDecisionIntelligence(
-        **({"journal_path": journal_override} if journal_override else {})
-    )
 
 
 def _configured_management_context_source(
@@ -525,7 +515,7 @@ def create_desktop_composition(
 
     taxonomy_execution_bridge = None
     if operational_configuration.environment.value == "PAPER":
-        decision_intelligence_observer = _configured_decision_intelligence()
+        decision_intelligence_observer = configured_historical_decision_intelligence()
         _composition_startup_phase(_startup_started, "taxonomy_recovery_started")
         taxonomy_execution_bridge = TaxonomyPaperExecutionBridge(
             recovery=decision_intelligence_observer.taxonomy_recovery
