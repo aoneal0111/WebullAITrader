@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
+import logging
 
 from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QGuiApplication, QResizeEvent
@@ -100,6 +101,7 @@ class MainWindow(QMainWindow):
         self._settings = settings or QSettings("Atlas", "WebullAITrader")
         self._sidebar_user_compact = False
         self._close_requested = False
+        self._close_wait_logged: set[str] = set()
         self._pending_render_state: ApplicationState | None = None
         self._pending_render_route: int | None = None
         self._render_scheduled = False
@@ -706,6 +708,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.asset_navigation.task is not None:
+            if "asset_task" not in self._close_wait_logged:
+                self._close_wait_logged.add("asset_task")
+                logging.getLogger("atlas.startup").info(
+                    "ATLAS_GUI_CLOSE phase=waiting_for_asset_task"
+                )
             event.ignore()
             QTimer.singleShot(50, self.close)
             return
@@ -713,6 +720,11 @@ class MainWindow(QMainWindow):
         # market-data worker most needs a responsive shutdown path. Request a
         # cooperative stop and poll status through the event loop instead.
         if self._runtime_service.is_active:
+            if "runtime" not in self._close_wait_logged:
+                self._close_wait_logged.add("runtime")
+                logging.getLogger("atlas.startup").info(
+                    "ATLAS_GUI_CLOSE phase=waiting_for_runtime"
+                )
             if not self._close_requested:
                 self._close_requested = True
                 self._runtime_service.stop(
@@ -734,6 +746,9 @@ class MainWindow(QMainWindow):
             self._replay_state_bridge.close()
         self._save_layout()
         self._state_bridge.close()
+        logging.getLogger("atlas.startup").info(
+            "ATLAS_GUI_CLOSE phase=accepted"
+        )
         event.accept()
 
 
