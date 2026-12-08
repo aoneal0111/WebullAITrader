@@ -178,6 +178,7 @@ def create_desktop_composition(
     performance_diagnostics.start_run()
     bus = OperationsBus()
     state_store = ApplicationStateStore(bus)
+    _composition_startup_phase(_startup_started, "state_store_created")
 
     if (placement_runtime is None) != (cancellation_runtime is None):
         raise ValueError(
@@ -206,6 +207,7 @@ def create_desktop_composition(
     intelligence_composition = create_desktop_intelligence_composition(
         operational_configuration=operational_configuration,
     )
+    _composition_startup_phase(_startup_started, "intelligence_composition_created")
     warrior_observability = intelligence_composition.warrior_observability
     warrior_strategy_config = intelligence_composition.warrior_strategy_config
     from app.equity_overhaul.paper_experiment import configured as configured_equity_experiment
@@ -252,6 +254,7 @@ def create_desktop_composition(
         state_store=state_store,
         operational_configuration=operational_configuration,
     )
+    _composition_startup_phase(_startup_started, "projection_composition_created")
     runtime_projections = projection_composition.runtime_projections
     trading_state_sources = projection_composition.trading_state_sources
     paper_campaign_holder = projection_composition.paper_campaign_holder
@@ -264,6 +267,7 @@ def create_desktop_composition(
         chart_request_guard=chart_request_guard,
         runtime_projections=runtime_projections,
     )
+    _composition_startup_phase(_startup_started, "market_services_created")
     shared_rest_market_data = market_services.shared_rest_market_data
     chart_market_data_service = market_services.chart_market_data_service
     execution_quote_source = market_services.execution_quote_source
@@ -414,6 +418,7 @@ def create_desktop_composition(
         # complete.
         _composition_startup_phase(_startup_started, "position_reconciliation_started")
         restored_paper_orders = paper_trading_commands.order_book.history()
+        _composition_startup_phase(_startup_started, "paper_order_history_loaded")
         runtime_projections.position_projection.reconcile_from_paper_orders(
             restored_paper_orders,
         )
@@ -422,8 +427,11 @@ def create_desktop_composition(
         )
         autonomous_paper_bridge.begin_reconciliation()
         autonomous_paper_bridge.reconcile()
+        _composition_startup_phase(_startup_started, "position_reconciliation_completed")
+        _composition_startup_phase(_startup_started, "working_buy_quarantine_started")
         quarantine_ok = qualified_equity_service.quarantine_working_buys(
             paper_trading_commands.order_book, paper_trading_commands.order_command_factory)
+        _composition_startup_phase(_startup_started, "working_buy_quarantine_completed")
         autonomous_paper_bridge.reconcile_protection()
         _composition_startup_phase(_startup_started, "protection_reconciliation_completed")
         if not quarantine_ok:
@@ -562,6 +570,7 @@ def create_desktop_composition(
         bind_grok_paper_entries(warrior_forward_sidecar, grok_suite, paper_controller_service,
             autonomous_paper_bridge, clock=paper_clock or utc_now)
     if paper_trading_commands is not None:
+        _composition_startup_phase(_startup_started, "warrior_lifecycle_restore_started")
         warrior_forward_sidecar.restore_execution_lifecycles(
             paper_trading_commands.order_book.history()
         )
@@ -585,6 +594,7 @@ def create_desktop_composition(
         optional_research.crypto_catalyst_acquisition_runtime
     )
     crypto_intelligence_runtime = optional_research.crypto_intelligence_runtime
+    _composition_startup_phase(_startup_started, "optional_research_created")
 
     runtime_driver_metrics = RuntimeDriverMetricsSource()
 
@@ -602,6 +612,7 @@ def create_desktop_composition(
         observability_factory=MemoryObservability,
     )
 
+    _composition_startup_phase(_startup_started, "memory_observability_created")
     if warrior_forward_sidecar.enabled or trade_intelligence_observer.enabled:
         market_event_observer = CompositeMarketEventObserver(
             market_event_observer, warrior_forward_sidecar,
@@ -625,6 +636,7 @@ def create_desktop_composition(
         shadow_runtime_factory=shadow_runtime_factory,
         symbol_intelligence_factory=create_symbol_intelligence_composition,
     )
+    _composition_startup_phase(_startup_started, "symbol_intelligence_bundle_created")
     symbol_intelligence = symbol_intelligence_bundle.symbol_intelligence
     symbol_intelligence_activation_state = (
         symbol_intelligence_bundle.activation_state
@@ -645,6 +657,7 @@ def create_desktop_composition(
         symbol_intelligence=symbol_intelligence,
         memory_observability=memory_observability,
     )
+    _composition_startup_phase(_startup_started, "desktop_runtime_finalized")
     if paper_trading_commands is not None:
         trading_service = paper_trading_commands.trading_service
     elif configuration.runtime_mode.value == "PAPER":
