@@ -37,6 +37,7 @@ from app.strategies.warrior_momentum.quick_scalper_runtime import (
 from app.strategies.warrior_momentum.forward_runtime import management_context_available
 from app.trade_intelligence.taxonomy_paper_bridge import TaxonomyPaperExecutionBridge
 from app.trade_intelligence.decision_intelligence import HistoricalDecisionIntelligence
+from app.trade_intelligence.decision_intelligence.service import configured_historical_decision_intelligence
 from app.trade_intelligence.decision_intelligence.entry_timing import (
     EntryIntelligenceConfig, HistoricalPaperEntryTimingPolicy, PAPER_ONLY,
 )
@@ -504,6 +505,7 @@ def create_desktop_composition(
         else:
             autonomous_paper_bridge.strategy_provenance_source = attribution
 
+    _composition_startup_phase(_startup_started, "paper_strategy_wiring_completed")
     entry_opportunity_value_observer = create_entry_opportunity_value_observer(
         operational_configuration=operational_configuration,
         trade_intelligence_observer=trade_intelligence_observer,
@@ -513,10 +515,13 @@ def create_desktop_composition(
 
     taxonomy_execution_bridge = None
     if operational_configuration.environment.value == "PAPER":
-        decision_intelligence_observer = HistoricalDecisionIntelligence()
+        decision_intelligence_observer = configured_historical_decision_intelligence()
+        _composition_startup_phase(_startup_started, "taxonomy_recovery_started")
         taxonomy_execution_bridge = TaxonomyPaperExecutionBridge(
             recovery=decision_intelligence_observer.taxonomy_recovery
         )
+        _composition_startup_phase(_startup_started, "taxonomy_recovery_completed")
+    _composition_startup_phase(_startup_started, "warrior_sidecar_construction_started")
     warrior_forward_sidecar = WarriorDesktopSidecar(
         enabled=paper_strategy_enabled,
         storage_path=operational_configuration.warrior_forward_capture_path,
@@ -563,9 +568,11 @@ def create_desktop_composition(
         async_decision_intelligence=True,
         observability=warrior_observability,
     )
+    _composition_startup_phase(_startup_started, "warrior_sidecar_constructed")
     from app.asset_modules.grok_warrior_control import bind as bind_warrior_control
     bind_warrior_control(warrior_forward_sidecar,autonomous_paper_bridge,paper_controller_service,
         equity_experiment,shared_strategy_ownership,operational_configuration,clock=paper_clock or utc_now)
+    _composition_startup_phase(_startup_started, "warrior_control_bound")
     if grok_suite is not None:
         bind_grok_paper_entries(warrior_forward_sidecar, grok_suite, paper_controller_service,
             autonomous_paper_bridge, clock=paper_clock or utc_now)

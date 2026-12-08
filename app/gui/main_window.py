@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
+import logging
 
 from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QGuiApplication, QResizeEvent
@@ -100,6 +101,7 @@ class MainWindow(QMainWindow):
         self._settings = settings or QSettings("Atlas", "WebullAITrader")
         self._sidebar_user_compact = False
         self._close_requested = False
+        self._close_wait_logged: set[str] = set()
         self._pending_render_state: ApplicationState | None = None
         self._pending_render_route: int | None = None
         self._render_scheduled = False
@@ -706,6 +708,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.asset_navigation.task is not None:
+            close_wait_logged = getattr(self, "_close_wait_logged", None)
+            if close_wait_logged is not None and "asset_task" not in close_wait_logged:
+                close_wait_logged.add("asset_task")
+                _log_gui_close_phase("waiting_for_asset_task")
             event.ignore()
             QTimer.singleShot(50, self.close)
             return
@@ -713,6 +719,10 @@ class MainWindow(QMainWindow):
         # market-data worker most needs a responsive shutdown path. Request a
         # cooperative stop and poll status through the event loop instead.
         if self._runtime_service.is_active:
+            close_wait_logged = getattr(self, "_close_wait_logged", None)
+            if close_wait_logged is not None and "runtime" not in close_wait_logged:
+                close_wait_logged.add("runtime")
+                _log_gui_close_phase("waiting_for_runtime")
             if not self._close_requested:
                 self._close_requested = True
                 self._runtime_service.stop(
@@ -734,7 +744,16 @@ class MainWindow(QMainWindow):
             self._replay_state_bridge.close()
         self._save_layout()
         self._state_bridge.close()
+        _log_gui_close_phase("accepted")
         event.accept()
+
+
+def _log_gui_close_phase(phase: str) -> None:
+    """Never let diagnostics interfere with the GUI close path."""
+    try:
+        logging.getLogger("atlas.startup").info("ATLAS_GUI_CLOSE phase=%s", phase)
+    except Exception:
+        pass
 
 
 def _application_version() -> str:
