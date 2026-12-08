@@ -2,6 +2,7 @@ from __future__ import annotations
 from app.asset_modules.paper_profiles import GROK_CONTROL_PROFILES
 
 import logging
+import os
 from time import monotonic
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -514,10 +515,17 @@ def create_desktop_composition(
 
     taxonomy_execution_bridge = None
     if operational_configuration.environment.value == "PAPER":
-        decision_intelligence_observer = HistoricalDecisionIntelligence()
+        journal_override = os.environ.get(
+            "ATLAS_DECISION_INTELLIGENCE_JOURNAL_PATH", ""
+        ).strip()
+        decision_intelligence_observer = HistoricalDecisionIntelligence(
+            **({"journal_path": journal_override} if journal_override else {})
+        )
+        _composition_startup_phase(_startup_started, "taxonomy_recovery_started")
         taxonomy_execution_bridge = TaxonomyPaperExecutionBridge(
             recovery=decision_intelligence_observer.taxonomy_recovery
         )
+        _composition_startup_phase(_startup_started, "taxonomy_recovery_completed")
     _composition_startup_phase(_startup_started, "warrior_sidecar_construction_started")
     warrior_forward_sidecar = WarriorDesktopSidecar(
         enabled=paper_strategy_enabled,
