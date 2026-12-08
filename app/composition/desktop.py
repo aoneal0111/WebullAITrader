@@ -100,6 +100,16 @@ def _composition_startup_phase(started: float, phase: str) -> None:
         pass
 
 
+def _configured_decision_intelligence() -> HistoricalDecisionIntelligence:
+    """Keep the historical journal default unless a diagnostic path is explicit."""
+    journal_override = os.environ.get(
+        "ATLAS_DECISION_INTELLIGENCE_JOURNAL_PATH", ""
+    ).strip()
+    return HistoricalDecisionIntelligence(
+        **({"journal_path": journal_override} if journal_override else {})
+    )
+
+
 def _configured_management_context_source(
     storage_path, configuration_fingerprint: str,
 ):
@@ -515,12 +525,7 @@ def create_desktop_composition(
 
     taxonomy_execution_bridge = None
     if operational_configuration.environment.value == "PAPER":
-        journal_override = os.environ.get(
-            "ATLAS_DECISION_INTELLIGENCE_JOURNAL_PATH", ""
-        ).strip()
-        decision_intelligence_observer = HistoricalDecisionIntelligence(
-            **({"journal_path": journal_override} if journal_override else {})
-        )
+        decision_intelligence_observer = _configured_decision_intelligence()
         _composition_startup_phase(_startup_started, "taxonomy_recovery_started")
         taxonomy_execution_bridge = TaxonomyPaperExecutionBridge(
             recovery=decision_intelligence_observer.taxonomy_recovery
