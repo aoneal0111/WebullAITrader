@@ -34,6 +34,6 @@ def test_gui_close_phase_markers_have_bounded_emission_and_contained_logging() -
     )
     assert any(isinstance(node, ast.Try) for node in ast.walk(log))
     assert all(
-        source.count('self._close_wait_logged.add("'+name+'")') == 1
+        source.count('close_wait_logged.add("'+name+'")') == 1
         for name in ("asset_task", "runtime")
     )
