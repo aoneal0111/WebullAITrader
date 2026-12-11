@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from app.market_data.models import MarketEvent, MarketEventType, QuotePayload
 from app.order_cancellation import OrderCancellationRequest
@@ -423,19 +424,21 @@ def test_xrpn_partial_stale_entry_restart_restores_correlated_target(tmp_path):
             management_context_available(capture_path, "XRPN")
             == STALE_LIFECYCLE
         )
-        before_events = len(
-            performance_diagnostics.reconciliation_metrics()[
-                "protection_events"
-            ]
-        )
-        assert recovered.reconcile() is AutonomousPaperReadiness.READY
-        assert (
-            recovered.management_readiness("XRPN")
-            is AutonomousManagementReadiness.RECOVERED_READY
-        )
-        events = performance_diagnostics.reconciliation_metrics()[
-            "protection_events"
-        ][before_events:]
+        # The shared protection telemetry is a bounded deque (256 events).
+        # In the full test suite it may already be full, so slicing the
+        # current snapshot from its previous length falsely returns no new
+        # records. Observe actual emissions while retaining the real writer.
+        with patch.object(
+            performance_diagnostics,
+            "record_protection_event",
+            wraps=performance_diagnostics.record_protection_event,
+        ) as emitted:
+            assert recovered.reconcile() is AutonomousPaperReadiness.READY
+            assert (
+                recovered.management_readiness("XRPN")
+                is AutonomousManagementReadiness.RECOVERED_READY
+            )
+        events = tuple(call.kwargs for call in emitted.call_args_list)
         assert any(
             event["state"] == "STALE_MANAGEMENT_CONTEXT_IGNORED"
             and event["symbol"] == "XRPN"
