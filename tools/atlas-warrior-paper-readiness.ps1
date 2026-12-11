@@ -55,10 +55,16 @@ if not all(checks.values()):
 print("READINESS_CONFIGURATION_PASS", flush=True)
 '@
 
+# PowerShell 5.1 can strip nested double quotes from native-command -c
+# arguments. Execute the exact here-string as a temporary Python source file.
+$CheckPath = Join-Path ([IO.Path]::GetTempPath()) (
+    "atlas-paper-readiness-" + [guid]::NewGuid().ToString("N") + ".py"
+)
 Push-Location $Root
 try {
+    $Check | Set-Content -LiteralPath $CheckPath -Encoding UTF8
     Write-Host "=== WARRIOR PAPER CONFIGURATION SAFETY ==="
-    & $PythonPath -c $Check
+    & $PythonPath $CheckPath
     if ($LASTEXITCODE -ne 0) { throw "READINESS_CONFIGURATION_FAILED" }
 
     $Targets = @(
@@ -87,5 +93,8 @@ try {
     Write-Host "READINESS_FILL_AND_EXIT_RUNTIME_VALIDATION_STILL_REQUIRED"
 }
 finally {
+    if (Test-Path -LiteralPath $CheckPath) {
+        Remove-Item -LiteralPath $CheckPath -Force -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }
