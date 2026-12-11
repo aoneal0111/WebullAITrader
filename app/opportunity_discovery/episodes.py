@@ -8,6 +8,8 @@ import binascii
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
+import logging
+from time import monotonic
 from pathlib import Path
 import sqlite3
 from decimal import Decimal, InvalidOperation
@@ -175,6 +177,7 @@ def load_taxonomy_episode_recovery(path: str | Path, *, maximum_records: int = 1
     if maximum_records <= 0 or not Path(path).is_file():
         return ()
     uri = f"file:{Path(path).resolve().as_posix()}?mode=ro"
+    _started = monotonic()
     try:
         connection = sqlite3.connect(uri, uri=True)
         connection.row_factory = sqlite3.Row
@@ -190,6 +193,7 @@ def load_taxonomy_episode_recovery(path: str | Path, *, maximum_records: int = 1
             "AND terminal.event_type IN ('INVALIDATED','CONSUMED','ORDER_SUBMITTED','FILLED')) "
             "ORDER BY t.observed_at DESC,t.event_id DESC LIMIT ?", (maximum_records,)
         ).fetchall()
+        _taxonomy_recovery_phase(_started, "query_fetched", len(rows))
     except sqlite3.Error:
         return ()
     finally:
@@ -225,7 +229,19 @@ def load_taxonomy_episode_recovery(path: str | Path, *, maximum_records: int = 1
                 latest.pop(row[0])
         except (TypeError, ValueError, json.JSONDecodeError):
             continue
+    _taxonomy_recovery_phase(_started, "episodes_reconstructed", len(latest))
     return tuple(latest.values())
+
+
+def _taxonomy_recovery_phase(started: float, stage: str, count: int) -> None:
+    """Emit only bounded metadata; diagnostic failures never affect recovery."""
+    try:
+        logging.getLogger("atlas.startup").info(
+            "ATLAS_TAXONOMY_RECOVERY_PHASE stage=%s elapsed_ms=%d count=%d",
+            stage, max(0, round((monotonic() - started) * 1000)), count,
+        )
+    except Exception:
+        pass
 
 
 def _decimal(value: object) -> Decimal | None:

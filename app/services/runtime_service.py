@@ -133,11 +133,13 @@ class RuntimeService:
             if self._status is not RuntimeServiceStatus.STOPPED:
                 return False
 
+            # Publish the fresh session's cancellation Event before building
+            # the driver. The factory may block while holding this lock.
+            self._stop_event = Event()
             driver = self._driver_factory()
             validate_runtime_driver(driver)
 
             self._driver = driver
-            self._stop_event = Event()
             self._stop_reason = "Runtime stopped cleanly."
             self._status = RuntimeServiceStatus.STARTING
             self._runtime_session_id = self._safe_diagnostic_call(
@@ -177,11 +179,26 @@ class RuntimeService:
         if not normalized_reason:
             raise ValueError("stop reason must not be empty")
 
+        # Signal cancellation without waiting for the startup lock: driver
+        # construction may be stuck holding it. Capture the previous value
+        # for provenance before setting the Event. The next session always
+        # receives a fresh Event before driver construction.
+        cancellation_event = self._stop_event
+        stop_event_was_set = cancellation_event.is_set()
+        cancellation_event.set()
+
         with self._lock:
             if self._status is RuntimeServiceStatus.STOPPED:
                 return False
 
+            # First make cancellation visible to the runtime worker. Diagnostic
+            # sinks and OperationsBus subscribers are not trusted to return
+            # promptly during a stalled startup or shutdown. Do not defer the
+            # stop signal until after those observers run.
+            self._stop_event.set()
+
             self._record_shutdown_request(
+                stop_event_already_set=stop_event_was_set,
                 origin=origin,
                 reason=shutdown_reason,
                 component=initiating_component,
@@ -204,8 +221,6 @@ class RuntimeService:
                     "record_shutdown_stopping",
                     runtime_state=self._status.value,
                 )
-
-            self._stop_event.set()
 
         return True
 
@@ -376,13 +391,17 @@ class RuntimeService:
         failure_present: bool,
         operator_initiated: bool,
         exception_class: str | None = None,
+        stop_event_already_set: bool | None = None,
     ) -> None:
         self._safe_diagnostic_call(
             "record_shutdown_request",
             origin=origin,
             reason=reason,
             component=component,
-            stop_event_already_set=self._stop_event.is_set(),
+            stop_event_already_set=(
+                self._stop_event.is_set()
+                if stop_event_already_set is None else stop_event_already_set
+            ),
             failure_present=failure_present,
             operator_initiated=operator_initiated,
             runtime_session_id=self._runtime_session_id,
