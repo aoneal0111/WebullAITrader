@@ -30,10 +30,16 @@ def test_gui_close_phase_markers_have_bounded_emission_and_contained_logging() -
         and isinstance(node.args[0], ast.Constant)
     ]
     assert sorted(calls) == sorted(
-        ["waiting_for_asset_task", "waiting_for_runtime", "accepted"]
+        ["received", "waiting_for_asset_task", "waiting_for_runtime", "accepted"]
     )
     assert any(isinstance(node, ast.Try) for node in ast.walk(log))
     assert all(
         source.count('close_wait_logged.add("'+name+'")') == 1
         for name in ("asset_task", "runtime")
     )
+
+
+def test_gui_close_received_checkpoint_is_logged_once() -> None:
+    source = (Path(__file__).resolve().parents[1] / "app" / "gui" / "main_window.py").read_text(encoding="utf-8")
+    assert source.count('close_wait_logged.add("received")') == 1
+    assert source.count('_log_gui_close_phase("received")') == 1
