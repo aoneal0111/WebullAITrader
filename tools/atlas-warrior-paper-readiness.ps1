@@ -90,8 +90,18 @@ try {
         }
     }
 
+    # Use fresh external temp storage: old repo-local pytest basetemp
+    # directories may be inaccessible and cause mass fixture setup errors.
+    # Preserve evidence on failure. Stop at the first error rather than
+    # allowing hundreds of cascading fixture errors.
+    $TestRoot = Join-Path ([IO.Path]::GetTempPath()) (
+        "atlas-warrior-readiness-tests-" + [guid]::NewGuid().ToString("N")
+    )
+    New-Item -ItemType Directory -Path $TestRoot | Out-Null
+    $TestTemp = Join-Path $TestRoot "pytest"
+    Write-Host "READINESS_TEST_ARTIFACT_DIRECTORY=$TestRoot"
     Write-Host "=== ENTRY, PROTECTION AND RECOVERY REGRESSIONS ==="
-    & $PythonPath -m pytest -q @Targets
+    & $PythonPath -m pytest -x -q --tb=short "--basetemp=$TestTemp" @Targets
     $TestExit = $LASTEXITCODE
     Write-Host "READINESS_REGRESSION_EXIT=$TestExit"
     if ($TestExit -ne 0) { throw "READINESS_REGRESSIONS_FAILED" }

@@ -20,3 +20,16 @@ def test_paper_readiness_python_preflight_is_executable_source():
     assert "& $PythonPath $CheckPath" in script
     assert "Set-Content -LiteralPath $CheckPath" in script
     assert "Remove-Item -LiteralPath $CheckPath" in script
+
+def test_paper_readiness_isolates_pytest_temp_and_stops_at_first_error():
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "tools"
+        / "atlas-warrior-paper-readiness.ps1"
+    ).read_text(encoding="utf-8-sig")
+
+    assert "atlas-warrior-readiness-tests-" in script
+    assert "Join-Path ([IO.Path]::GetTempPath())" in script
+    assert '"--basetemp=$TestTemp"' in script
+    assert "& $PythonPath -m pytest -x -q --tb=short" in script
+    assert "READINESS_TEST_ARTIFACT_DIRECTORY" in script
