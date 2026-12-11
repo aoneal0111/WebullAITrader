@@ -55,10 +55,24 @@ if not all(checks.values()):
 print("READINESS_CONFIGURATION_PASS", flush=True)
 '@
 
+# PowerShell 5.1 can strip nested double quotes from native-command -c
+# arguments. Execute the exact here-string as a temporary Python source file.
+$CheckPath = Join-Path ([IO.Path]::GetTempPath()) (
+    "atlas-paper-readiness-" + [guid]::NewGuid().ToString("N") + ".py"
+)
+$PreviousPythonPath = [Environment]::GetEnvironmentVariable("PYTHONPATH", "Process")
 Push-Location $Root
 try {
+    # A script launched from TEMP would otherwise search TEMP, not the repo,
+    # for the app package. Preserve the previous Python import path.
+    $env:PYTHONPATH = if ([string]::IsNullOrWhiteSpace($PreviousPythonPath)) {
+        $Root
+    } else {
+        $Root + [IO.Path]::PathSeparator + $PreviousPythonPath
+    }
+    $Check | Set-Content -LiteralPath $CheckPath -Encoding UTF8
     Write-Host "=== WARRIOR PAPER CONFIGURATION SAFETY ==="
-    & $PythonPath -c $Check
+    & $PythonPath $CheckPath
     if ($LASTEXITCODE -ne 0) { throw "READINESS_CONFIGURATION_FAILED" }
 
     $Targets = @(
@@ -87,5 +101,9 @@ try {
     Write-Host "READINESS_FILL_AND_EXIT_RUNTIME_VALIDATION_STILL_REQUIRED"
 }
 finally {
+    [Environment]::SetEnvironmentVariable("PYTHONPATH", $PreviousPythonPath, "Process")
+    if (Test-Path -LiteralPath $CheckPath) {
+        Remove-Item -LiteralPath $CheckPath -Force -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }
