@@ -38,9 +38,12 @@ checks = {
     "PAPER_ENVIRONMENT": config.environment.value == "PAPER",
     "LIVE_DISABLED": config.live_trading_enabled is False,
     "TRADING_CLIENT_PAPER": config.trading is not None and config.trading.environment.value == "PAPER",
-    "WARRIOR_ONLY_AUTH_SCOPE": config.paper_symbol_authorization_mode in (
-        PaperSymbolAuthorizationMode.DYNAMIC_WARRIOR,
-        PaperSymbolAuthorizationMode.STATIC_ALLOWLIST,
+    "WARRIOR_ONLY_AUTH_SCOPE": (
+        config.paper_symbol_authorization_mode == PaperSymbolAuthorizationMode.DYNAMIC_WARRIOR
+        or (
+            config.paper_symbol_authorization_mode == PaperSymbolAuthorizationMode.STATIC_ALLOWLIST
+            and bool(config.allowed_symbols)
+        )
     ),
     "GROK_ENTRIES_DISABLED": config.grok_paper_entries_enabled is False,
     "QUICK_SCALPER_DISABLED": config.quick_scalper_enabled is False,
