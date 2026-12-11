@@ -722,6 +722,10 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        close_wait_logged = getattr(self, "_close_wait_logged", None)
+        if close_wait_logged is not None and "received" not in close_wait_logged:
+            close_wait_logged.add("received")
+            _log_gui_close_phase("received")
         if self.asset_navigation.task is not None:
             close_wait_logged = getattr(self, "_close_wait_logged", None)
             if close_wait_logged is not None and "asset_task" not in close_wait_logged:
