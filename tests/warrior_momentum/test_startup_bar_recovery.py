@@ -2,6 +2,7 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import sqlite3
+from threading import Event, Thread
 import pytest
 
 from app.strategies.warrior_momentum.desktop_sidecar import WarriorDesktopSidecar
@@ -86,3 +87,45 @@ def test_recovery_rejects_pre_cancelled_start(tmp_path):
     sidecar._bar_recovery_cancel.set()
     with pytest.raises(RuntimeError, match='recovery cancelled'):
         sidecar._restore_bars()
+
+
+def test_stop_interrupts_recovery_while_processing_lock_is_held(tmp_path, monkeypatch):
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, storage_path=tmp_path / 'capture.sqlite3',
+    )
+    store = ForwardCaptureStore(sidecar.storage_path)
+    sidecar._store = store
+    started, allow_next = Event(), Event()
+    failures = []
+
+    def interrupted_records(*, cancelled):
+        yield bar(1, sidecar.configuration_fingerprint)
+        started.set()
+        if not allow_next.wait(timeout=3):
+            raise AssertionError('test recovery was not released')
+        yield bar(2, sidecar.configuration_fingerprint)
+
+    monkeypatch.setattr(store, 'records_for_bar_recovery', interrupted_records)
+
+    def recovering():
+        try:
+            with sidecar._processing_lock:
+                sidecar._restore_bars()
+        except RuntimeError as exc:
+            failures.append(str(exc))
+
+    recovery_thread = Thread(target=recovering, daemon=True)
+    recovery_thread.start()
+    assert started.wait(timeout=3)
+    # STOP sets cancellation before it attempts to acquire processing lock.
+    stop_thread = Thread(target=sidecar.stop, daemon=True)
+    stop_thread.start()
+    try:
+        assert sidecar._bar_recovery_cancel.wait(timeout=3)
+    finally:
+        allow_next.set()
+        recovery_thread.join(timeout=3)
+        stop_thread.join(timeout=3)
+    assert not recovery_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert failures == ['Warrior bar recovery cancelled']
