@@ -1146,3 +1146,120 @@ def test_actual_durable_target_recognition_rejects_wrong_generation_and_duplicat
         assert leg.is_exact is expected_exact
     finally:
         writer.close()
+
+
+class _IsolatedPaperBracketBridge:
+    """Durable synthetic ledger; no broker, no market, no disk side effects."""
+
+    def __init__(self, *, durable=True):
+        self.durable = durable
+        self.submissions = []
+        self.working = []
+        self.filled = []
+        self.order_book = self
+
+    def open_orders_for_symbol(self, symbol):
+        return tuple(x for x in self.working if x.symbol == symbol)
+
+    def history(self):
+        return tuple(self.filled)
+
+    def _order(self, symbol, quantity, price, role, lifecycle, *,
+               filled=0, terminal=False):
+        from types import SimpleNamespace
+        is_stop = role == 'STOP'
+        return SimpleNamespace(
+            order_id=f'fixture-{len(self.working) + len(self.filled) + 1}',
+            symbol=symbol, is_terminal=terminal,
+            remaining_quantity=quantity, filled_quantity=filled,
+            updated_at=NOW,
+            request=SimpleNamespace(
+                side=SimpleNamespace(value='SELL'),
+                order_type=SimpleNamespace(value='STOP' if is_stop else 'LIMIT'),
+                strategy_lifecycle_id=lifecycle,
+                execution_reason=role,
+                stop_price=price if is_stop else None,
+                limit_price=None if is_stop else price,
+            ),
+        )
+
+    def submit_exit(self, symbol, quantity, price, reason, lifecycle, *,
+                    target_stage_only=False):
+        self.submissions.append((symbol, quantity, price, reason,
+                                 lifecycle, target_stage_only))
+        if self.durable:
+            self.working.append(
+                self._order(symbol, quantity, price, reason, lifecycle)
+            )
+        return True
+
+
+@pytest.mark.parametrize('scenario', [
+    'existing_bracket', 'missing_stop', 'missing_target',
+    'missing_both', 'ack_without_durable_stop',
+])
+def test_actual_paper_recovery_reconciles_durable_bracket_without_duplicates(
+    tmp_path, scenario,
+):
+    """Exercise real reconciliation twice against an isolated canonical ledger."""
+    from app.strategies.warrior_momentum.forward_runtime import lifecycle_identity
+    store = ForwardCaptureStore(tmp_path / 'real-paper-bracket.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+    bridge = _IsolatedPaperBracketBridge(
+        durable=scenario != 'ack_without_durable_stop',
+    )
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: 20,
+            paper_exit_submitter=bridge.submit_exit,
+        )
+        state = service._paper['XYZ']
+        identity = lifecycle_identity(state.signal)
+        # Durable first target fill establishes that this is a partially
+        # exited position, not an intention-only 'first_taken' flag.
+        bridge.filled.append(bridge._order(
+            'XYZ', 0, Decimal('11'), 'FIRST_TARGET', identity,
+            filled=state.first_quantity, terminal=True,
+        ))
+        assert state.first_quantity > 0
+        assert state.second_quantity > 0
+        second_qty = min(state.second_quantity, state.remaining)
+        if scenario in {'existing_bracket', 'missing_target'}:
+            bridge.working.append(bridge._order(
+                'XYZ', 20, Decimal('10.75'), 'STOP', identity,
+            ))
+        if scenario in {'existing_bracket', 'missing_stop'}:
+            bridge.working.append(bridge._order(
+                'XYZ', second_qty, Decimal('12'), 'SECOND_TARGET', identity,
+            ))
+        result = service.reconcile_authoritative_protection('XYZ', NOW)
+        if scenario == 'ack_without_durable_stop':
+            assert result is False
+            assert state.protection_reconciled is False
+            assert bridge.submissions
+        else:
+            assert result is True
+            assert state.protection_reconciled is True
+            assert service._durable_exit_leg(
+                state, 'STOP', desired_quantity=20,
+                desired_price=Decimal('10.75'),
+            ).is_exact
+            assert service._durable_exit_leg(
+                state, 'SECOND_TARGET', desired_quantity=second_qty,
+                desired_price=Decimal('12'),
+            ).is_exact
+            before = len(bridge.submissions)
+            assert service.reconcile_authoritative_protection('XYZ', NOW)
+            assert len(bridge.submissions) == before
+            expected = {
+                'existing_bracket': 0,
+                'missing_stop': 1,
+                'missing_target': 1,
+                'missing_both': 2,
+            }[scenario]
+            assert len(bridge.submissions) == expected
+    finally:
+        writer.close()
