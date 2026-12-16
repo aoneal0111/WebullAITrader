@@ -9,11 +9,12 @@ market-data source, account connector, or operational capture path is used.
 from __future__ import annotations
 
 import argparse
+import gc
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import tempfile
 from threading import Event, Thread
-from time import perf_counter, sleep
+from time import perf_counter
 import tracemalloc
 
 from app.strategies.warrior_momentum.desktop_sidecar import WarriorDesktopSidecar
@@ -132,7 +133,15 @@ def main() -> int:
             print(f"RSS_PEAK_DELTA_BYTES={peak_rss[0]-baseline_rss}", flush=True)
         else:
             print("RSS_MEASUREMENT=UNAVAILABLE_INSTALL_PSUTIL_OPTIONAL", flush=True)
-        print("BENCH_STATUS=PASS", flush=True)
+        # On Windows a SQLite connection held alive in a reference cycle
+        # prevents TemporaryDirectory from unlinking the database. Ensure
+        # completed worker/sidecar references are released and collect before
+        # leaving the temporary directory. Cleanup errors must still fail the
+        # benchmark; never report success until the directory is gone.
+        del restored, bars, items, sidecar, store
+        gc.collect()
+    print("BENCH_CLEANUP=PASS", flush=True)
+    print("BENCH_STATUS=PASS", flush=True)
     return 0
 
 
