@@ -601,3 +601,84 @@ def test_indexed_lifecycle_equivalence_refuses_unbounded_fixture(tmp_path):
     with sqlite3.connect(store.path) as connection:
         with pytest.raises(RuntimeError, match='ROW_LIMIT_EXCEEDED'):
             compare_synthetic_lifecycle_rows(connection, max_rows=10)
+
+
+def test_position_projection_index_matches_old_partial_and_cross_campaign_state(tmp_path):
+    from tools.atlas_pr161_position_projection_research import (
+        compare_synthetic_projected_state,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'position-projection.sqlite3')
+    records = [
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp-old'}, 0),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'old-active',
+                'paper_campaign_id': 'C1', 'filled_shares': 30}, 1),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'old-active',
+                'paper_campaign_id': 'C1', 'filled_shares': 10,
+                'label': 'FIRST_TARGET'}, 2),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-active', 'paper_campaign_id': 'C1',
+                'phase': 'MANAGING', 'remaining': 20, 'stop': '11.5',
+                'structural_stop': '9', 'planned_entry': '10',
+                'first_taken': True, 'second_taken': False}, 3),
+    ]
+    records.extend(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'n': i}, i)
+        for i in range(4, 215)
+    )
+    records.extend([
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'END'}, 215),
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp-new'}, 216),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'old-active',
+                'paper_campaign_id': 'C2', 'filled_shares': 5}, 217),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'old-active',
+                'paper_campaign_id': 'C2', 'filled_shares': 5}, 218),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-active', 'paper_campaign_id': 'C2',
+                'phase': 'CLOSED', 'remaining': 0, 'stop': '11'}, 219),
+        # Earlier timestamp, later sequence: session attribution must use sequence.
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-active', 'paper_campaign_id': 'C1',
+                'phase': 'EXIT_WORKING', 'remaining': 20, 'stop': '12.25',
+                'structural_stop': '9', 'planned_entry': '10',
+                'first_taken': True, 'second_taken': False}, 7),
+    ])
+    for offset in range(0, len(records), 100):
+        store.append_batch(tuple(records[offset:offset + 100]))
+    with sqlite3.connect(store.path) as connection:
+        observed = compare_synthetic_projected_state(connection)
+    assert len(observed) == 2
+    old = next(x for x in observed if x.campaign == 'C1')
+    new = next(x for x in observed if x.campaign == 'C2')
+    assert old.remaining_from_fills == 20
+    assert old.last_context_remaining == 20
+    assert old.stop == '12.25'
+    assert old.last_context_phase == 'EXIT_WORKING'
+    assert old.first_taken is True
+    assert old.inherited_fingerprint == 'fp-old'
+    assert old.last_context_fingerprint == 'fp-new'
+    assert new.remaining_from_fills == 0
+    assert new.last_context_phase == 'CLOSED'
+    assert new.inherited_fingerprint == 'fp-new'
+
+
+def test_position_projection_refuses_large_fixture(tmp_path):
+    from tools.atlas_pr161_position_projection_research import (
+        compare_synthetic_projected_state,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'projection-limit.sqlite3')
+    store.append_batch(tuple(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'n': i}, i)
+        for i in range(20)
+    ))
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(RuntimeError, match='SYNTHETIC_STATE_LIMIT_EXCEEDED'):
+            compare_synthetic_projected_state(connection, max_rows=10)
