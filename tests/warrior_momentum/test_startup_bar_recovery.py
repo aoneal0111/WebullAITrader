@@ -159,3 +159,44 @@ def test_recovery_stream_memory_stays_bounded_with_large_unrelated_history(tmp_p
     assert len(sidecar._bars['XYZ']) == 120
     assert sidecar._bars['XYZ'][0].timestamp == NOW + timedelta(minutes=40)
     assert peak < 12 * 1024 * 1024
+
+
+def test_recovery_memory_with_many_symbols_and_out_of_order_bars(tmp_path):
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, storage_path=tmp_path / 'capture.sqlite3',
+    )
+    store = ForwardCaptureStore(sidecar.storage_path)
+    fingerprint = sidecar.configuration_fingerprint
+    symbols = 50
+    per_symbol = 140
+    # Construct in modest batches; tracemalloc measures only the recovery path.
+    for first in range(0, symbols * per_symbol, 500):
+        rows = []
+        for position in range(first, min(first + 500, symbols * per_symbol)):
+            symbol_index, number = divmod(position, per_symbol)
+            rows.append(record(
+                CaptureRecordType.MINUTE_BAR,
+                dict(
+                    configuration_fingerprint=fingerprint,
+                    bar_timestamp=(NOW + timedelta(minutes=per_symbol - number)).isoformat(),
+                    open='10', high='11', low='9', close='10', volume='100',
+                ),
+                index=position, symbol=f'S{symbol_index:03d}',
+            ))
+        store.append_batch(tuple(rows))
+    sidecar._store = store
+    tracemalloc.start()
+    try:
+        sidecar._restore_bars()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(sidecar._bars) == symbols
+    assert all(len(bars) == 120 for bars in sidecar._bars.values())
+    assert all(
+        bars[0].timestamp == NOW + timedelta(minutes=21)
+        and bars[-1].timestamp == NOW + timedelta(minutes=140)
+        for bars in sidecar._bars.values()
+    )
+    assert store.records_materialized_total() == symbols * per_symbol
+    assert peak < 24 * 1024 * 1024
