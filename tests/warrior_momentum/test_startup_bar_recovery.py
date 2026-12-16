@@ -1068,3 +1068,81 @@ def test_actual_recovered_position_is_not_assumed_broker_protected(tmp_path):
         ).is_exact
     finally:
         writer.close()
+
+
+@pytest.mark.parametrize('case,expected_mismatch,expected_exact', [
+    ('matching', False, True),
+    ('foreign_active', True, False),
+    ('foreign_terminal', False, False),
+    ('duplicate', False, False),
+    ('wrong_price', False, False),
+])
+def test_actual_durable_target_recognition_rejects_wrong_generation_and_duplicates(
+    tmp_path, case, expected_mismatch, expected_exact,
+):
+    from types import SimpleNamespace
+    from app.strategies.warrior_momentum.forward_runtime import lifecycle_identity
+
+    store = ForwardCaptureStore(tmp_path / 'target-ledger-fixture.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+
+    class FakeBook:
+        def __init__(self):
+            self.orders = ()
+
+        def open_orders_for_symbol(self, _symbol):
+            return self.orders
+
+    class FakeBridge:
+        def __init__(self):
+            self.order_book = FakeBook()
+
+        def submit_exit(self, *_args):
+            raise AssertionError('read-only target check submitted an order')
+
+    bridge = FakeBridge()
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: 20,
+            paper_exit_submitter=bridge.submit_exit,
+        )
+        state = service._paper['XYZ']
+        identity = lifecycle_identity(state.signal)
+
+        def make(*, lifecycle=identity, price=Decimal('12'), terminal=False):
+            return SimpleNamespace(
+                symbol='XYZ', is_terminal=terminal, remaining_quantity=6,
+                request=SimpleNamespace(
+                    side=SimpleNamespace(value='SELL'),
+                    order_type=SimpleNamespace(value='LIMIT'),
+                    strategy_lifecycle_id=lifecycle,
+                    execution_reason='SECOND_TARGET',
+                    limit_price=price,
+                ),
+            )
+
+        valid = make()
+        if case == 'matching':
+            orders = (valid,)
+        elif case == 'foreign_active':
+            orders = (make(lifecycle='other-lifecycle'),)
+        elif case == 'foreign_terminal':
+            orders = (make(lifecycle='other-lifecycle', terminal=True),)
+        elif case == 'duplicate':
+            orders = (valid, valid)
+        else:
+            orders = (make(price=Decimal('12.25')),)
+        bridge.order_book.orders = orders
+        assert service._has_target_lifecycle_mismatch(
+            state, 'SECOND_TARGET',
+        ) is expected_mismatch
+        leg = service._durable_exit_leg(
+            state, 'SECOND_TARGET',
+            desired_quantity=6, desired_price=Decimal('12'),
+        )
+        assert leg.is_exact is expected_exact
+    finally:
+        writer.close()
