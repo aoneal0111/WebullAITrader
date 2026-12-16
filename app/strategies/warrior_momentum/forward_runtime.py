@@ -551,6 +551,7 @@ class WarriorForwardCaptureService:
         self._shadow = (
             ShadowOpportunityAnalyzer(
                 store, configuration_fingerprint=configuration_fingerprint,
+                recovery_cancelled=recovery_cancelled,
             )
             if capture_config.shadow_analysis_enabled else None
         )
