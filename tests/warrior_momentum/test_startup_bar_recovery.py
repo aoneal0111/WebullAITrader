@@ -860,3 +860,93 @@ def test_actual_prior_campaign_paper_recovery_requires_proven_context(
         assert submit_calls == []
     finally:
         writer.close()
+
+
+@pytest.mark.parametrize('quantity,context_overrides', [
+    (20, {}), (0, {}), (20, {'structural_stop': '8.50'}),
+    (20, {'environment': 'LIVE'}), (20, {'phase': 'CLOSED'}),
+    (20, {'planned_entry': '11'}),
+])
+def test_actual_warrior_recovery_state_matches_indexed_synthetic_input(
+    tmp_path, monkeypatch, quantity, context_overrides,
+):
+    """Same actual _recover(), two independently queried record input streams.
+
+    This is an equivalence oracle, not an operational index reader. Both
+    implementations inspect the entire bounded synthetic fixture; the second
+    enumerates records through the existing type/time index before restoring
+    the original append sequence.
+    """
+    from tools.atlas_pr161_lifecycle_equivalence_research import (
+        synthetic_indexed_runtime_records,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'actual-indexed-replay.sqlite3')
+    items = list(_old_valid_paper_position_records(
+        context_overrides=context_overrides,
+    ))
+    items.extend(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'padding': i}, 100 + i)
+        for i in range(250)
+    )
+    items.append(record(CaptureRecordType.DECISION, {
+        'lifecycle_id': 'old-valid-paper-lifecycle',
+        'generation_id': 'old-valid-paper-lifecycle',
+    }, 400))
+    for start in range(0, len(items), 100):
+        store.append_batch(tuple(items[start:start + 100]))
+    writer = ForwardCaptureWriter(store)
+
+    def recovered_snapshot():
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: quantity,
+        )
+        return {
+            symbol: (
+                state.initial_quantity, state.remaining, state.stop,
+                state.first_taken, state.second_taken,
+                state.realized_pnl, state.realized_from_partials,
+                state.profit_defense_stop_tightened,
+                state.signal.taxonomy_execution_identity,
+            )
+            for symbol, state in service._paper.items()
+        }
+
+    try:
+        sequential = recovered_snapshot()
+        with sqlite3.connect(store.path) as conn:
+            indexed = synthetic_indexed_runtime_records(conn)
+
+        def indexed_input(*, cancelled=None, **_kwargs):
+            for row in indexed:
+                if cancelled is not None and cancelled():
+                    raise RuntimeError('Warrior runtime recovery cancelled')
+                yield store._materialize([row[1:]])[0]
+
+        monkeypatch.setattr(
+            store, 'stream_records_for_runtime_recovery', indexed_input,
+        )
+        from_index = recovered_snapshot()
+        assert from_index == sequential
+        assert bool(from_index) == (
+            quantity > 0 and not context_overrides
+        )
+    finally:
+        writer.close()
+
+
+def test_synthetic_indexed_actual_recovery_refuses_unbounded_records(tmp_path):
+    from tools.atlas_pr161_lifecycle_equivalence_research import (
+        synthetic_indexed_runtime_records,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'actual-index-cap.sqlite3')
+    store.append_batch(tuple(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'n': i}, i)
+        for i in range(12)
+    ))
+    with sqlite3.connect(store.path) as conn:
+        with pytest.raises(RuntimeError, match='ROW_LIMIT_EXCEEDED'):
+            synthetic_indexed_runtime_records(conn, max_rows=10)
