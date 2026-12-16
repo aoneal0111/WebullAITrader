@@ -338,6 +338,7 @@ class ShadowOpportunityAnalyzer:
         evaluations: list[CaptureRecord] = []
         with closing(self.store.stream_records_for_runtime_recovery(
             cancelled=self._recovery_cancelled,
+            include_bars=False,
         )) as source:
             for record, fingerprint in records_with_configuration_fingerprint(source):
                 if (
