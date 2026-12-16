@@ -11,6 +11,7 @@ from app.strategies.warrior_momentum.forward_models import CaptureRecord, Captur
 from app.strategies.warrior_momentum.forward_store import ForwardCaptureStore
 from app.strategies.warrior_momentum.forward_queue import ForwardCaptureWriter
 from app.strategies.warrior_momentum.forward_runtime import WarriorForwardCaptureService
+from app.strategies.warrior_momentum.shadow_analysis import ShadowOpportunityAnalyzer
 
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 
@@ -287,3 +288,28 @@ def test_runtime_recovery_cancelled_between_buffered_records(tmp_path):
         next(generator)
     generator.close()
     assert store.count() == 30
+
+
+def test_shadow_recovery_does_not_materialize_full_capture_history(tmp_path, monkeypatch):
+    store = ForwardCaptureStore(tmp_path / 'shadow-stream.sqlite3')
+    for start in range(0, 5000, 500):
+        store.append_batch(tuple(record(
+            CaptureRecordType.LATENCY_DIAGNOSTIC,
+            dict(index=i, filler='x' * 400), i,
+        ) for i in range(start, start + 500)))
+
+    def forbid_records(*args, **kwargs):
+        raise AssertionError('shadow startup must not call unbounded store.records()')
+
+    monkeypatch.setattr(store, 'records', forbid_records)
+    tracemalloc.start()
+    try:
+        analyzer = ShadowOpportunityAnalyzer(
+            store, configuration_fingerprint='target-fingerprint',
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert analyzer._active == {}
+    assert store.records_materialized_total() == 0
+    assert peak < 12 * 1024 * 1024
