@@ -724,11 +724,13 @@ class WarriorDesktopSidecar:
                 return  # Complete Stop before opening a new session.
             self._entry_revocation_reason = None
             self._accept_execution = False
+            # Clear cancellation only when a new lifecycle is accepted under
+            # the same lock used by STOP to revoke execution.
+            self._bar_recovery_cancel.clear()
             self._health = WarriorCaptureHealth.STARTING
             if environment:
                 self.environment = environment.strip().upper()
         with self._processing_lock:
-            self._bar_recovery_cancel.clear()
             try:
                 if (self._grok_native_producer_factory is not None
                         and self._grok_native_producer.review._closed):
