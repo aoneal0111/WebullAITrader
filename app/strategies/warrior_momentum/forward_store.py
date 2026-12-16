@@ -109,6 +109,24 @@ class ForwardCaptureStore:
             ).fetchall()
         return self._materialize(rows)
 
+    def stream_records_for_runtime_recovery(self) -> Iterator[CaptureRecord]:
+        """Read capture history without retaining a database-sized result tuple.
+
+        Recovery must preserve sequence ordering and historical lifecycle
+        attribution. Keep the SQLite connection owned by this generator.
+        """
+        connection = self._connect()
+        try:
+            cursor = connection.execute(
+                "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
+                "FROM capture_records NOT INDEXED ORDER BY sequence",
+            )
+            while rows := cursor.fetchmany(256):
+                for record in self._materialize(rows):
+                    yield record
+        finally:
+            connection.close()
+
     def records_for_bar_recovery(
         self, *, cancelled: Callable[[], bool] | None = None,
     ) -> Iterator[CaptureRecord]:
