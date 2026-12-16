@@ -1,3 +1,6 @@
+import json
+import sqlite3
+
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -135,7 +138,7 @@ def test_research_module_does_not_change_production_selection_or_micro_pullback(
     assert "import order" not in source.lower()
 
 
-def test_future_bars_cannot_change_frozen_geometry_and_capture_is_read_only() -> None:
+def test_future_bars_cannot_change_frozen_geometry_and_capture_is_read_only(tmp_path: Path) -> None:
     bars = _aemd_bars()
     detection = detect_post_gap_reclaim(bars[:10], _context())
     assert detection.plan is not None
@@ -148,10 +151,69 @@ def test_future_bars_cannot_change_frozen_geometry_and_capture_is_read_only() ->
     assert detection.plan == original
     assert detect_post_gap_reclaim(bars[:10] + (altered_future,), _context()).plan == original
     assert altered_future.timestamp > original.created_after_bar
-    path = Path("data/warrior_momentum_v1_forward/forward_capture.sqlite3")
-    if path.exists():
-        before = path.stat().st_size
-        opportunities = analyze_capture(path)
-        after = path.stat().st_size
-        assert before == after
-        assert any(item.symbol == "AEMD" for item in opportunities)
+    # Synthetic capture prevents this test from reading the operational database.
+    path = tmp_path / "forward_capture.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "CREATE TABLE capture_records ("
+            "sequence INTEGER PRIMARY KEY, symbol TEXT, record_type TEXT, "
+            "timestamp TEXT, payload_json TEXT)"
+        )
+        for bar in bars:
+            payload = {
+                "bar_timestamp": bar.timestamp.isoformat(),
+                "open": str(bar.open),
+                "high": str(bar.high),
+                "low": str(bar.low),
+                "close": str(bar.close),
+                "volume": str(bar.volume),
+            }
+            connection.execute(
+                "INSERT INTO capture_records "
+                "(symbol, record_type, timestamp, payload_json) "
+                "VALUES (?, ?, ?, ?)",
+                ("AEMD", "MINUTE_BAR", bar.timestamp.isoformat(), json.dumps(payload)),
+            )
+        decision_bar = bars[9]
+        decision = {
+            "session": "REGULAR",
+            "bar_timestamps": [decision_bar.timestamp.isoformat()],
+            "discovery_status": "PASSED",
+            "observation": {
+                "price": "2.55", "previous_close": "2.19",
+                "current_volume": "720000", "average_30_day_volume": "10000",
+                "bid": "2.54", "ask": "2.55", "float_shares": "711136",
+            },
+            "features": {"distance_from_hod_percent": "8.9"},
+        }
+        connection.execute(
+            "INSERT INTO capture_records "
+            "(symbol, record_type, timestamp, payload_json) "
+            "VALUES (?, ?, ?, ?)",
+            ("AEMD", "DECISION", decision_bar.timestamp.isoformat(), json.dumps(decision)),
+        )
+        # The gap starts at bars[7]. The analyzer intentionally excludes
+        # gaps that start before the first recorded decision.
+        first_decision_bar = bars[7]
+        first_decision = {
+            **decision,
+            "bar_timestamps": [first_decision_bar.timestamp.isoformat()],
+        }
+        connection.execute(
+            "INSERT INTO capture_records "
+            "(symbol, record_type, timestamp, payload_json) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                "AEMD", "DECISION", first_decision_bar.timestamp.isoformat(),
+                json.dumps(first_decision),
+            ),
+        )
+
+    before = path.read_bytes()
+    opportunities = analyze_capture(path)
+    after = path.read_bytes()
+    assert before == after
+    assert len(opportunities) == 1
+    assert opportunities[0].symbol == "AEMD"
+    assert opportunities[0].post_gap_bars == 6
+    assert opportunities[0].detections[0] is not None
