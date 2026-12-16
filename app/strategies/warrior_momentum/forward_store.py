@@ -134,7 +134,7 @@ class ForwardCaptureStore:
             cursor = connection.execute(
                 "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
                 "FROM capture_records NOT INDEXED "
-                "WHERE record_type IN (?,?,?,?,?,?) "
+                "WHERE record_type IN (?,?,?,?,?,?,?,?) "
                 "OR instr(payload_json, '\"lifecycle_id\"') > 0 "
                 "OR instr(payload_json, '\"generation_id\"') > 0 "
                 "OR instr(payload_json, '\"entry_trigger\"') > 0 "
@@ -146,6 +146,8 @@ class ForwardCaptureStore:
                     CaptureRecordType.MANAGEMENT_CONTEXT.value,
                     CaptureRecordType.STATE_TRANSITION.value,
                     CaptureRecordType.COUNTERFACTUAL.value,
+                    CaptureRecordType.SHADOW_EVALUATION.value,
+                    CaptureRecordType.SHADOW_OUTCOME.value,
                 ),
             )
             while True:
