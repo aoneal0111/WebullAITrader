@@ -775,3 +775,88 @@ def test_actual_runtime_recovery_discards_unattributed_exit_and_closed_context(t
         assert service._paper == {}
     finally:
         writer.close()
+
+
+def _old_valid_paper_position_records(*, context_overrides=None):
+    """One complete old-generation PAPER position, with a partial target."""
+    entry = {
+        'action': 'ENTRY', 'lifecycle_id': 'old-valid-paper-lifecycle',
+        'paper_campaign_id': 'OLDER_CAMPAIGN',
+        'filled_shares': 30, 'fill_price': '10',
+        'session': 'REGULAR', 'momentum_score': '88',
+        'setup': 'HIGH_OF_DAY_BREAKOUT', 'entry_trigger': '10',
+        'structural_stop': '9', 'stop_model': 'BREAKOUT_LEVEL',
+        'risk_per_share': '1', 'targets': ['11', '12', '13'],
+        'catalyst_state': 'TRUE', 'relative_volume': '5',
+    }
+    context = {
+        'lifecycle_id': 'old-valid-paper-lifecycle',
+        'paper_campaign_id': 'OLDER_CAMPAIGN',
+        'environment': 'PAPER', 'strategy': 'WARRIOR_MOMENTUM_V1',
+        'phase': 'MANAGING', 'stop': '10.75',
+        'structural_stop': '9', 'planned_entry': '10',
+        'remaining': 20, 'managed_quantity': 30,
+        'first_taken': True, 'second_taken': False,
+        'realized_from_partials': '10',
+        'profit_defense_armed': True,
+        'profit_defense_stop_tightened': True,
+    }
+    if context_overrides:
+        context.update(context_overrides)
+    return (
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'START', 'configuration_fingerprint': 'old-generation',
+        }, 0),
+        record(CaptureRecordType.PAPER_FILL, entry, 1),
+        record(CaptureRecordType.PAPER_FILL, {
+            'action': 'EXIT', 'lifecycle_id': 'old-valid-paper-lifecycle',
+            'paper_campaign_id': 'OLDER_CAMPAIGN',
+            'filled_shares': 10, 'fill_price': '11',
+            'label': 'FIRST_TARGET',
+        }, 2),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT, context, 3),
+        record(CaptureRecordType.OBSERVATION_SESSION, {'action': 'END'}, 4),
+    )
+
+
+@pytest.mark.parametrize('broker_quantity,overrides,expected_restored', [
+    (20, {}, True),
+    (0, {}, False),
+    (20, {'structural_stop': '8.50'}, False),
+    (20, {'environment': 'LIVE'}, False),
+    (20, {'phase': 'CLOSED'}, False),
+    (20, {'planned_entry': '10.50'}, False),
+])
+def test_actual_prior_campaign_paper_recovery_requires_proven_context(
+    tmp_path, broker_quantity, overrides, expected_restored,
+):
+    """Migration across campaigns needs a complete immutable ENTRY/context match."""
+    store = ForwardCaptureStore(tmp_path / 'prior-campaign.sqlite3')
+    store.append_batch(_old_valid_paper_position_records(
+        context_overrides=overrides,
+    ))
+    writer = ForwardCaptureWriter(store)
+    submit_calls = []
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda symbol: broker_quantity,
+            paper_entry_submitter=lambda *args: submit_calls.append(args),
+            paper_exit_submitter=lambda *args: submit_calls.append(args),
+        )
+        if expected_restored:
+            assert set(service._paper) == {'XYZ'}
+            state = service._paper['XYZ']
+            assert state.remaining == 20
+            assert state.initial_quantity == 30
+            assert state.stop == Decimal('10.75')
+            assert state.first_taken is True
+            assert state.second_taken is False
+            assert state.profit_defense_stop_tightened is True
+            assert state.realized_from_partials == Decimal('10')
+        else:
+            assert service._paper == {}
+        assert submit_calls == []
+    finally:
+        writer.close()
