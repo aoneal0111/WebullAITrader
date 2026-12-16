@@ -313,3 +313,14 @@ def test_shadow_recovery_does_not_materialize_full_capture_history(tmp_path, mon
     assert analyzer._active == {}
     assert store.records_materialized_total() == 0
     assert peak < 12 * 1024 * 1024
+
+
+def test_synthetic_benchmark_reports_process_working_set_on_windows():
+    import os
+    from tools.atlas_pr161_synthetic_startup_benchmark import _rss_bytes
+
+    rss = _rss_bytes()
+    if os.name == "nt":
+        assert isinstance(rss, int) and rss > 0
+    elif rss is not None:
+        assert isinstance(rss, int) and rss > 0
