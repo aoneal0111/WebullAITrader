@@ -1263,3 +1263,60 @@ def test_actual_paper_recovery_reconciles_durable_bracket_without_duplicates(
             assert len(bridge.submissions) == expected
     finally:
         writer.close()
+
+
+@pytest.mark.parametrize('fault', [
+    'duplicate_stop', 'foreign_target', 'accepted_target_not_durable',
+])
+def test_actual_paper_recovery_refuses_contradictory_or_undurable_bracket(
+    tmp_path, fault,
+):
+    from app.strategies.warrior_momentum.forward_runtime import lifecycle_identity
+
+    store = ForwardCaptureStore(tmp_path / 'contradictory-bracket.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+    bridge = _IsolatedPaperBracketBridge()
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: 20,
+            paper_exit_submitter=bridge.submit_exit,
+        )
+        state = service._paper['XYZ']
+        identity = lifecycle_identity(state.signal)
+        bridge.filled.append(bridge._order(
+            'XYZ', 0, Decimal('11'), 'FIRST_TARGET', identity,
+            filled=state.first_quantity, terminal=True,
+        ))
+        stop = bridge._order('XYZ', 20, state.stop, 'STOP', identity)
+        bridge.working.append(stop)
+        if fault == 'duplicate_stop':
+            bridge.working.append(bridge._order(
+                'XYZ', 20, state.stop, 'STOP', identity,
+            ))
+        elif fault == 'foreign_target':
+            bridge.working.append(bridge._order(
+                'XYZ', state.second_quantity, Decimal('12'),
+                'SECOND_TARGET', 'foreign-generation',
+            ))
+        else:
+            bridge.durable = False
+        result = service.reconcile_authoritative_protection('XYZ', NOW)
+        assert result is False
+        if fault == 'foreign_target':
+            assert bridge.submissions == []
+        if fault == 'accepted_target_not_durable':
+            assert any(call[3] == 'SECOND_TARGET' for call in bridge.submissions)
+            assert service._durable_exit_leg(
+                state, 'SECOND_TARGET', desired_quantity=state.second_quantity,
+                desired_price=Decimal('12'),
+            ).is_exact is False
+        if fault == 'duplicate_stop':
+            assert service._durable_exit_leg(
+                state, 'STOP', desired_quantity=20,
+                desired_price=state.stop,
+            ).is_exact is False
+    finally:
+        writer.close()
