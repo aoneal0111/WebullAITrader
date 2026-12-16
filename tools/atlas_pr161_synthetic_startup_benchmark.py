@@ -171,6 +171,8 @@ def main() -> int:
             store.append_batch(tuple(mixed))
         print(f"BENCH_BUILD_SECONDS={perf_counter()-populate_start:.3f}", flush=True)
         print(f"BENCH_DB_BYTES={path.stat().st_size}", flush=True)
+        # Startup creates its own ForwardCaptureStore, so the preparation
+        # store counter must not be used to report startup materialization.
         store_materialized_before = store.records_materialized_total()
 
         baseline_rss = _rss_bytes()
@@ -198,8 +200,15 @@ def main() -> int:
             print(f"STARTUP_SECONDS={startup_seconds:.3f}", flush=True)
             print(f"PEAK_PYTHON_ALLOCATED_BYTES={peak_python}", flush=True)
             print(f"RESTORED_BARS={len(restored)}", flush=True)
+            startup_store = sidecar._store
+            if startup_store is None or startup_store is store:
+                raise AssertionError("startup must own a separately measured capture store")
             print(
-                f"RECOVERY_RECORDS_MATERIALIZED={store.records_materialized_total() - store_materialized_before}",
+                f"RECOVERY_RECORDS_MATERIALIZED={startup_store.records_materialized_total()}",
+                flush=True,
+            )
+            print(
+                f"POPULATION_STORE_MATERIALIZED_DELTA={store.records_materialized_total() - store_materialized_before}",
                 flush=True,
             )
             if len(restored) != 120:
@@ -227,7 +236,7 @@ def main() -> int:
         # completed worker/sidecar references are released and collect before
         # leaving the temporary directory. Cleanup errors must still fail the
         # benchmark; never report success until the directory is gone.
-        del restored, bars, items, sidecar, store
+        del restored, startup_store, bars, items, sidecar, store
         gc.collect()
     print("BENCH_CLEANUP=PASS", flush=True)
     print("BENCH_STATUS=PASS", flush=True)
