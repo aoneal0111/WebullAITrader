@@ -111,6 +111,7 @@ class ForwardCaptureStore:
 
     def stream_records_for_runtime_recovery(
         self, *, cancelled: Callable[[], bool] | None = None,
+        include_bars: bool = True,
     ) -> Iterator[CaptureRecord]:
         """Read capture history without retaining a database-sized result tuple.
 
@@ -131,24 +132,27 @@ class ForwardCaptureStore:
             # fills/contexts. Preserve additional arbitrary legacy provenance
             # only when it carries lifecycle or signal-identity fields.
             # The primary-key walk avoids an all-history ORDER BY sort.
+            types = (
+                CaptureRecordType.OBSERVATION_SESSION.value,
+                CaptureRecordType.PAPER_FILL.value,
+                CaptureRecordType.MANAGEMENT_CONTEXT.value,
+                CaptureRecordType.STATE_TRANSITION.value,
+                CaptureRecordType.COUNTERFACTUAL.value,
+                CaptureRecordType.SHADOW_EVALUATION.value,
+                CaptureRecordType.SHADOW_OUTCOME.value,
+            )
+            if include_bars:
+                types += (CaptureRecordType.MINUTE_BAR.value,)
+            placeholders = ",".join("?" for _ in types)
             cursor = connection.execute(
                 "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
                 "FROM capture_records NOT INDEXED "
-                "WHERE record_type IN (?,?,?,?,?,?,?,?) "
+                f"WHERE record_type IN ({placeholders}) "
                 "OR instr(payload_json, '\"lifecycle_id\"') > 0 "
                 "OR instr(payload_json, '\"generation_id\"') > 0 "
                 "OR instr(payload_json, '\"entry_trigger\"') > 0 "
                 "ORDER BY sequence",
-                (
-                    CaptureRecordType.OBSERVATION_SESSION.value,
-                    CaptureRecordType.MINUTE_BAR.value,
-                    CaptureRecordType.PAPER_FILL.value,
-                    CaptureRecordType.MANAGEMENT_CONTEXT.value,
-                    CaptureRecordType.STATE_TRANSITION.value,
-                    CaptureRecordType.COUNTERFACTUAL.value,
-                    CaptureRecordType.SHADOW_EVALUATION.value,
-                    CaptureRecordType.SHADOW_OUTCOME.value,
-                ),
+                types,
             )
             while True:
                 if cancelled is not None and cancelled():
