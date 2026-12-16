@@ -950,3 +950,121 @@ def test_synthetic_indexed_actual_recovery_refuses_unbounded_records(tmp_path):
     with sqlite3.connect(store.path) as conn:
         with pytest.raises(RuntimeError, match='ROW_LIMIT_EXCEEDED'):
             synthetic_indexed_runtime_records(conn, max_rows=10)
+
+
+@pytest.mark.parametrize('case,expected_exact,expected_active', [
+    ('valid', True, 1),
+    ('duplicate', False, 2),
+    ('undersized', False, 1),
+    ('below_tightened_stop', False, 1),
+    ('wrong_lifecycle', False, 0),
+    ('terminal', False, 0),
+    ('wrong_side', False, 0),
+    ('wrong_order_type', False, 0),
+])
+def test_actual_durable_stop_recognition_requires_unique_correct_ledger_leg(
+    tmp_path, case, expected_exact, expected_active,
+):
+    """Offline durable-ledger read cannot mistake duplicate/weak stops for proof."""
+    from types import SimpleNamespace
+    from app.strategies.warrior_momentum.forward_runtime import lifecycle_identity
+
+    store = ForwardCaptureStore(tmp_path / 'canonical-stop-fixture.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+    calls = []
+
+    class FakeBook:
+        def __init__(self):
+            self.orders = ()
+
+        def open_orders_for_symbol(self, symbol):
+            assert symbol == 'XYZ'
+            return self.orders
+
+    class FakeBridge:
+        def __init__(self):
+            self.order_book = FakeBook()
+
+        def submit_exit(self, *args):
+            calls.append(args)
+            raise AssertionError('read-only durable order inspection submitted an order')
+
+    bridge = FakeBridge()
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _symbol: 20,
+            paper_exit_submitter=bridge.submit_exit,
+        )
+        state = service._paper['XYZ']
+        identity = lifecycle_identity(state.signal)
+
+        def order(*, lifecycle=identity, quantity=20, stop=Decimal('10.75'),
+                  side='SELL', order_type='STOP', terminal=False):
+            request = SimpleNamespace(
+                side=SimpleNamespace(value=side),
+                order_type=SimpleNamespace(value=order_type),
+                strategy_lifecycle_id=lifecycle,
+                execution_reason='STOP',
+                stop_price=stop,
+            )
+            return SimpleNamespace(
+                request=request,
+                remaining_quantity=quantity,
+                is_terminal=terminal,
+            )
+
+        base = order()
+        if case == 'valid':
+            orders = (base,)
+        elif case == 'duplicate':
+            orders = (base, base)
+        elif case == 'undersized':
+            orders = (order(quantity=19),)
+        elif case == 'below_tightened_stop':
+            orders = (order(stop=Decimal('10.50')),)
+        elif case == 'wrong_lifecycle':
+            orders = (order(lifecycle='unrelated-generation'),)
+        elif case == 'terminal':
+            orders = (order(terminal=True),)
+        elif case == 'wrong_side':
+            orders = (order(side='BUY'),)
+        elif case == 'wrong_order_type':
+            orders = (order(order_type='LIMIT'),)
+        else:
+            raise AssertionError(case)
+        bridge.order_book.orders = orders
+        leg = service._durable_exit_leg(
+            state, 'STOP', desired_quantity=20,
+            desired_price=Decimal('10.75'),
+        )
+        assert leg.is_exact is expected_exact
+        assert len(leg.active_orders) == expected_active
+        assert calls == []
+    finally:
+        writer.close()
+
+
+def test_actual_recovered_position_is_not_assumed_broker_protected(tmp_path):
+    """A recovered internal stop is not evidence of an actual working STOP order."""
+    store = ForwardCaptureStore(tmp_path / 'unproven-protection.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: 20,
+        )
+        state = service._paper['XYZ']
+        assert state.remaining == 20
+        assert state.stop == Decimal('10.75')
+        assert state.protection_reconciled is False
+        assert not service._durable_exit_leg(
+            state, 'STOP', desired_quantity=20,
+            desired_price=state.stop,
+        ).is_exact
+    finally:
+        writer.close()
