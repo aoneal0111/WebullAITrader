@@ -74,3 +74,45 @@ def compare_synthetic_lifecycle_rows(
         matching=matching,
         types=tuple(sorted(counts.items())),
     )
+
+
+def synthetic_indexed_runtime_records(
+    connection: sqlite3.Connection, *, max_rows: int = 10000,
+) -> tuple[tuple, ...]:
+    """Enumerate *all* types via existing type index, then restore sequence.
+
+    This is NOT a production recovery optimization: the complete synthetic
+    fixture is materialized and the row cap is mandatory. Including every type
+    preserves arbitrary legacy lifecycle attribution in nonstandard records.
+    """
+    if not 1 <= max_rows <= 100000:
+        raise ValueError("max_rows must be 1..100000")
+    total = connection.execute("SELECT COUNT(*) FROM capture_records").fetchone()[0]
+    if total > max_rows:
+        raise RuntimeError("SYNTHETIC_RUNTIME_ROW_LIMIT_EXCEEDED")
+    rows = []
+    columns = (
+        "sequence,schema_version,record_id,record_type,"
+        "symbol,timestamp,payload_json"
+    )
+    types = (
+        kind for kind, in connection.execute(
+            "SELECT DISTINCT record_type FROM capture_records"
+        )
+    )
+    for kind in types:
+        statement = (
+            f"SELECT {columns} FROM capture_records "
+            "WHERE record_type=? ORDER BY timestamp,sequence"
+        )
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN " + statement, (kind,),
+        ).fetchall()
+        details = " | ".join(str(row[3]).upper() for row in plan)
+        if "USING INDEX CAPTURE_TYPE_TIME" not in details or "TEMP B-TREE" in details:
+            raise RuntimeError("SYNTHETIC_RUNTIME_INDEX_NOT_USED")
+        rows.extend(connection.execute(statement, (kind,)))
+    rows.sort(key=lambda row: row[0])
+    if len(rows) != total:
+        raise AssertionError("SYNTHETIC_INDEXED_RUNTIME_ROWS_MISSING")
+    return tuple(rows)
