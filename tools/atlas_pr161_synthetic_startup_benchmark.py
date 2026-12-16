@@ -80,11 +80,17 @@ def main() -> int:
         "--payload-bytes", type=int, default=512,
         help="Approximate filler bytes per diagnostic record.",
     )
+    parser.add_argument(
+        "--mixed-records", type=int, default=0,
+        help="Additional synthetic lifecycle/shadow/state records (default: 0).",
+    )
     args = parser.parse_args()
     if not 1 <= args.diagnostics <= 250000:
         parser.error("--diagnostics must be between 1 and 250000")
     if not 0 <= args.payload_bytes <= 2048:
         parser.error("--payload-bytes must be between 0 and 2048")
+    if not 0 <= args.mixed_records <= 200000:
+        parser.error("--mixed-records must be between 0 and 200000")
 
     base = datetime(2026, 11, 16, 18, tzinfo=UTC)
     with tempfile.TemporaryDirectory(prefix="atlas-pr161-synthetic-") as directory:
@@ -97,6 +103,7 @@ def main() -> int:
         print("BENCH_SOURCE=SYNTHETIC_TEMP_ONLY", flush=True)
         print("BENCH_PAPER_ONLY=YES", flush=True)
         print(f"BENCH_DIAGNOSTIC_ROWS={args.diagnostics}", flush=True)
+        print(f"BENCH_MIXED_ROWS={args.mixed_records}", flush=True)
         populate_start = perf_counter()
         for start in range(0, args.diagnostics, 500):
             items = tuple(
@@ -124,8 +131,47 @@ def main() -> int:
             for i in reversed(range(200))
         )
         store.append_batch(bars)
+        # Supplement diagnostic-heavy history with stateful but non-executable
+        # capture evidence. The shadow items are explicitly phase-A research
+        # observations, so they cannot create orders or runtime evaluations.
+        mixed_types = (
+            CaptureRecordType.OBSERVATION_SESSION,
+            CaptureRecordType.STATE_TRANSITION,
+            CaptureRecordType.COUNTERFACTUAL,
+            CaptureRecordType.MANAGEMENT_CONTEXT,
+            CaptureRecordType.SHADOW_EVALUATION,
+            CaptureRecordType.SHADOW_OUTCOME,
+            CaptureRecordType.DECISION,
+        )
+        for first in range(0, args.mixed_records, 500):
+            mixed = []
+            for i in range(first, min(first + 500, args.mixed_records)):
+                kind = mixed_types[i % len(mixed_types)]
+                if kind is CaptureRecordType.OBSERVATION_SESSION:
+                    payload = {
+                        "action": "START" if (i // len(mixed_types)) % 2 == 0 else "END",
+                        "configuration_fingerprint": fingerprint,
+                        "trading_date": base.date().isoformat(),
+                    }
+                elif kind is CaptureRecordType.STATE_TRANSITION:
+                    payload = {"to": "WATCH", "configuration_fingerprint": fingerprint}
+                elif kind is CaptureRecordType.COUNTERFACTUAL:
+                    payload = {"action": "END", "configuration_fingerprint": fingerprint}
+                elif kind is CaptureRecordType.MANAGEMENT_CONTEXT:
+                    # No broker/account source, no open position, no authority.
+                    payload = {"phase": "CLOSED", "configuration_fingerprint": fingerprint}
+                elif kind in (CaptureRecordType.SHADOW_EVALUATION, CaptureRecordType.SHADOW_OUTCOME):
+                    payload = {"shadow_version": "PHASE_A", "configuration_fingerprint": fingerprint}
+                else:
+                    payload = {"reason": "SYNTHETIC", "configuration_fingerprint": fingerprint}
+                mixed.append(CaptureRecord.create(
+                    kind, "MIX", base + timedelta(microseconds=i),
+                    payload, identity_parts=("benchmark-mixed", str(i)),
+                ))
+            store.append_batch(tuple(mixed))
         print(f"BENCH_BUILD_SECONDS={perf_counter()-populate_start:.3f}", flush=True)
         print(f"BENCH_DB_BYTES={path.stat().st_size}", flush=True)
+        store_materialized_before = store.records_materialized_total()
 
         baseline_rss = _rss_bytes()
         peak_rss = [baseline_rss or 0]
@@ -152,6 +198,10 @@ def main() -> int:
             print(f"STARTUP_SECONDS={startup_seconds:.3f}", flush=True)
             print(f"PEAK_PYTHON_ALLOCATED_BYTES={peak_python}", flush=True)
             print(f"RESTORED_BARS={len(restored)}", flush=True)
+            print(
+                f"RECOVERY_RECORDS_MATERIALIZED={store.records_materialized_total() - store_materialized_before}",
+                flush=True,
+            )
             if len(restored) != 120:
                 raise AssertionError("Expected exactly 120 newest historical bars")
             if restored[0].timestamp != base + timedelta(minutes=80):
