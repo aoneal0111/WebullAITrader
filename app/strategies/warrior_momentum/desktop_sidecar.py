@@ -808,6 +808,7 @@ class WarriorDesktopSidecar:
                     async_observation_records=self._async_observation_records,
                     async_decision_intelligence=self._async_decision_intelligence,
                     strategy_ownership=self._strategy_ownership,
+                    recovery_cancelled=self._bar_recovery_cancel.is_set,
                 )
                 performance_diagnostics.record_component_duration(
                     "warrior.startup.forward_service_create",
