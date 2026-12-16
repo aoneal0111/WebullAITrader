@@ -9,9 +9,7 @@ Do not run it on the operational database or its forensic snapshot.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
 from dataclasses import dataclass
-from hashlib import sha256
 import sqlite3
 
 # Include immutable session boundaries for old records that inherit fingerprint
@@ -30,14 +28,6 @@ class Comparison:
     indexed_rows: int
     matching: bool
     types: tuple[tuple[str, int], ...]
-
-
-def _fingerprints(rows: Iterable[tuple]) -> Counter[str]:
-    fingerprints: Counter[str] = Counter()
-    for row in rows:
-        digest = sha256(repr(row).encode("utf-8")).hexdigest()
-        fingerprints[digest] += 1
-    return fingerprints
 
 
 def compare_synthetic_lifecycle_rows(
