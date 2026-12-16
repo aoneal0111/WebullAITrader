@@ -103,6 +103,7 @@ def main() -> int:
         sampler.start()
         tracemalloc.start()
         started = False
+        restored = []
         try:
             start = perf_counter()
             sidecar.start("PAPER")
