@@ -2,6 +2,7 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import sqlite3
+import tracemalloc
 from threading import Event, Thread
 import pytest
 
@@ -129,3 +130,32 @@ def test_stop_interrupts_recovery_while_processing_lock_is_held(tmp_path, monkey
     assert not recovery_thread.is_alive()
     assert not stop_thread.is_alive()
     assert failures == ['Warrior bar recovery cancelled']
+
+
+def test_recovery_stream_memory_stays_bounded_with_large_unrelated_history(tmp_path):
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, storage_path=tmp_path / 'capture.sqlite3',
+    )
+    store = ForwardCaptureStore(sidecar.storage_path)
+    fp = sidecar.configuration_fingerprint
+    # Large unrelated diagnostic volume must not be decoded as bar history.
+    for start in range(0, 12000, 1000):
+        diagnostics = tuple(
+            record(CaptureRecordType.LATENCY_DIAGNOSTIC,
+                   dict(index=i, filler='x' * 512), i)
+            for i in range(start, start + 1000)
+        )
+        store.append_batch(diagnostics)
+    store.append_batch(tuple(bar(i, fp) for i in reversed(range(160))))
+    sidecar._store = store
+
+    tracemalloc.start()
+    try:
+        sidecar._restore_bars()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert store.records_materialized_total() == 160
+    assert len(sidecar._bars['XYZ']) == 120
+    assert sidecar._bars['XYZ'][0].timestamp == NOW + timedelta(minutes=40)
+    assert peak < 12 * 1024 * 1024
