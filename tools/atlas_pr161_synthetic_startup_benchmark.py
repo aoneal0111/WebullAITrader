@@ -9,7 +9,9 @@ market-data source, account connector, or operational capture path is used.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gc
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import tempfile
@@ -25,11 +27,47 @@ from app.strategies.warrior_momentum.forward_store import ForwardCaptureStore
 
 
 def _rss_bytes() -> int | None:
+    """Measure process working-set bytes, including SQLite's native allocations."""
+    if os.name == "nt":
+        # Windows PROCESS_MEMORY_COUNTERS. ctypes avoids a psutil dependency
+        # in the operator's standard Python environment.
+        size_t = ctypes.c_size_t
+
+        class ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", size_t),
+                ("WorkingSetSize", size_t),
+                ("QuotaPeakPagedPoolUsage", size_t),
+                ("QuotaPagedPoolUsage", size_t),
+                ("QuotaPeakNonPagedPoolUsage", size_t),
+                ("QuotaNonPagedPoolUsage", size_t),
+                ("PagefileUsage", size_t),
+                ("PeakPagefileUsage", size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = (
+            ctypes.c_void_p,
+            ctypes.POINTER(ProcessMemoryCounters),
+            ctypes.c_ulong,
+        )
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if not psapi.GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb,
+        ):
+            raise OSError(ctypes.get_last_error(), "GetProcessMemoryInfo failed")
+        return int(counters.WorkingSetSize)
     try:
         import psutil  # type: ignore[import-not-found]
     except ImportError:
         return None
-    return psutil.Process().memory_info().rss
+    return int(psutil.Process().memory_info().rss)
 
 
 def main() -> int:
@@ -133,7 +171,7 @@ def main() -> int:
             print(f"RSS_PEAK_BYTES={peak_rss[0]}", flush=True)
             print(f"RSS_PEAK_DELTA_BYTES={peak_rss[0]-baseline_rss}", flush=True)
         else:
-            print("RSS_MEASUREMENT=UNAVAILABLE_INSTALL_PSUTIL_OPTIONAL", flush=True)
+            print("RSS_MEASUREMENT=UNAVAILABLE_ON_THIS_PLATFORM", flush=True)
         # On Windows a SQLite connection held alive in a reference cycle
         # prevents TemporaryDirectory from unlinking the database. Ensure
         # completed worker/sidecar references are released and collect before
