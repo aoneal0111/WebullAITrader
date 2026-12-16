@@ -339,6 +339,7 @@ class ShadowOpportunityAnalyzer:
         with closing(self.store.stream_records_for_runtime_recovery(
             cancelled=self._recovery_cancelled,
             include_bars=False,
+            shadow_only=True,
         )) as source:
             for record, fingerprint in records_with_configuration_fingerprint(source):
                 if (
