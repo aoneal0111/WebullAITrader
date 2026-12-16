@@ -443,19 +443,39 @@ def test_runtime_reader_preserves_paper_lifecycle_evidence_and_sql_order(tmp_pat
     assert store.records_materialized_total() == len(observed)
 
 
+def _create_closed_readonly_audit_fixture(path):
+    """Fixture uses a fully closed, journal-free SQLite DB, not a WAL writer."""
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript("""
+            CREATE TABLE capture_metadata (
+                singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL
+            );
+            CREATE TABLE capture_records (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id TEXT NOT NULL UNIQUE,
+                schema_version INTEGER NOT NULL,
+                record_type TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+        """)
+        connection.commit()
+    finally:
+        connection.close()
+
+
 def test_readonly_capture_audit_does_not_change_database_or_sidecars(tmp_path):
     from tools.atlas_pr161_readonly_capture_audit import inspect_capture_database
 
-    store = ForwardCaptureStore(tmp_path / 'capture.sqlite3')
-    store.append_batch((
-        record(CaptureRecordType.OBSERVATION_SESSION,
-               {'action': 'START', 'configuration_fingerprint': 'fp'}),
-        bar(1, 'fp'),
-    ))
-    before = store.path.stat()
+    path = tmp_path / 'capture.sqlite3'
+    _create_closed_readonly_audit_fixture(path)
+    assert not (tmp_path / 'capture.sqlite3-wal').exists()
+    before = path.stat()
     before_artifacts = sorted(p.name for p in tmp_path.iterdir())
-    result = inspect_capture_database(store.path)
-    after = store.path.stat()
+    result = inspect_capture_database(path)
+    after = path.stat()
     assert result['audit_status'] == 'PASS'
     assert result['payload_rows_read'] == 0
     assert result['full_history_timing_measured'] is False
@@ -469,12 +489,12 @@ def test_readonly_capture_audit_does_not_change_database_or_sidecars(tmp_path):
 def test_readonly_capture_audit_refuses_nonempty_wal(tmp_path):
     from tools.atlas_pr161_readonly_capture_audit import inspect_capture_database
 
-    store = ForwardCaptureStore(tmp_path / 'capture.sqlite3')
+    path = tmp_path / 'capture.sqlite3'
+    _create_closed_readonly_audit_fixture(path)
+    # Simulate pending WAL evidence without opening a WAL-mode SQLite handle.
     wal = tmp_path / 'capture.sqlite3-wal'
     wal.write_bytes(b'pending-evidence')
-    try:
-        with pytest.raises(RuntimeError, match='NONEMPTY_WAL_PRESENT'):
-            inspect_capture_database(store.path)
-        assert wal.read_bytes() == b'pending-evidence'
-    finally:
-        wal.unlink()
+    with pytest.raises(RuntimeError, match='NONEMPTY_WAL_PRESENT'):
+        inspect_capture_database(path)
+    assert wal.read_bytes() == b'pending-evidence'
+    assert wal.stat().st_size == len(b'pending-evidence')
