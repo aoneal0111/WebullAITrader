@@ -112,6 +112,7 @@ class ForwardCaptureStore:
     def stream_records_for_runtime_recovery(
         self, *, cancelled: Callable[[], bool] | None = None,
         include_bars: bool = True,
+        shadow_only: bool = False,
     ) -> Iterator[CaptureRecord]:
         """Read capture history without retaining a database-sized result tuple.
 
@@ -141,16 +142,29 @@ class ForwardCaptureStore:
                 CaptureRecordType.SHADOW_EVALUATION.value,
                 CaptureRecordType.SHADOW_OUTCOME.value,
             )
-            if include_bars:
+            if shadow_only:
+                # Shadow recovery needs only the observation session identity
+                # boundaries and shadow records. Never decode the general
+                # lifecycle stream in its first pass.
+                types = (
+                    CaptureRecordType.OBSERVATION_SESSION.value,
+                    CaptureRecordType.SHADOW_EVALUATION.value,
+                    CaptureRecordType.SHADOW_OUTCOME.value,
+                )
+            elif include_bars:
                 types += (CaptureRecordType.MINUTE_BAR.value,)
             placeholders = ",".join("?" for _ in types)
+            legacy_provenance_clause = (
+                "" if shadow_only else
+                "OR instr(payload_json, '\"lifecycle_id\"') > 0 "
+                "OR instr(payload_json, '\"generation_id\"') > 0 "
+                "OR instr(payload_json, '\"entry_trigger\"') > 0 "
+            )
             cursor = connection.execute(
                 "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
                 "FROM capture_records NOT INDEXED "
                 f"WHERE record_type IN ({placeholders}) "
-                "OR instr(payload_json, '\"lifecycle_id\"') > 0 "
-                "OR instr(payload_json, '\"generation_id\"') > 0 "
-                "OR instr(payload_json, '\"entry_trigger\"') > 0 "
+                f"{legacy_provenance_clause}"
                 "ORDER BY sequence",
                 types,
             )
