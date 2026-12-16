@@ -203,8 +203,13 @@ def main() -> int:
             startup_store = sidecar._store
             if startup_store is None or startup_store is store:
                 raise AssertionError("startup must own a separately measured capture store")
+            recovered_count = startup_store.records_materialized_total()
+            if recovered_count < len(restored):
+                raise AssertionError(
+                    "startup capture store did not account for restored bars"
+                )
             print(
-                f"RECOVERY_RECORDS_MATERIALIZED={startup_store.records_materialized_total()}",
+                f"RECOVERY_RECORDS_MATERIALIZED={recovered_count}",
                 flush=True,
             )
             print(
