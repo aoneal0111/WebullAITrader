@@ -404,12 +404,14 @@ class WarriorForwardCaptureService:
         paper_entry_reviewer: Callable[..., object] | None = None,
         paper_entry_review_refresher: Callable[..., object] | None = None,
         observer_context_tap: object | None = None,
+        recovery_cancelled: Callable[[], bool] | None = None,
     ) -> None:
         if observer_context_tap is not None:
             from app.asset_modules.grok_observer_runtime_tap import RuntimeContextTap
             if not isinstance(observer_context_tap,RuntimeContextTap):
                 raise TypeError('Passive RuntimeContextTap required')
         self._observer_context_tap = observer_context_tap
+        self._recovery_cancelled = recovery_cancelled
         self.store = store
         self.writer = writer
         self.config = config
@@ -7094,7 +7096,9 @@ class WarriorForwardCaptureService:
         seen_tails: dict[str, list[datetime]] = {}
         for ordinal, (record, fingerprint) in enumerate(
             records_with_configuration_fingerprint(
-                self.store.stream_records_for_runtime_recovery()
+                self.store.stream_records_for_runtime_recovery(
+                    cancelled=self._recovery_cancelled,
+                )
             )
         ):
             if record.record_type is CaptureRecordType.MINUTE_BAR:
