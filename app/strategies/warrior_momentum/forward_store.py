@@ -109,14 +109,22 @@ class ForwardCaptureStore:
             ).fetchall()
         return self._materialize(rows)
 
-    def stream_records_for_runtime_recovery(self) -> Iterator[CaptureRecord]:
+    def stream_records_for_runtime_recovery(
+        self, *, cancelled: Callable[[], bool] | None = None,
+    ) -> Iterator[CaptureRecord]:
         """Read capture history without retaining a database-sized result tuple.
 
         Recovery must preserve sequence ordering and historical lifecycle
         attribution. Keep the SQLite connection owned by this generator.
         """
         connection = self._connect()
+        if cancelled is not None:
+            connection.set_progress_handler(
+                lambda: 1 if cancelled() else 0, 1000,
+            )
         try:
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Warrior runtime recovery cancelled")
             # The majority of a large capture database is observational
             # evidence. The state machine requires session boundaries,
             # completed bars, transitions, counterfactuals, and authoritative
@@ -140,10 +148,23 @@ class ForwardCaptureStore:
                     CaptureRecordType.COUNTERFACTUAL.value,
                 ),
             )
-            while rows := cursor.fetchmany(256):
+            while True:
+                if cancelled is not None and cancelled():
+                    raise RuntimeError("Warrior runtime recovery cancelled")
+                try:
+                    rows = cursor.fetchmany(256)
+                except sqlite3.OperationalError:
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("Warrior runtime recovery cancelled") from None
+                    raise
+                if not rows:
+                    break
                 for record in self._materialize(rows):
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("Warrior runtime recovery cancelled")
                     yield record
         finally:
+            connection.set_progress_handler(None, 0)
             connection.close()
 
     def records_for_bar_recovery(
