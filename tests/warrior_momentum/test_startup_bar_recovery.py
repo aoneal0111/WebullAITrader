@@ -237,6 +237,8 @@ def test_runtime_recovery_streams_without_full_history_materialization(tmp_path,
     assert observed[0] == NOW + timedelta(minutes=40)
     assert observed[-1] == NOW + timedelta(minutes=159)
     assert peak < 12 * 1024 * 1024
+    # SQL must discard unrelated diagnostic payloads before object creation.
+    assert store.records_materialized_total() == 160
 
 
 def test_runtime_recovery_inherits_legacy_session_identity(tmp_path):
@@ -258,3 +260,30 @@ def test_runtime_recovery_inherits_legacy_session_identity(tmp_path):
         assert service._seen_bars == {('XYZ', NOW + timedelta(minutes=1))}
     finally:
         writer.close()
+
+
+def test_runtime_recovery_cancelled_before_read_releases_connection(tmp_path):
+    store = ForwardCaptureStore(tmp_path / 'cancel-runtime.sqlite3')
+    store.append_batch(tuple(bar(i) for i in range(20)))
+    generator = store.stream_records_for_runtime_recovery(
+        cancelled=lambda: True,
+    )
+    with pytest.raises(RuntimeError, match='runtime recovery cancelled'):
+        next(generator)
+    generator.close()
+    assert store.count() == 20
+
+
+def test_runtime_recovery_cancelled_between_buffered_records(tmp_path):
+    store = ForwardCaptureStore(tmp_path / 'cancel-runtime-batch.sqlite3')
+    store.append_batch(tuple(bar(i) for i in range(30)))
+    signal = [False]
+    generator = store.stream_records_for_runtime_recovery(
+        cancelled=lambda: signal[0],
+    )
+    assert next(generator).record_type is CaptureRecordType.MINUTE_BAR
+    signal[0] = True
+    with pytest.raises(RuntimeError, match='runtime recovery cancelled'):
+        next(generator)
+    generator.close()
+    assert store.count() == 30
