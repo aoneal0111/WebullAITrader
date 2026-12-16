@@ -139,8 +139,6 @@ class ForwardCaptureStore:
                 CaptureRecordType.MANAGEMENT_CONTEXT.value,
                 CaptureRecordType.STATE_TRANSITION.value,
                 CaptureRecordType.COUNTERFACTUAL.value,
-                CaptureRecordType.SHADOW_EVALUATION.value,
-                CaptureRecordType.SHADOW_OUTCOME.value,
             )
             if shadow_only:
                 # Shadow recovery needs only the observation session identity
