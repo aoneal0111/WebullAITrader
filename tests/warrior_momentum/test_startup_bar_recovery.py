@@ -354,3 +354,90 @@ def test_shadow_first_pass_skips_lifecycle_payloads_and_bars(tmp_path):
         CaptureRecordType.OBSERVATION_SESSION,
     ]
     assert store.records_materialized_total() == 4
+
+
+def test_actual_startup_sql_plans_do_not_sort_historical_payloads(tmp_path, monkeypatch):
+    """Capture executed SELECTs, rather than checking a copied query string."""
+    from contextlib import closing
+
+    store = ForwardCaptureStore(tmp_path / 'query-plan.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp'}),
+        bar(1, 'fp'),
+        record(CaptureRecordType.SHADOW_EVALUATION,
+               {'shadow_version': 'PHASE_A'}, 2),
+        record(CaptureRecordType.SHADOW_OUTCOME,
+               {'shadow_version': 'PHASE_A'}, 3),
+        record(CaptureRecordType.PAPER_FILL,
+               {'lifecycle_id': 'identity-only'}, 4),
+    ))
+    captured = []
+    original_connect = store._connect
+
+    def trace_connection():
+        connection = original_connect()
+        connection.set_trace_callback(
+            lambda sql: captured.append(sql)
+            if sql.lstrip().upper().startswith('SELECT SCHEMA_VERSION,RECORD_ID')
+            else None
+        )
+        return connection
+
+    monkeypatch.setattr(store, '_connect', trace_connection)
+    with closing(store.records_for_bar_recovery()) as reader:
+        tuple(reader)
+    with closing(store.stream_records_for_runtime_recovery()) as reader:
+        tuple(reader)
+    with closing(store.stream_records_for_runtime_recovery(
+        shadow_only=True, include_bars=False,
+    )) as reader:
+        tuple(reader)
+
+    assert len(captured) == 3
+    with sqlite3.connect(store.path) as connection:
+        for statement in captured:
+            plan = connection.execute('EXPLAIN QUERY PLAN ' + statement).fetchall()
+            details = ' '.join(str(row[3]).upper() for row in plan)
+            assert 'TEMP B-TREE' not in details
+            assert 'SCAN CAPTURE_RECORDS' in details
+            assert 'USING INDEX' not in details
+
+
+def test_runtime_reader_preserves_paper_lifecycle_evidence_and_sql_order(tmp_path):
+    from contextlib import closing
+
+    store = ForwardCaptureStore(tmp_path / 'lifecycle-stream.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'old'}),
+        record(CaptureRecordType.DECISION,
+               {'lifecycle_id': 'campaign-1-same-lifecycle',
+                'generation_id': 'old-generation'}, 1),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'campaign-1-same-lifecycle',
+                'filled_shares': '10'}, 2),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'campaign-1-same-lifecycle',
+                'phase': 'ACTIVE'}, 3),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'campaign-1-same-lifecycle',
+                'filled_shares': '5'}, 4),
+        record(CaptureRecordType.OBSERVATION_SESSION, {'action': 'END'}, 5),
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC,
+               {'index': 1, 'unrelated': True}, 6),
+    ))
+    with closing(store.stream_records_for_runtime_recovery()) as reader:
+        observed = tuple(reader)
+
+    assert [r.record_type for r in observed] == [
+        CaptureRecordType.OBSERVATION_SESSION,
+        CaptureRecordType.DECISION,
+        CaptureRecordType.PAPER_FILL,
+        CaptureRecordType.MANAGEMENT_CONTEXT,
+        CaptureRecordType.PAPER_FILL,
+        CaptureRecordType.OBSERVATION_SESSION,
+    ]
+    assert [r.payload.get('action') for r in observed
+            if r.record_type is CaptureRecordType.PAPER_FILL] == ['ENTRY', 'EXIT']
+    assert store.records_materialized_total() == len(observed)
