@@ -7,6 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 from threading import RLock
@@ -798,3 +799,13 @@ def _confidence(rows: tuple[dict[str, object], ...]) -> str:
 
 
 __all__ = ["HistoricalDecisionIntelligence"]
+
+
+def configured_historical_decision_intelligence() -> HistoricalDecisionIntelligence:
+    """Use the existing journal by default; allow an explicit isolated test path."""
+    journal_override = os.environ.get(
+        "ATLAS_DECISION_INTELLIGENCE_JOURNAL_PATH", ""
+    ).strip()
+    return HistoricalDecisionIntelligence(
+        **({"journal_path": journal_override} if journal_override else {})
+    )
