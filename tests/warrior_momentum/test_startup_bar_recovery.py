@@ -537,3 +537,67 @@ def test_indexed_recovery_research_rejects_unbounded_sampling(tmp_path):
     with sqlite3.connect(store.path) as connection:
         with pytest.raises(ValueError, match='limit'):
             probe_indexed_history(connection, limit=1001)
+
+
+def test_indexed_lifecycle_evidence_matches_all_sequence_records_without_cutoff(tmp_path):
+    from tools.atlas_pr161_lifecycle_equivalence_research import (
+        compare_synthetic_lifecycle_rows,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'lifecycle-equivalence.sqlite3')
+    # Older campaign entry remains in evidence even after much newer records.
+    items = [
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'old'}, 0),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'old-open',
+                'filled_shares': 15}, 1),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-open', 'phase': 'ACTIVE'}, 2),
+    ]
+    items.extend(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC,
+               {'index': i, 'padding': 'x' * 64}, i)
+        for i in range(3, 205)
+    )
+    items.extend((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'END'}, 205),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'recent-closed',
+                'filled_shares': 8}, 206),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'recent-closed',
+                'filled_shares': 8}, 207),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'recent-closed', 'phase': 'CLOSED'}, 208),
+        # Timestamp ordering is not necessarily append sequence ordering.
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'current'}, 15),
+    ))
+    for first in range(0, len(items), 200):
+        store.append_batch(tuple(items[first:first + 200]))
+    with sqlite3.connect(store.path) as connection:
+        comparison = compare_synthetic_lifecycle_rows(connection)
+    assert comparison.matching
+    assert comparison.source_rows == comparison.indexed_rows == 8
+    assert dict(comparison.types) == {
+        'OBSERVATION_SESSION': 3,
+        'PAPER_FILL': 3,
+        'MANAGEMENT_CONTEXT': 2,
+    }
+
+
+def test_indexed_lifecycle_equivalence_refuses_unbounded_fixture(tmp_path):
+    from tools.atlas_pr161_lifecycle_equivalence_research import (
+        compare_synthetic_lifecycle_rows,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'lifecycle-cap.sqlite3')
+    store.append_batch(tuple(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'index': i}, i)
+        for i in range(20)
+    ))
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(RuntimeError, match='ROW_LIMIT_EXCEEDED'):
+            compare_synthetic_lifecycle_rows(connection, max_rows=10)
