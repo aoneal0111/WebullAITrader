@@ -324,3 +324,33 @@ def test_synthetic_benchmark_reports_process_working_set_on_windows():
         assert isinstance(rss, int) and rss > 0
     elif rss is not None:
         assert isinstance(rss, int) and rss > 0
+
+
+def test_shadow_first_pass_skips_lifecycle_payloads_and_bars(tmp_path):
+    from contextlib import closing
+
+    store = ForwardCaptureStore(tmp_path / 'shadow-only.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'active'}),
+        record(CaptureRecordType.PAPER_FILL, {'lifecycle_id': 'must-not-decode'}, 1),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'must-not-decode'}, 2),
+        bar(3, 'active'),
+        record(CaptureRecordType.SHADOW_EVALUATION,
+               {'shadow_version': 'PHASE_A'}, 4),
+        record(CaptureRecordType.SHADOW_OUTCOME,
+               {'shadow_version': 'PHASE_A'}, 5),
+        record(CaptureRecordType.OBSERVATION_SESSION, {'action': 'END'}, 6),
+    ))
+    with closing(store.stream_records_for_runtime_recovery(
+        shadow_only=True, include_bars=False,
+    )) as source:
+        observed = tuple(source)
+    assert [record.record_type for record in observed] == [
+        CaptureRecordType.OBSERVATION_SESSION,
+        CaptureRecordType.SHADOW_EVALUATION,
+        CaptureRecordType.SHADOW_OUTCOME,
+        CaptureRecordType.OBSERVATION_SESSION,
+    ]
+    assert store.records_materialized_total() == 4
