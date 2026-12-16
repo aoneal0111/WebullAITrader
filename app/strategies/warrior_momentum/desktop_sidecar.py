@@ -745,16 +745,29 @@ class WarriorDesktopSidecar:
                 )
                 if callable(intelligence_start):
                     intelligence_start(self.environment)
-                self._store = ForwardCaptureStore(self.storage_path)
+                stage_started = perf_counter()
+                try:
+                    self._store = ForwardCaptureStore(self.storage_path)
+                finally:
+                    performance_diagnostics.record_component_duration(
+                        "warrior.startup.capture_store_open",
+                        (perf_counter() - stage_started) * 1000,
+                    )
+                stage_started = perf_counter()
                 self._writer = ForwardCaptureWriter(
                     self._store, capacity=self.capture_config.queue_capacity,
                     batch_size=self.capture_config.batch_size,
                     flush_interval_seconds=self.capture_config.flush_interval_seconds,
                     configuration_fingerprint=self.configuration_fingerprint,
                 )
+                performance_diagnostics.record_component_duration(
+                    "warrior.startup.capture_writer_create",
+                    (perf_counter() - stage_started) * 1000,
+                )
                 if self._grok_native_producer is not None and (
                         self.environment != "PAPER" or self._grok_native_producer.review._closed):
                     raise ValueError("Bind a fresh PAPER native producer before starting")
+                stage_started = perf_counter()
                 self._service = WarriorForwardCaptureService(
                     self._store, self._writer, self.strategy_config,
                     self.capture_config,
@@ -796,6 +809,10 @@ class WarriorDesktopSidecar:
                     async_decision_intelligence=self._async_decision_intelligence,
                     strategy_ownership=self._strategy_ownership,
                 )
+                performance_diagnostics.record_component_duration(
+                    "warrior.startup.forward_service_create",
+                    (perf_counter() - stage_started) * 1000,
+                )
                 if self._execution_recovery_orders:
                     self._service.restore_execution_lifecycles(
                         self._execution_recovery_orders
@@ -814,12 +831,17 @@ class WarriorDesktopSidecar:
                     f"{self.configuration_fingerprint}|{self.environment}|{now.isoformat()}".encode()
                 ).hexdigest()
                 self._writer.submit(self._session_record("START", now))
+                stage_started = perf_counter()
                 self._report_worker = self._report_worker_factory(
                     self._store,
                     report_sink=self._accept_report,
                     failure_sink=self._record_report_failure,
                 )
                 self._request_report_refresh(now.astimezone(EASTERN).date())
+                performance_diagnostics.record_component_duration(
+                    "warrior.startup.report_worker_launch",
+                    (perf_counter() - stage_started) * 1000,
+                )
                 performance_diagnostics.set_diagnostic_sink(
                     self._persist_latency_diagnostic
                 )
