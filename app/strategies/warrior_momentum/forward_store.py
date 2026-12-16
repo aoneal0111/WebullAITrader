@@ -117,9 +117,28 @@ class ForwardCaptureStore:
         """
         connection = self._connect()
         try:
+            # The majority of a large capture database is observational
+            # evidence. The state machine requires session boundaries,
+            # completed bars, transitions, counterfactuals, and authoritative
+            # fills/contexts. Preserve additional arbitrary legacy provenance
+            # only when it carries lifecycle or signal-identity fields.
+            # The primary-key walk avoids an all-history ORDER BY sort.
             cursor = connection.execute(
                 "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
-                "FROM capture_records NOT INDEXED ORDER BY sequence",
+                "FROM capture_records NOT INDEXED "
+                "WHERE record_type IN (?,?,?,?,?,?) "
+                "OR instr(payload_json, '\"lifecycle_id\"') > 0 "
+                "OR instr(payload_json, '\"generation_id\"') > 0 "
+                "OR instr(payload_json, '\"entry_trigger\"') > 0 "
+                "ORDER BY sequence",
+                (
+                    CaptureRecordType.OBSERVATION_SESSION.value,
+                    CaptureRecordType.MINUTE_BAR.value,
+                    CaptureRecordType.PAPER_FILL.value,
+                    CaptureRecordType.MANAGEMENT_CONTEXT.value,
+                    CaptureRecordType.STATE_TRANSITION.value,
+                    CaptureRecordType.COUNTERFACTUAL.value,
+                ),
             )
             while rows := cursor.fetchmany(256):
                 for record in self._materialize(rows):
