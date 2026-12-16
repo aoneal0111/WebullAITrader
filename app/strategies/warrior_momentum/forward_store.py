@@ -138,10 +138,19 @@ class ForwardCaptureStore:
             while True:
                 if cancelled is not None and cancelled():
                     raise RuntimeError("Warrior bar recovery cancelled")
-                rows = cursor.fetchmany(256)
+                try:
+                    rows = cursor.fetchmany(256)
+                except sqlite3.OperationalError:
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("Warrior bar recovery cancelled") from None
+                    raise
                 if not rows:
                     break
-                yield from self._materialize(rows)
+                for record in self._materialize(rows):
+                    # A STOP may arrive between any two records in a batch.
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("Warrior bar recovery cancelled")
+                    yield record
         finally:
             connection.set_progress_handler(None, 0)
             connection.close()
