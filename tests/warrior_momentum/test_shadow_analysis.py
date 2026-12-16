@@ -347,7 +347,14 @@ def test_enabled_and_disabled_shadow_leave_production_decision_unchanged(tmp_pat
 
 def test_shadow_has_no_paper_or_live_execution_surface() -> None:
     parameters = tuple(signature(ShadowOpportunityAnalyzer).parameters)
-    assert parameters == ("store", "config", "configuration_fingerprint")
+    # The optional STOP callback is only a cancellation signal for startup
+    # recovery; it does not provide order, broker, or execution authority.
+    assert parameters == (
+        "store", "config", "configuration_fingerprint", "recovery_cancelled",
+    )
+    assert signature(ShadowOpportunityAnalyzer).parameters[
+        "recovery_cancelled"
+    ].default is None
     forbidden = {
         "submit_entry", "submit_exit", "place_order", "authorize_live",
         "trading_service", "order_gateway", "paper_order_gateway",
