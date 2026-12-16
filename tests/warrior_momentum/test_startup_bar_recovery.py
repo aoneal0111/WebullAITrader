@@ -682,3 +682,96 @@ def test_position_projection_refuses_large_fixture(tmp_path):
     with sqlite3.connect(store.path) as connection:
         with pytest.raises(RuntimeError, match='SYNTHETIC_STATE_LIMIT_EXCEEDED'):
             compare_synthetic_projected_state(connection, max_rows=10)
+
+
+def test_actual_runtime_recovery_does_not_adopt_bare_old_context(tmp_path):
+    """A context alone must not create a managed PAPER position."""
+    store = ForwardCaptureStore(tmp_path / 'bare-context-runtime.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'START', 'configuration_fingerprint': 'previous-fp',
+        }),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT, {
+            'lifecycle_id': 'old-unknown-entry',
+            'paper_campaign_id': 'OLD',
+            'environment': 'PAPER',
+            'strategy': 'WARRIOR_MOMENTUM_V1',
+            'phase': 'MANAGING',
+            'stop': '9', 'structural_stop': '9',
+            'planned_entry': '10', 'remaining': 12,
+        }, 1),
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'END',
+        }, 2),
+    ))
+    submit_calls = []
+    writer = ForwardCaptureWriter(store)
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='current-fp',
+            paper_campaign_id='CURRENT',
+            paper_position_quantity_source=lambda _symbol: 12,
+            paper_entry_submitter=lambda *args: submit_calls.append(args),
+            paper_exit_submitter=lambda *args: submit_calls.append(args),
+        )
+        assert service._paper == {}
+        assert submit_calls == []
+    finally:
+        writer.close()
+
+
+def test_actual_runtime_recovery_rejects_pre_cancelled_start_without_orders(tmp_path):
+    """Recovery STOP must interrupt before any records are processed."""
+    store = ForwardCaptureStore(tmp_path / 'pre-cancel-real-runtime.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'START', 'configuration_fingerprint': 'current-fp',
+        }),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT, {
+            'lifecycle_id': 'old-position', 'phase': 'MANAGING',
+            'stop': '9', 'remaining': 12,
+        }, 1),
+    ))
+    submit_calls = []
+    writer = ForwardCaptureWriter(store)
+    try:
+        with pytest.raises(RuntimeError, match='runtime recovery cancelled'):
+            WarriorForwardCaptureService(
+                store, writer, configuration_fingerprint='current-fp',
+                recovery_cancelled=lambda: True,
+                paper_position_quantity_source=lambda _symbol: 12,
+                paper_entry_submitter=lambda *args: submit_calls.append(args),
+                paper_exit_submitter=lambda *args: submit_calls.append(args),
+            )
+        assert submit_calls == []
+        assert store.count() == 2
+    finally:
+        writer.close()
+
+
+def test_actual_runtime_recovery_discards_unattributed_exit_and_closed_context(tmp_path):
+    """An EXIT or CLOSED management context cannot invent an ENTRY."""
+    store = ForwardCaptureStore(tmp_path / 'closed-only-runtime.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'START', 'configuration_fingerprint': 'current-fp',
+        }),
+        record(CaptureRecordType.PAPER_FILL, {
+            'action': 'EXIT', 'filled_shares': 5, 'fill_price': '11',
+            'lifecycle_id': 'historical-closed', 'paper_campaign_id': 'CURRENT',
+        }, 1),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT, {
+            'lifecycle_id': 'historical-closed',
+            'paper_campaign_id': 'CURRENT', 'phase': 'CLOSED',
+        }, 2),
+    ))
+    writer = ForwardCaptureWriter(store)
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='current-fp',
+            paper_campaign_id='CURRENT',
+            paper_position_quantity_source=lambda _symbol: 0,
+        )
+        assert service._paper == {}
+    finally:
+        writer.close()
