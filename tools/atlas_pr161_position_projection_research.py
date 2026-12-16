@@ -6,7 +6,6 @@ Projection is an audit model, not authorization for trading or protection.
 """
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import json
