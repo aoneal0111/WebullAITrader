@@ -441,3 +441,40 @@ def test_runtime_reader_preserves_paper_lifecycle_evidence_and_sql_order(tmp_pat
     assert [r.payload.get('action') for r in observed
             if r.record_type is CaptureRecordType.PAPER_FILL] == ['ENTRY', 'EXIT']
     assert store.records_materialized_total() == len(observed)
+
+
+def test_readonly_capture_audit_does_not_change_database_or_sidecars(tmp_path):
+    from tools.atlas_pr161_readonly_capture_audit import inspect_capture_database
+
+    store = ForwardCaptureStore(tmp_path / 'capture.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp'}),
+        bar(1, 'fp'),
+    ))
+    before = store.path.stat()
+    before_artifacts = sorted(p.name for p in tmp_path.iterdir())
+    result = inspect_capture_database(store.path)
+    after = store.path.stat()
+    assert result['audit_status'] == 'PASS'
+    assert result['payload_rows_read'] == 0
+    assert result['full_history_timing_measured'] is False
+    assert all('TEMP B-TREE' not in str(plan) for plan
+               in result['query_plans'].values())
+    assert before.st_size == after.st_size
+    assert before.st_mtime_ns == after.st_mtime_ns
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_artifacts
+
+
+def test_readonly_capture_audit_refuses_nonempty_wal(tmp_path):
+    from tools.atlas_pr161_readonly_capture_audit import inspect_capture_database
+
+    store = ForwardCaptureStore(tmp_path / 'capture.sqlite3')
+    wal = tmp_path / 'capture.sqlite3-wal'
+    wal.write_bytes(b'pending-evidence')
+    try:
+        with pytest.raises(RuntimeError, match='NONEMPTY_WAL_PRESENT'):
+            inspect_capture_database(store.path)
+        assert wal.read_bytes() == b'pending-evidence'
+    finally:
+        wal.unlink()
