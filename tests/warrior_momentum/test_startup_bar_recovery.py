@@ -9,6 +9,8 @@ import pytest
 from app.strategies.warrior_momentum.desktop_sidecar import WarriorDesktopSidecar
 from app.strategies.warrior_momentum.forward_models import CaptureRecord, CaptureRecordType
 from app.strategies.warrior_momentum.forward_store import ForwardCaptureStore
+from app.strategies.warrior_momentum.forward_queue import ForwardCaptureWriter
+from app.strategies.warrior_momentum.forward_runtime import WarriorForwardCaptureService
 
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 
@@ -200,3 +202,59 @@ def test_recovery_memory_with_many_symbols_and_out_of_order_bars(tmp_path):
     )
     assert store.records_materialized_total() == symbols * per_symbol
     assert peak < 24 * 1024 * 1024
+
+
+def test_runtime_recovery_streams_without_full_history_materialization(tmp_path, monkeypatch):
+    store = ForwardCaptureStore(tmp_path / 'runtime-recovery.sqlite3')
+    fp = 'test-runtime-fingerprint'
+    for start in range(0, 6000, 500):
+        store.append_batch(tuple(
+            record(
+                CaptureRecordType.LATENCY_DIAGNOSTIC,
+                dict(index=i, filler='x' * 400), index=i,
+            ) for i in range(start, start + 500)
+        ))
+    store.append_batch(tuple(bar(i, fp) for i in reversed(range(160))))
+
+    def forbid_unbounded_records(*args, **kwargs):
+        raise AssertionError('runtime recovery must not call store.records()')
+
+    monkeypatch.setattr(store, 'records', forbid_unbounded_records)
+    writer = ForwardCaptureWriter(store)
+    tracemalloc.start()
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint=fp,
+        )
+        _, peak = tracemalloc.get_traced_memory()
+        observed = sorted(
+            stamp for symbol, stamp in service._seen_bars if symbol == 'XYZ'
+        )
+    finally:
+        tracemalloc.stop()
+        writer.close()
+    assert len(observed) == 120
+    assert observed[0] == NOW + timedelta(minutes=40)
+    assert observed[-1] == NOW + timedelta(minutes=159)
+    assert peak < 12 * 1024 * 1024
+
+
+def test_runtime_recovery_inherits_legacy_session_identity(tmp_path):
+    store = ForwardCaptureStore(tmp_path / 'legacy-runtime.sqlite3')
+    fp = 'legacy-fingerprint'
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               dict(action='START', configuration_fingerprint=fp)),
+        bar(1),
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               dict(action='END'), 2),
+        bar(3),
+    ))
+    writer = ForwardCaptureWriter(store)
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint=fp,
+        )
+        assert service._seen_bars == {('XYZ', NOW + timedelta(minutes=1))}
+    finally:
+        writer.close()
