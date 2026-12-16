@@ -374,7 +374,9 @@ class ShadowOpportunityAnalyzer:
 
         if not self._active:
             return
-        with closing(self.store.stream_records_for_runtime_recovery(
+        # Pending shadow outcomes need only bars and session identity here;
+        # no reason to decode unrelated runtime lifecycle provenance again.
+        with closing(self.store.records_for_bar_recovery(
             cancelled=self._recovery_cancelled,
         )) as source:
             for record, fingerprint in records_with_configuration_fingerprint(source):
