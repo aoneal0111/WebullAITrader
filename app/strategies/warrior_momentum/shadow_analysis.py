@@ -7,13 +7,14 @@ authorization port.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from statistics import median
 from threading import RLock
-from typing import Mapping, Protocol
+from typing import Callable, Mapping, Protocol
 
 from app.live_scanner.session import scanner_session
 
@@ -105,7 +106,9 @@ class ShadowOpportunityAnalyzer:
         store: ForwardCaptureStore,
         config: ShadowAnalysisConfiguration = ShadowAnalysisConfiguration(),
         configuration_fingerprint: str | None = None,
+        recovery_cancelled: Callable[[], bool] | None = None,
     ) -> None:
+        self._recovery_cancelled = recovery_cancelled
         self.store = store
         self.config = config
         self.configuration_fingerprint = configuration_fingerprint
@@ -327,34 +330,38 @@ class ShadowOpportunityAnalyzer:
         )
 
     def _recover(self) -> None:
-        if self.configuration_fingerprint is None:
-            records = tuple(self.store.records())
-        else:
-            records = tuple(
-                record for record, fingerprint in records_with_configuration_fingerprint(
-                    self.store.records()
-                ) if fingerprint == self.configuration_fingerprint
-            )
+        # Replay shadow evidence without materializing the whole capture
+        # database. Only evaluation records and compact completion IDs need
+        # to survive the first pass. Bars are streamed in a separate pass
+        # once the set of still-open evaluations is known.
         completed: dict[str, set[int]] = {}
-        for record in records:
-            if record.record_type is not CaptureRecordType.SHADOW_OUTCOME:
-                continue
-            payload = record.payload
-            if is_phase_a_shadow_payload(payload):
-                continue
-            evaluation_id = str(payload.get("evaluation_record_id", ""))
-            if evaluation_id:
-                try:
-                    completed.setdefault(evaluation_id, set()).add(
-                        int(payload["horizon_minutes"])
-                    )
-                except (KeyError, TypeError, ValueError):
+        evaluations: list[CaptureRecord] = []
+        with closing(self.store.stream_records_for_runtime_recovery(
+            cancelled=self._recovery_cancelled,
+        )) as source:
+            for record, fingerprint in records_with_configuration_fingerprint(source):
+                if (
+                    self.configuration_fingerprint is not None
+                    and fingerprint != self.configuration_fingerprint
+                ):
                     continue
-        for record in records:
-            if record.record_type is not CaptureRecordType.SHADOW_EVALUATION:
-                continue
-            if is_phase_a_shadow_payload(record.payload):
-                continue
+                if record.record_type is CaptureRecordType.SHADOW_OUTCOME:
+                    payload = record.payload
+                    if is_phase_a_shadow_payload(payload):
+                        continue
+                    evaluation_id = str(payload.get("evaluation_record_id", ""))
+                    if evaluation_id:
+                        try:
+                            completed.setdefault(evaluation_id, set()).add(
+                                int(payload["horizon_minutes"])
+                            )
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                elif record.record_type is CaptureRecordType.SHADOW_EVALUATION:
+                    if not is_phase_a_shadow_payload(record.payload):
+                        evaluations.append(record)
+
+        for record in evaluations:
             if not _legacy_evaluation_payload_is_compatible(record.payload):
                 continue
             done = completed.get(record.record_id, set())
@@ -363,23 +370,36 @@ class ShadowOpportunityAnalyzer:
             tracked = _TrackedEvaluation(record, record.payload, completed_horizons=set(done))
             self._active[record.record_id] = tracked
             self._by_symbol.setdefault(record.symbol, set()).add(record.record_id)
-        for record in records:
-            if record.record_type is not CaptureRecordType.MINUTE_BAR:
-                continue
-            payload = record.payload
-            try:
-                bar = MinuteBar(
-                    record.symbol, datetime.fromisoformat(str(payload["bar_timestamp"])),
-                    Decimal(str(payload["open"])), Decimal(str(payload["high"])),
-                    Decimal(str(payload["low"])), Decimal(str(payload["close"])),
-                    Decimal(str(payload["volume"])),
-                )
-            except (KeyError, ValueError):
-                continue
-            for evaluation_id in self._by_symbol.get(record.symbol, ()):
-                tracked = self._active[evaluation_id]
-                if bar.timestamp >= _first_future_minute(tracked.timestamp):
-                    tracked.bars[bar.timestamp] = bar
+
+        if not self._active:
+            return
+        with closing(self.store.stream_records_for_runtime_recovery(
+            cancelled=self._recovery_cancelled,
+        )) as source:
+            for record, fingerprint in records_with_configuration_fingerprint(source):
+                if (
+                    self.configuration_fingerprint is not None
+                    and fingerprint != self.configuration_fingerprint
+                ):
+                    continue
+                if record.record_type is not CaptureRecordType.MINUTE_BAR:
+                    continue
+                if record.symbol not in self._by_symbol:
+                    continue
+                payload = record.payload
+                try:
+                    bar = MinuteBar(
+                        record.symbol, datetime.fromisoformat(str(payload["bar_timestamp"])),
+                        Decimal(str(payload["open"])), Decimal(str(payload["high"])),
+                        Decimal(str(payload["low"])), Decimal(str(payload["close"])),
+                        Decimal(str(payload["volume"])),
+                    )
+                except (KeyError, ValueError):
+                    continue
+                for evaluation_id in self._by_symbol.get(record.symbol, ()):
+                    tracked = self._active[evaluation_id]
+                    if bar.timestamp >= _first_future_minute(tracked.timestamp):
+                        tracked.bars[bar.timestamp] = bar
 
     def _remove(self, evaluation_id: str) -> None:
         tracked = self._active.pop(evaluation_id, None)
