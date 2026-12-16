@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 import sqlite3
@@ -109,23 +109,41 @@ class ForwardCaptureStore:
             ).fetchall()
         return self._materialize(rows)
 
-    def records_for_bar_recovery(self) -> Iterator[CaptureRecord]:
+    def records_for_bar_recovery(
+        self, *, cancelled: Callable[[], bool] | None = None,
+    ) -> Iterator[CaptureRecord]:
         """Stream only bars and identity boundaries; never decode diagnostic history.
 
         Session boundaries retain legacy inherited fingerprints. Explicitly close
         the generator if recovery is interrupted so its read connection is freed.
         """
         connection = self._connect()
+        # A sequence scan streams without materializing an ORDER BY temp B-tree.
+        # In particular, a type/time index plus ORDER BY sequence can sort an
+        # entire large capture history before yielding its first row.
+        if cancelled is not None:
+            connection.set_progress_handler(
+                lambda: 1 if cancelled() else 0, 1000,
+            )
         try:
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Warrior bar recovery cancelled")
             cursor = connection.execute(
                 "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
-                "FROM capture_records WHERE record_type IN (?,?) ORDER BY sequence",
+                "FROM capture_records NOT INDEXED "
+                "WHERE record_type IN (?,?) ORDER BY sequence",
                 (CaptureRecordType.MINUTE_BAR.value,
                  CaptureRecordType.OBSERVATION_SESSION.value),
             )
-            while rows := cursor.fetchmany(256):
+            while True:
+                if cancelled is not None and cancelled():
+                    raise RuntimeError("Warrior bar recovery cancelled")
+                rows = cursor.fetchmany(256)
+                if not rows:
+                    break
                 yield from self._materialize(rows)
         finally:
+            connection.set_progress_handler(None, 0)
             connection.close()
 
     def latest_records_for_symbol(
