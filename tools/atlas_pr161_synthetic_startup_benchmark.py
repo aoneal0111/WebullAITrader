@@ -1,0 +1,140 @@
+"""Isolated synthetic startup benchmark for PR #161; never opens live Atlas files.
+
+Run from repository root:
+    python tools/atlas_pr161_synthetic_startup_benchmark.py --diagnostics 50000
+
+All capture records are generated under a new TemporaryDirectory. No broker,
+market-data source, account connector, or operational capture path is used.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+import tempfile
+from threading import Event, Thread
+from time import perf_counter, sleep
+import tracemalloc
+
+from app.strategies.warrior_momentum.desktop_sidecar import WarriorDesktopSidecar
+from app.strategies.warrior_momentum.forward_models import (
+    CaptureRecord, CaptureRecordType,
+)
+from app.strategies.warrior_momentum.forward_store import ForwardCaptureStore
+
+
+def _rss_bytes() -> int | None:
+    try:
+        import psutil  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return psutil.Process().memory_info().rss
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--diagnostics", type=int, default=50000,
+        help="Number of synthetic diagnostic records (default: 50000).",
+    )
+    parser.add_argument(
+        "--payload-bytes", type=int, default=512,
+        help="Approximate filler bytes per diagnostic record.",
+    )
+    args = parser.parse_args()
+    if not 1 <= args.diagnostics <= 250000:
+        parser.error("--diagnostics must be between 1 and 250000")
+    if not 0 <= args.payload_bytes <= 2048:
+        parser.error("--payload-bytes must be between 0 and 2048")
+
+    base = datetime(2026, 11, 16, 18, tzinfo=UTC)
+    with tempfile.TemporaryDirectory(prefix="atlas-pr161-synthetic-") as directory:
+        path = Path(directory) / "capture.sqlite3"
+        sidecar = WarriorDesktopSidecar(enabled=True, storage_path=path)
+        store = ForwardCaptureStore(path)
+        fingerprint = sidecar.configuration_fingerprint
+        filler = "x" * args.payload_bytes
+
+        print("BENCH_SOURCE=SYNTHETIC_TEMP_ONLY", flush=True)
+        print("BENCH_PAPER_ONLY=YES", flush=True)
+        print(f"BENCH_DIAGNOSTIC_ROWS={args.diagnostics}", flush=True)
+        populate_start = perf_counter()
+        for start in range(0, args.diagnostics, 500):
+            items = tuple(
+                CaptureRecord.create(
+                    CaptureRecordType.LATENCY_DIAGNOSTIC, "XYZ",
+                    base + timedelta(microseconds=i),
+                    {"index": i, "filler": filler},
+                    identity_parts=("benchmark-diagnostic", str(i)),
+                )
+                for i in range(start, min(start + 500, args.diagnostics))
+            )
+            store.append_batch(items)
+        bars = tuple(
+            CaptureRecord.create(
+                CaptureRecordType.MINUTE_BAR, "XYZ",
+                base + timedelta(minutes=i),
+                {
+                    "configuration_fingerprint": fingerprint,
+                    "bar_timestamp": (base + timedelta(minutes=i)).isoformat(),
+                    "open": "10", "high": "11", "low": "9",
+                    "close": "10", "volume": "100",
+                },
+                identity_parts=("benchmark-bar", str(i)),
+            )
+            for i in reversed(range(200))
+        )
+        store.append_batch(bars)
+        print(f"BENCH_BUILD_SECONDS={perf_counter()-populate_start:.3f}", flush=True)
+        print(f"BENCH_DB_BYTES={path.stat().st_size}", flush=True)
+
+        baseline_rss = _rss_bytes()
+        peak_rss = [baseline_rss or 0]
+        sampler_stop = Event()
+
+        def sample_memory() -> None:
+            while not sampler_stop.wait(0.02):
+                rss = _rss_bytes()
+                if rss is not None:
+                    peak_rss[0] = max(peak_rss[0], rss)
+
+        sampler = Thread(target=sample_memory, daemon=True)
+        sampler.start()
+        tracemalloc.start()
+        started = False
+        try:
+            start = perf_counter()
+            sidecar.start("PAPER")
+            startup_seconds = perf_counter() - start
+            started = True
+            _, peak_python = tracemalloc.get_traced_memory()
+            restored = sidecar._bars.get("XYZ", [])
+            print(f"STARTUP_SECONDS={startup_seconds:.3f}", flush=True)
+            print(f"PEAK_PYTHON_ALLOCATED_BYTES={peak_python}", flush=True)
+            print(f"RESTORED_BARS={len(restored)}", flush=True)
+            if len(restored) != 120:
+                raise AssertionError("Expected exactly 120 newest historical bars")
+            if restored[0].timestamp != base + timedelta(minutes=80):
+                raise AssertionError("Historical bars were not ordered by bar timestamp")
+        finally:
+            stop_start = perf_counter()
+            try:
+                if started:
+                    sidecar.stop()
+            finally:
+                print(f"STOP_SECONDS={perf_counter()-stop_start:.3f}", flush=True)
+                tracemalloc.stop()
+                sampler_stop.set()
+                sampler.join(timeout=2.0)
+        if baseline_rss is not None:
+            print(f"RSS_BEFORE_START_BYTES={baseline_rss}", flush=True)
+            print(f"RSS_PEAK_BYTES={peak_rss[0]}", flush=True)
+            print(f"RSS_PEAK_DELTA_BYTES={peak_rss[0]-baseline_rss}", flush=True)
+        else:
+            print("RSS_MEASUREMENT=UNAVAILABLE_INSTALL_PSUTIL_OPTIONAL", flush=True)
+        print("BENCH_STATUS=PASS", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
