@@ -498,3 +498,42 @@ def test_readonly_capture_audit_refuses_nonempty_wal(tmp_path):
         inspect_capture_database(path)
     assert wal.read_bytes() == b'pending-evidence'
     assert wal.stat().st_size == len(b'pending-evidence')
+
+
+def test_indexed_recovery_research_probes_old_and_new_evidence_without_payloads(tmp_path):
+    from tools.atlas_pr161_indexed_recovery_research import (
+        RECOVERY_TYPES, probe_indexed_history,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'index-only.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'old-but-still-open'}, 0),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-but-still-open', 'phase': 'ACTIVE'}, 1),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'other-position'}, 10),
+    ))
+    with sqlite3.connect(store.path) as connection:
+        observed = probe_indexed_history(connection, limit=2)
+    assert len(observed) == len(RECOVERY_TYPES) * 2
+    entry = next(item for item in observed
+                 if item['record_type'] == 'PAPER_FILL'
+                 and item['direction'] == 'ASC')
+    exit_item = next(item for item in observed
+                     if item['record_type'] == 'PAPER_FILL'
+                     and item['direction'] == 'DESC')
+    assert entry['first_timestamp'] == NOW.isoformat()
+    assert exit_item['first_timestamp'] == (NOW + timedelta(minutes=10)).isoformat()
+    assert all(item['covering_index'] is True for item in observed)
+    assert all(item['payloads_decoded'] == 0 for item in observed)
+    assert store.records_materialized_total() == 0
+
+
+def test_indexed_recovery_research_rejects_unbounded_sampling(tmp_path):
+    from tools.atlas_pr161_indexed_recovery_research import probe_indexed_history
+
+    store = ForwardCaptureStore(tmp_path / 'index-limit.sqlite3')
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(ValueError, match='limit'):
+            probe_indexed_history(connection, limit=1001)
