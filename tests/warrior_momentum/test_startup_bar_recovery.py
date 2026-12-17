@@ -1406,3 +1406,37 @@ def test_bounded_historical_sample_refuses_invalid_anchor(tmp_path):
     with sqlite3.connect(store.path) as connection:
         with pytest.raises(ValueError, match='INVALID_START_SEQUENCE'):
             sample_query(connection, 'runtime', start_sequence=0)
+
+
+def test_expanded_offline_snapshot_benchmark_samples_eight_sequence_anchors():
+    from tools.atlas_pr161_snapshot_bounded_performance import (
+        EXPANDED_SEQUENCE_FRACTIONS, DEFAULT_SEQUENCE_FRACTIONS,
+    )
+
+    assert EXPANDED_SEQUENCE_FRACTIONS == (
+        0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99,
+    )
+    assert len(EXPANDED_SEQUENCE_FRACTIONS) > len(DEFAULT_SEQUENCE_FRACTIONS)
+    assert len(set(EXPANDED_SEQUENCE_FRACTIONS)) == 8
+    assert all(0 < f < 1 for f in EXPANDED_SEQUENCE_FRACTIONS)
+
+
+def test_expanded_snapshot_sample_remains_bounded_by_byte_cap(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'expanded-byte-limit.sqlite3')
+    store.append_batch(tuple(
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': f'life-{i}', 'filler': 'x' * 600}, i)
+        for i in range(25)
+    ))
+    with sqlite3.connect(store.path) as connection:
+        connection.execute('PRAGMA query_only=ON')
+        result = sample_query(
+            connection, 'runtime', max_rows=4096,
+            max_payload_bytes=1024, seconds=1,
+        )
+    assert result['end_reason'] == 'BYTE_LIMIT'
+    assert 1 <= result['rows'] < 25
+    assert result['payload_bytes'] >= 1024
+    assert result['full_startup_benchmarked'] is False
