@@ -1487,3 +1487,24 @@ def test_isolated_offline_stream_stress_has_no_broker_or_runtime_dependency():
     assert set(_QUERIES) == {'bar', 'runtime', 'shadow'}
     assert all('capture_records' in sql for sql in _QUERIES.values())
     assert all('NOT INDEXED' in sql for sql in _QUERIES.values())
+
+
+def test_isolated_snapshot_worker_launch_uses_importable_module_not_main(tmp_path):
+    import subprocess
+    import sys
+    from tools.atlas_pr161_isolated_snapshot_stream_stress import (
+        CHILD_MODULE, child_command,
+    )
+
+    cmd = child_command(tmp_path / 'offline.sqlite3', seconds=1, max_rows=10)
+    assert cmd[:3] == [sys.executable, '-m', CHILD_MODULE]
+    assert cmd[2] != '__main__'
+    assert '--child' in cmd
+    # Exercise the same -m entry point used for the worker, without opening
+    # any capture file or needing a broker.
+    result = subprocess.run(
+        [sys.executable, '-m', CHILD_MODULE, '--help'],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == 0
+    assert '--max-rows' in result.stdout
