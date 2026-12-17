@@ -58,7 +58,7 @@ def validated_snapshot_path(value: Path) -> Path:
 def sample_query(
     connection: sqlite3.Connection, name: str, *,
     max_rows: int = 256, max_payload_bytes: int = 4 * 1024 * 1024,
-    seconds: float = 3,
+    seconds: float = 3, start_sequence: int | None = None,
 ) -> dict[str, object]:
     """Measure a bounded prefix with per-SQLite-op deadline interruption."""
     if name not in _QUERIES:
@@ -69,8 +69,19 @@ def sample_query(
         raise ValueError("INVALID_BYTE_LIMIT")
     if not 0.1 <= seconds <= 15:
         raise ValueError("INVALID_TIME_LIMIT")
+    if start_sequence is not None and start_sequence < 1:
+        raise ValueError("INVALID_START_SEQUENCE")
     sql = _QUERIES[name]
-    plan = connection.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+    parameters: tuple[int, ...] = ()
+    if start_sequence is not None:
+        # Parenthesize the entire original predicate: the runtime query
+        # contains OR branches for legacy provenance. A bare AND prefix would
+        # otherwise leak old matching records through the OR clauses.
+        sql = sql.replace(
+            " WHERE ", " WHERE sequence >= ? AND (", 1,
+        ).replace(" ORDER BY sequence", ") ORDER BY sequence", 1)
+        parameters = (start_sequence,)
+    plan = connection.execute("EXPLAIN QUERY PLAN " + sql, parameters).fetchall()
     details = " | ".join(str(p[3]).upper() for p in plan)
     if "TEMP B-TREE" in details:
         raise RuntimeError("HISTORICAL_QUERY_REQUIRES_TEMP_SORT")
@@ -83,7 +94,7 @@ def sample_query(
         lambda: int(perf_counter() >= deadline), 1000,
     )
     try:
-        cursor = connection.execute(sql)
+        cursor = connection.execute(sql, parameters)
         while rows < max_rows:
             if perf_counter() >= deadline:
                 status = "TIME_LIMIT"
@@ -114,7 +125,7 @@ def sample_query(
         if "cursor" in locals():
             cursor.close()
     return {
-        "query": name, "rows": rows, "payload_bytes": byte_count,
+        "query": name, "starting_sequence": start_sequence, "rows": rows, "payload_bytes": byte_count,
         "elapsed_seconds": round(perf_counter() - started, 4),
         "end_reason": status, "temp_sort": False,
         "full_startup_benchmarked": False,
@@ -126,6 +137,10 @@ def main() -> int:
     parser.add_argument("--database", required=True, type=Path)
     parser.add_argument("--seconds", type=float, default=3)
     parser.add_argument("--max-rows", type=int, default=256)
+    parser.add_argument(
+        "--sample-across-history", action="store_true",
+        help="Run bounded queries at approximate sequence quartiles and tail.",
+    )
     args = parser.parse_args()
     path = validated_snapshot_path(args.database)
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
@@ -140,6 +155,30 @@ def main() -> int:
             )
             for key, value in result.items():
                 print(f"{kind.upper()}_{key.upper()}={value}", flush=True)
+        if args.sample_across_history:
+            # MAX(rowid) is answered by a primary-key seek, not a COUNT(*)
+            # or a history scan. These anchors are sequence positions, not
+            # percentile estimates of physical bytes or populated records.
+            last_sequence = int(connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) FROM capture_records"
+            ).fetchone()[0])
+            print(f"MAX_CAPTURE_SEQUENCE={last_sequence}", flush=True)
+            for fraction in (0.25, 0.50, 0.75, 0.95):
+                anchor = max(1, int(last_sequence * fraction))
+                for kind in _QUERIES:
+                    result = sample_query(
+                        connection, kind, seconds=args.seconds,
+                        max_rows=args.max_rows, start_sequence=anchor,
+                    )
+                    prefix = f"{kind.upper()}_AT_{round(fraction*100)}PCT"
+                    print(
+                        f"{prefix}_START_SEQUENCE={anchor} "
+                        f"ROWS={result['rows']} "
+                        f"SECONDS={result['elapsed_seconds']} "
+                        f"END_REASON={result['end_reason']} "
+                        f"PAYLOAD_BYTES={result['payload_bytes']}",
+                        flush=True,
+                    )
         indexed = probe_indexed_history(connection, limit=100)
         print(f"INDEXED_QUERIES={len(indexed)}", flush=True)
         print("INDEXED_STATUS=PASS", flush=True)
