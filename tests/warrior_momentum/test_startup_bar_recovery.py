@@ -1512,7 +1512,7 @@ def test_isolated_snapshot_worker_launch_uses_importable_module_not_main(tmp_pat
 
 def test_actual_sidecar_start_stop_is_paper_only_and_releases_runtime(tmp_path):
     """Use real Warrior start/stop, with no broker callback or live account."""
-    from app.strategies.warrior_momentum.models import WarriorCaptureHealth
+    from app.strategies.warrior_momentum.desktop_sidecar import WarriorCaptureHealth
 
     sidecar = WarriorDesktopSidecar(
         enabled=True, environment='PAPER',
@@ -1545,7 +1545,7 @@ def test_real_sidecar_stop_interrupts_active_bar_recovery_and_releases_lock(
     tmp_path, monkeypatch,
 ):
     """STOP races the actual start() bar-recovery phase, not a manual lock."""
-    from app.strategies.warrior_momentum.models import WarriorCaptureHealth
+    from app.strategies.warrior_momentum.desktop_sidecar import WarriorCaptureHealth
 
     sidecar = WarriorDesktopSidecar(
         enabled=True, environment='PAPER',
