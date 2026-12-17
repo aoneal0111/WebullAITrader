@@ -1607,3 +1607,76 @@ def test_real_sidecar_stop_interrupts_active_bar_recovery_and_releases_lock(
     assert sidecar._health is WarriorCaptureHealth.STOPPED
     assert sidecar._writer is None
     assert sidecar._service is None
+
+
+def test_paper_account_inventory_refuses_live_or_ambiguous_mode():
+    from types import SimpleNamespace
+    from app.configuration.models import TradingEnvironment
+    from tools.atlas_pr161_paper_account_readonly_inventory import verify_paper_only
+
+    safe = {
+        'WEBULL_TRADING_ENVIRONMENT': 'PAPER',
+        'LIVE_TRADING_ENABLED': 'false',
+        'BROKER_INTEGRATION_MODE': 'PAPER',
+    }
+    config = SimpleNamespace(
+        environment=TradingEnvironment.PAPER,
+        live_trading_enabled=False,
+        trading=SimpleNamespace(environment=TradingEnvironment.PAPER),
+        broker_provider='webull',
+    )
+    verify_paper_only(safe, config)
+    for changed, expected in (
+        ({'WEBULL_TRADING_ENVIRONMENT': 'LIVE'}, 'EXPLICIT_PAPER'),
+        ({'WEBULL_TRADING_ENVIRONMENT': ''}, 'EXPLICIT_PAPER'),
+        ({'LIVE_TRADING_ENABLED': 'true'}, 'LIVE_TRADING_MUST'),
+        ({'BROKER_INTEGRATION_MODE': 'LIVE_READ_ONLY'}, 'PAPER_BROKER'),
+    ):
+        environment = dict(safe, **changed)
+        with pytest.raises(RuntimeError, match=expected):
+            verify_paper_only(environment, config)
+    config.trading.environment = TradingEnvironment.LIVE
+    with pytest.raises(RuntimeError, match='TRADING_CONNECTION_NOT_PAPER'):
+        verify_paper_only(safe, config)
+
+
+def test_paper_account_inventory_flags_missing_stop_without_order_mutations():
+    from types import SimpleNamespace
+    from tools.atlas_pr161_paper_account_readonly_inventory import (
+        summarize_paper_inventory,
+    )
+
+    position = SimpleNamespace(symbol='XYZ', quantity=Decimal('20'))
+    working = SimpleNamespace(
+        symbol='XYZ', quantity=Decimal('8'),
+        filled_quantity=Decimal('0'),
+        side=SimpleNamespace(value='SELL'),
+        order_type=SimpleNamespace(value='LIMIT'),
+        status=SimpleNamespace(value='ACKNOWLEDGED'),
+    )
+    outcome = summarize_paper_inventory((position,), (working,))
+    assert outcome['symbols_with_flags'] == 1
+    assert 'NO_WORKING_SELL_STOP' in outcome['symbols'][0]['flags']
+    assert 'SELL_STOP_QUANTITY_INSUFFICIENT' in outcome['symbols'][0]['flags']
+    assert outcome['broker_mutations_attempted'] is False
+    assert outcome['exact_protection_reconciled'] is False
+
+
+def test_paper_account_inventory_never_claims_exact_order_protection():
+    from types import SimpleNamespace
+    from tools.atlas_pr161_paper_account_readonly_inventory import (
+        summarize_paper_inventory,
+    )
+
+    position = SimpleNamespace(symbol='XYZ', quantity=Decimal('20'))
+    stop = SimpleNamespace(
+        symbol='XYZ', quantity=Decimal('20'),
+        filled_quantity=Decimal('0'),
+        side=SimpleNamespace(value='SELL'),
+        order_type=SimpleNamespace(value='STOP'),
+        status=SimpleNamespace(value='ACKNOWLEDGED'),
+    )
+    outcome = summarize_paper_inventory((position,), (stop,))
+    assert outcome['symbols_with_flags'] == 0
+    assert outcome['order_ownership_verified'] is False
+    assert outcome['exact_protection_reconciled'] is False
