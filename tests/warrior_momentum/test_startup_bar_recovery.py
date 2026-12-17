@@ -1852,7 +1852,7 @@ def test_process_tree_discovers_real_venv_redirector_descendants():
 def test_process_tree_rss_sums_launcher_and_actual_worker(monkeypatch):
     from tools import atlas_pr161_windows_worker_tree as tree
 
-    monkeypatch.setattr(tree.os, 'name', 'nt')
+    monkeypatch.setattr(tree, 'running_on_windows', lambda: True)
     monkeypatch.setattr(
         tree, 'windows_process_parent_map',
         lambda: {100: 1, 110: 100, 120: 110, 140: 999},
@@ -1872,7 +1872,7 @@ def test_process_tree_rss_sums_launcher_and_actual_worker(monkeypatch):
 def test_process_tree_monitor_fails_closed_on_unreadable_descendant(monkeypatch):
     from tools import atlas_pr161_windows_worker_tree as tree
 
-    monkeypatch.setattr(tree.os, 'name', 'nt')
+    monkeypatch.setattr(tree, 'running_on_windows', lambda: True)
     monkeypatch.setattr(tree, 'windows_process_parent_map', lambda: {100: 1, 110: 100})
     monkeypatch.setattr(
         tree, 'process_rss_bytes', lambda pid: 1000 if pid == 100 else None,
