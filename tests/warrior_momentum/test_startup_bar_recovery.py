@@ -1811,8 +1811,18 @@ def test_startup_watchdog_cannot_pass_when_monitor_misses_worker_memory(
                 "BENCH_CLEANUP=PASS\nBENCH_STATUS=PASS\n", "",
             )
 
+    class FakeMonitor:
+        peak_process_count = 1
+        seen = {100}
+        def __init__(self, root_pid):
+            assert root_pid == 100
+        def snapshot(self):
+            return 4 * 1048576, 1
+        def terminate(self, child):
+            pytest.fail('worker should not require forced termination')
+
     monkeypatch.setattr(module.subprocess, 'Popen', lambda *a, **k: FakeWorker())
-    monkeypatch.setattr(module, 'process_rss_bytes', lambda _pid: 4 * 1048576)
+    monkeypatch.setattr(module, 'WorkerProcessTree', FakeMonitor)
     monkeypatch.setattr(module.time, 'sleep', lambda _seconds: None)
     outcome = module.run(
         diagnostics=10, mixed_records=1, rss_limit_mib=512,
@@ -1821,3 +1831,51 @@ def test_startup_watchdog_cannot_pass_when_monitor_misses_worker_memory(
     assert outcome['status'] == 'BLOCKED'
     assert outcome['block_reason'] == 'RSS_MONITOR_MISMATCH'
     assert outcome['parent_monitor_covers_worker'] is False
+
+
+def test_process_tree_discovers_real_venv_redirector_descendants():
+    from tools.atlas_pr161_windows_worker_tree import descendant_ids
+
+    parents = {
+        100: 10,
+        110: 100,
+        120: 110,
+        130: 120,
+        140: 999,
+    }
+    assert descendant_ids(100, parents) == {100, 110, 120, 130}
+    assert descendant_ids(140, parents) == {140}
+    with pytest.raises(ValueError, match='INVALID_WORKER_PID'):
+        descendant_ids(0, parents)
+
+
+def test_process_tree_rss_sums_launcher_and_actual_worker(monkeypatch):
+    from tools import atlas_pr161_windows_worker_tree as tree
+
+    monkeypatch.setattr(tree.os, 'name', 'nt')
+    monkeypatch.setattr(
+        tree, 'windows_process_parent_map',
+        lambda: {100: 1, 110: 100, 120: 110, 140: 999},
+    )
+    monkeypatch.setattr(
+        tree, 'process_rss_bytes',
+        lambda pid: {100: 4, 110: 32, 120: 2}[pid] * 1048576,
+    )
+    monitor = tree.WorkerProcessTree(100)
+    observed, count = monitor.snapshot()
+    assert observed == 38 * 1048576
+    assert count == 3
+    assert monitor.peak_process_count == 3
+    assert monitor.seen == {100, 110, 120}
+
+
+def test_process_tree_monitor_fails_closed_on_unreadable_descendant(monkeypatch):
+    from tools import atlas_pr161_windows_worker_tree as tree
+
+    monkeypatch.setattr(tree.os, 'name', 'nt')
+    monkeypatch.setattr(tree, 'windows_process_parent_map', lambda: {100: 1, 110: 100})
+    monkeypatch.setattr(
+        tree, 'process_rss_bytes', lambda pid: 1000 if pid == 100 else None,
+    )
+    with pytest.raises(RuntimeError, match='WORKER_RSS_UNAVAILABLE'):
+        tree.WorkerProcessTree(100).snapshot()
