@@ -1368,3 +1368,41 @@ def test_snapshot_bounded_diagnostic_refuses_operational_path(tmp_path):
     path.write_bytes(b'not-a-database')
     with pytest.raises(ValueError, match='NOT_APPROVED_OFFLINE_SNAPSHOT'):
         validated_snapshot_path(path)
+
+
+def test_bounded_historical_sample_obeys_anchor_across_legacy_or_branches(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'anchored-scan.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.DECISION,
+               {'lifecycle_id': 'old-generation'}, 0),
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC,
+               {'generation_id': 'old-generation'}, 1),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'current-generation'}, 2),
+        record(CaptureRecordType.DECISION,
+               {'entry_trigger': '10'}, 3),
+    ))
+    with sqlite3.connect(store.path) as connection:
+        latest_two = connection.execute(
+            'SELECT sequence FROM capture_records ORDER BY sequence DESC LIMIT 2'
+        ).fetchall()
+        anchor = min(row[0] for row in latest_two)
+        connection.execute('PRAGMA query_only=ON')
+        result = sample_query(
+            connection, 'runtime', max_rows=100,
+            start_sequence=anchor, seconds=1,
+        )
+    assert result['starting_sequence'] == anchor
+    assert result['rows'] == 2
+    assert result['end_reason'] == 'END_OF_MATCHING_STREAM'
+
+
+def test_bounded_historical_sample_refuses_invalid_anchor(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'invalid-anchor.sqlite3')
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(ValueError, match='INVALID_START_SEQUENCE'):
+            sample_query(connection, 'runtime', start_sequence=0)
