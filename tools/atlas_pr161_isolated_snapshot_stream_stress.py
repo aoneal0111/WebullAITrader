@@ -162,6 +162,10 @@ def run_parent(
                 child.kill()
                 break
             rss = process_rss_bytes(child.pid)
+            if rss is None:
+                stopped_for = "RSS_MONITOR_UNAVAILABLE"
+                child.kill()
+                break
             if rss is not None:
                 memory_observed = True
                 highest = max(highest, rss)
@@ -187,8 +191,10 @@ def run_parent(
         "memory_observed": memory_observed,
         "peak_observed_rss_mib": round(highest / 1048576, 2),
         "elapsed_seconds": round(time.monotonic() - started, 2),
-        "streams": [json.loads(line) for line in stdout.splitlines()
-                    if line.startswith('{"stream":')],
+        "streams": [parsed for line in stdout.splitlines()
+                    if line.startswith("{")
+                    for parsed in (json.loads(line),)
+                    if isinstance(parsed, dict) and "stream" in parsed],
         "child_completed": "CHILD_READ_ONLY_STREAM_COMPLETE" in stdout,
         "child_error_class": "ChildProcessFailed" if child.returncode else None,
         "full_atlas_startup_verified": False,
