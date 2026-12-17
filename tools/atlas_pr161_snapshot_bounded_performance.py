@@ -12,6 +12,10 @@ from pathlib import Path
 import sqlite3
 from time import perf_counter
 
+EXPANDED_SEQUENCE_FRACTIONS = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99)
+DEFAULT_SEQUENCE_FRACTIONS = (0.25, 0.50, 0.75, 0.95)
+
+
 from tools.atlas_pr161_indexed_recovery_research import probe_indexed_history
 
 _COLUMNS = "sequence,record_type,symbol,timestamp,payload_json"
@@ -136,12 +140,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", required=True, type=Path)
     parser.add_argument("--seconds", type=float, default=3)
-    parser.add_argument("--max-rows", type=int, default=256)
+    parser.add_argument("--max-rows", type=int, default=None)
+    parser.add_argument("--max-payload-mib", type=int, default=8)
     parser.add_argument(
         "--sample-across-history", action="store_true",
         help="Run bounded queries at approximate sequence quartiles and tail.",
     )
+    parser.add_argument(
+        "--expanded", action="store_true",
+        help="Sample eight sequence anchors with 4096-row default cap, still bounded.",
+    )
     args = parser.parse_args()
+    if args.expanded:
+        args.sample_across_history = True
+    max_rows = args.max_rows if args.max_rows is not None else (4096 if args.expanded else 256)
+    if not 1 <= max_rows <= 10000 or not 1 <= args.max_payload_mib <= 32:
+        parser.error("BOUNDED_LIMIT_INVALID")
+    if not 0.1 <= args.seconds <= 15:
+        parser.error("INVALID_TIME_LIMIT")
+    fractions = EXPANDED_SEQUENCE_FRACTIONS if args.expanded else DEFAULT_SEQUENCE_FRACTIONS
     path = validated_snapshot_path(args.database)
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
     try:
@@ -149,10 +166,16 @@ def main() -> int:
         print("SOURCE=OFFLINE_VERIFIED_SNAPSHOT", flush=True)
         print("DATABASE_SQLITE_MODE=READ_ONLY", flush=True)
         print("PAYLOADS_DECODED=0", flush=True)
+        print(f"MAX_ROWS_PER_SAMPLE={max_rows}", flush=True)
+        print(f"MAX_PAYLOAD_MIB_PER_SAMPLE={args.max_payload_mib}", flush=True)
+        print(f"MAX_SECONDS_PER_SAMPLE={args.seconds}", flush=True)
+        samples = []
         for kind in _QUERIES:
             result = sample_query(
-                connection, kind, seconds=args.seconds, max_rows=args.max_rows,
+                connection, kind, seconds=args.seconds, max_rows=max_rows,
+                max_payload_bytes=args.max_payload_mib * 1024 * 1024,
             )
+            samples.append(result)
             for key, value in result.items():
                 print(f"{kind.upper()}_{key.upper()}={value}", flush=True)
         if args.sample_across_history:
@@ -163,13 +186,16 @@ def main() -> int:
                 "SELECT COALESCE(MAX(sequence), 0) FROM capture_records"
             ).fetchone()[0])
             print(f"MAX_CAPTURE_SEQUENCE={last_sequence}", flush=True)
-            for fraction in (0.25, 0.50, 0.75, 0.95):
+            for fraction in fractions:
                 anchor = max(1, int(last_sequence * fraction))
                 for kind in _QUERIES:
                     result = sample_query(
                         connection, kind, seconds=args.seconds,
-                        max_rows=args.max_rows, start_sequence=anchor,
+                        max_rows=max_rows,
+                        max_payload_bytes=args.max_payload_mib * 1024 * 1024,
+                        start_sequence=anchor,
                     )
+                    samples.append(result)
                     prefix = f"{kind.upper()}_AT_{round(fraction*100)}PCT"
                     print(
                         f"{prefix}_START_SEQUENCE={anchor} "
@@ -181,6 +207,18 @@ def main() -> int:
                     )
         indexed = probe_indexed_history(connection, limit=100)
         print(f"INDEXED_QUERIES={len(indexed)}", flush=True)
+        for kind in _QUERIES:
+            selected = [item for item in samples if item["query"] == kind]
+            elapsed = sum(item["elapsed_seconds"] for item in selected)
+            returned = sum(item["rows"] for item in selected)
+            cutoffs = sum(item["end_reason"] == "TIME_LIMIT" for item in selected)
+            print(
+                f"{kind.upper()}_EXPANDED_SAMPLE_COUNT={len(selected)} "
+                f"TOTAL_ROWS={returned} TOTAL_SECONDS={elapsed:.4f} "
+                f"WORST_SECONDS={max(item['elapsed_seconds'] for item in selected):.4f} "
+                f"TIME_CUTOFFS={cutoffs}", flush=True,
+            )
+        print(f"TOTAL_BOUNDED_SAMPLES={len(samples)}", flush=True)
         print("INDEXED_STATUS=PASS", flush=True)
         print("FULL_STARTUP_TIMED=NO", flush=True)
         print("OPERATIONAL_DB_OPENED=NO", flush=True)
