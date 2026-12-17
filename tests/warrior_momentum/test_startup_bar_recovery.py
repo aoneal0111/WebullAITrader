@@ -1879,3 +1879,39 @@ def test_process_tree_monitor_fails_closed_on_unreadable_descendant(monkeypatch)
     )
     with pytest.raises(RuntimeError, match='WORKER_RSS_UNAVAILABLE'):
         tree.WorkerProcessTree(100).snapshot()
+
+
+def test_real_database_preflight_is_stat_only_and_never_opens_sqlite(tmp_path, monkeypatch):
+    from tools import atlas_pr161_real_db_startup_preflight as module
+
+    original = tmp_path / 'original' / 'forward_capture.sqlite3'
+    snapshot = tmp_path / 'snapshot' / 'forward_capture.sqlite3'
+    original.parent.mkdir()
+    snapshot.parent.mkdir()
+    original.write_bytes(b'old-sqlite-placeholder')
+    snapshot.write_bytes(b'isolated-snapshot-placeholder')
+    (tmp_path / 'original' / 'forward_capture.sqlite3-wal').write_bytes(b'wal')
+    before = (
+        original.read_bytes(), snapshot.read_bytes(),
+        (tmp_path / 'original' / 'forward_capture.sqlite3-wal').read_bytes(),
+    )
+    result = module.inspect(original, snapshot)
+    assert result['original_database_opened'] is False
+    assert result['offline_snapshot_opened'] is False
+    assert result['database_modified'] is False
+    assert result['atlas_started'] is False
+    assert result['safe_to_start_full_atlas'] is False
+    assert result['original_wal']['bytes'] == 3
+    assert before == (
+        original.read_bytes(), snapshot.read_bytes(),
+        (tmp_path / 'original' / 'forward_capture.sqlite3-wal').read_bytes(),
+    )
+
+
+def test_real_database_preflight_refuses_original_snapshot_alias(tmp_path):
+    from tools.atlas_pr161_real_db_startup_preflight import inspect
+
+    file = tmp_path / 'forward_capture.sqlite3'
+    file.write_bytes(b'not-an-operational-database')
+    with pytest.raises(ValueError, match='ORIGINAL_AND_SNAPSHOT_MUST_DIFFER'):
+        inspect(file, file)
