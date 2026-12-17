@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import os
+from pathlib import Path
 
 from app.configuration.models import TradingEnvironment
 
@@ -104,28 +105,109 @@ def summarize_paper_inventory(positions: tuple, orders: tuple) -> dict:
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inspect-paper-account", action="store_true")
-    args = parser.parse_args()
-    if not args.inspect_paper_account:
-        parser.error("EXPLICIT_READ_ONLY_PAPER_ACKNOWLEDGEMENT_REQUIRED")
+def load_explicit_paper_environment(
+    env_file: Path, process_environment: dict[str, str],
+) -> dict[str, str]:
+    """Read existing local dotenv into memory, never echo or persist secrets.
 
-    from app.configuration.loader import load_configuration
-    from app.live_execution.broker_factory import build_webull_broker
+    Do not import unrelated market data, execution authority, or operation
+    settings. PAPER safety still comes from explicit process environment.
+    """
+    from dotenv import dotenv_values
 
-    configuration = load_configuration()
-    verify_paper_only(dict(os.environ), configuration)
-    # Unlike operational_main, this does not open local stores or invoke
-    # reconcile_startup. Broker adapter connect/get/disconnect are GET only.
-    broker = build_webull_broker(configuration)
+    if not env_file.is_file():
+        raise RuntimeError("EXPLICIT_ENV_FILE_NOT_FOUND")
+    source = dotenv_values(env_file)
+    names = (
+        "WEBULL_TRADING_ACCOUNT_ID",
+        "WEBULL_TRADING_APP_KEY",
+        "WEBULL_TRADING_APP_SECRET",
+        "WEBULL_TRADING_API_BASE_URL",
+        "WEBULL_TRADING_STREAM_URL",
+    )
+    if any(not source.get(name) for name in names):
+        raise RuntimeError("SCOPED_PAPER_CREDENTIALS_MISSING")
+    result = dict(process_environment)
+    for name in names:
+        result[name] = str(source[name])
+    return result
+
+
+def audit_account(configuration: object, *, broker_factory) -> dict:
+    """Only connect, get positions/orders and disconnect. No order writes."""
+    broker = broker_factory(configuration)
     try:
         broker.connect()
         positions = broker.get_positions()
         orders = broker.get_orders()
-        summary = summarize_paper_inventory(positions, orders)
+        return summarize_paper_inventory(positions, orders)
     finally:
         broker.disconnect()
+
+
+def diagnostic_category(error: Exception) -> str:
+    """Categorize failures by trusted exception type, never its message."""
+    name = type(error).__name__
+    if name in {"AuthenticationError", "AuthenticationException"}:
+        return "AUTHENTICATION"
+    if name in {"AuthorizationError", "PermissionError", "ForbiddenError"}:
+        return "PERMISSION"
+    if name in {"TimeoutError", "ReadTimeout", "ConnectTimeout"}:
+        return "TIMEOUT"
+    if name in {"ConnectionError", "ConnectError"}:
+        return "CONNECTION"
+    if name in {"ImportError", "ModuleNotFoundError"}:
+        return "DEPENDENCY"
+    if name in {"ValueError", "ValidationError", "RuntimeError"}:
+        return "CONFIGURATION_OR_RUNTIME"
+    return "UNCLASSIFIED"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inspect-paper-account", action="store_true")
+    parser.add_argument(
+        "--credential-env-file", type=Path,
+        help="Explicit existing local dotenv containing scoped trading credentials.",
+    )
+    args = parser.parse_args()
+    if not args.inspect_paper_account:
+        parser.error("EXPLICIT_READ_ONLY_PAPER_ACKNOWLEDGEMENT_REQUIRED")
+
+    stage = "CONFIGURATION"
+    try:
+        from app.configuration.loader import load_configuration
+        from app.live_execution.broker_factory import build_webull_broker
+
+        effective = dict(os.environ)
+        # Before loading any credentials, verify the user explicitly selected
+        # PAPER and disabled LIVE. Neither the dotenv nor this audit may flip
+        # an ambiguous or LIVE process configuration into PAPER.
+        if effective.get("WEBULL_TRADING_ENVIRONMENT", "").upper() != "PAPER":
+            raise RuntimeError("EXPLICIT_PAPER_ENVIRONMENT_REQUIRED")
+        if effective.get("LIVE_TRADING_ENABLED", "").lower() != "false":
+            raise RuntimeError("LIVE_TRADING_MUST_BE_DISABLED")
+        if args.credential_env_file is not None:
+            effective = load_explicit_paper_environment(
+                args.credential_env_file, effective,
+            )
+        configuration = load_configuration(env=effective)
+        verify_paper_only(effective, configuration)
+        stage = "BROKER_READ_ONLY"
+        summary = audit_account(
+            configuration, broker_factory=build_webull_broker,
+        )
+    except Exception as error:
+        # Never expose raw SDK tracebacks, API response bodies, account IDs,
+        # URLs, tokens, or exception messages.
+        print("PAPER_ACCOUNT_AUDIT_STATUS=BLOCKED", flush=True)
+        print(f"AUDIT_STAGE={stage}", flush=True)
+        print(f"ERROR_CATEGORY={diagnostic_category(error)}", flush=True)
+        print(f"ERROR_CLASS={type(error).__name__}", flush=True)
+        print("ATLAS_STARTED=NO", flush=True)
+        print("ORDER_MUTATIONS_ATTEMPTED=NO", flush=True)
+        return 1
+
     summary["observed_at_utc"] = datetime.now(timezone.utc).isoformat()
     print(json.dumps(summary, sort_keys=True, indent=2), flush=True)
     return 0 if summary["symbols_with_flags"] == 0 else 2
