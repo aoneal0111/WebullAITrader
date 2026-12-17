@@ -1789,3 +1789,35 @@ def test_sidecar_startup_watchdog_invokes_synthetic_worker_only():
     ]
     assert 'operational_main' not in ' '.join(command)
     assert 'app.gui' not in ' '.join(command)
+
+
+def test_startup_watchdog_cannot_pass_when_monitor_misses_worker_memory(
+    monkeypatch,
+):
+    from tools import atlas_pr161_sidecar_startup_watchdog as module
+
+    class FakeWorker:
+        returncode = 0
+        pid = 100
+        def __init__(self):
+            self.poll_calls = 0
+        def poll(self):
+            self.poll_calls += 1
+            return None if self.poll_calls == 1 else 0
+        def communicate(self, timeout=None):
+            return (
+                "STARTUP_SECONDS=1.2\\nSTOP_SECONDS=0.1\\n"
+                "RESTORED_BARS=120\\nRSS_PEAK_DELTA_BYTES=20971520\\n"
+                "BENCH_CLEANUP=PASS\\nBENCH_STATUS=PASS\\n", "",
+            )
+
+    monkeypatch.setattr(module.subprocess, 'Popen', lambda *a, **k: FakeWorker())
+    monkeypatch.setattr(module, 'process_rss_bytes', lambda _pid: 4 * 1048576)
+    monkeypatch.setattr(module.time, 'sleep', lambda _seconds: None)
+    outcome = module.run(
+        diagnostics=10, mixed_records=1, rss_limit_mib=512,
+        watchdog_seconds=30,
+    )
+    assert outcome['status'] == 'BLOCKED'
+    assert outcome['block_reason'] == 'RSS_MONITOR_MISMATCH'
+    assert outcome['parent_monitor_covers_worker'] is False
