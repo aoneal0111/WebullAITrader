@@ -1440,3 +1440,50 @@ def test_expanded_snapshot_sample_remains_bounded_by_byte_cap(tmp_path):
     assert 1 <= result['rows'] < 25
     assert result['payload_bytes'] >= 1024
     assert result['full_startup_benchmarked'] is False
+
+
+@pytest.mark.parametrize('stream_name', ['bar', 'runtime', 'shadow'])
+def test_isolated_offline_stream_stress_obeys_row_limit(tmp_path, stream_name):
+    from tools.atlas_pr161_isolated_snapshot_stream_stress import stream_one
+
+    store = ForwardCaptureStore(tmp_path / 'worker-readonly.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp'}, 0),
+        bar(1, 'fp'),
+        record(CaptureRecordType.SHADOW_OUTCOME,
+               {'shadow_version': 'PHASE_A'}, 2),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'fixture'}, 3),
+    ))
+    before = store.count()
+    with sqlite3.connect(store.path) as connection:
+        connection.execute('PRAGMA query_only=ON')
+        result = stream_one(connection, stream_name, seconds=1, max_rows=1)
+    assert result['rows'] == 1
+    assert result['end_reason'] == 'ROW_LIMIT'
+    assert not result['full_stream_completed']
+    assert store.count() == before
+
+
+def test_isolated_offline_stream_stress_validates_parent_watchdog_before_spawn(
+    tmp_path,
+):
+    from tools.atlas_pr161_isolated_snapshot_stream_stress import run_parent
+
+    for options, reason in (
+        ({'seconds': 40}, 'INVALID_STREAM_DEADLINE'),
+        ({'max_rows': 2000001}, 'INVALID_STREAM_ROW_LIMIT'),
+        ({'rss_limit_mib': 64}, 'INVALID_RSS_LIMIT'),
+        ({'watchdog_seconds': 121}, 'INVALID_WATCHDOG_DEADLINE'),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            run_parent(tmp_path / 'nonexistent.sqlite3', **options)
+
+
+def test_isolated_offline_stream_stress_has_no_broker_or_runtime_dependency():
+    from tools.atlas_pr161_isolated_snapshot_stream_stress import _QUERIES
+
+    assert set(_QUERIES) == {'bar', 'runtime', 'shadow'}
+    assert all('capture_records' in sql for sql in _QUERIES.values())
+    assert all('NOT INDEXED' in sql for sql in _QUERIES.values())
