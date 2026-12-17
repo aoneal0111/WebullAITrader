@@ -1691,13 +1691,13 @@ def test_paper_audit_loads_only_scoped_credentials_without_overriding_safety(
 
     file = tmp_path / 'credentials.env'
     file.write_text(
-        'WEBULL_TRADING_ACCOUNT_ID=test-paper-account\\n'
-        'WEBULL_TRADING_APP_KEY=test-paper-key\\n'
-        'WEBULL_TRADING_APP_SECRET=test-paper-secret\\n'
-        'WEBULL_TRADING_API_BASE_URL=https://example.invalid\\n'
-        'WEBULL_TRADING_STREAM_URL=wss://example.invalid/mqtt\\n'
-        'LIVE_TRADING_ENABLED=true\\n'
-        'WEBULL_TRADING_ENVIRONMENT=LIVE\\n',
+        'WEBULL_TRADING_ACCOUNT_ID=test-paper-account\n'
+        'WEBULL_TRADING_APP_KEY=test-paper-key\n'
+        'WEBULL_TRADING_APP_SECRET=test-paper-secret\n'
+        'WEBULL_TRADING_API_BASE_URL=https://example.invalid\n'
+        'WEBULL_TRADING_STREAM_URL=wss://example.invalid/mqtt\n'
+        'LIVE_TRADING_ENABLED=true\n'
+        'WEBULL_TRADING_ENVIRONMENT=LIVE\n',
         encoding='utf-8',
     )
     original = {
@@ -1723,7 +1723,7 @@ def test_paper_audit_missing_scoped_credential_fails_without_secret_output(
     )
 
     file = tmp_path / 'incomplete.env'
-    file.write_text('WEBULL_TRADING_APP_KEY=example-not-a-real-key\\n')
+    file.write_text('WEBULL_TRADING_APP_KEY=example-not-a-real-key\n')
     with pytest.raises(RuntimeError, match='SCOPED_PAPER_CREDENTIALS_MISSING'):
         load_explicit_paper_environment(file, {})
     assert diagnostic_category(RuntimeError('sensitive secret goes here')) == (
