@@ -20,6 +20,17 @@ from tools.atlas_pr161_snapshot_bounded_performance import (
     _QUERIES, validated_snapshot_path,
 )
 
+CHILD_MODULE = "tools.atlas_pr161_isolated_snapshot_stream_stress"
+
+
+def child_command(database: Path, *, seconds: float, max_rows: int) -> list[str]:
+    """Use the importable module name, never the runtime __main__ name."""
+    return [
+        sys.executable, "-m", CHILD_MODULE, "--child",
+        "--database", str(database), "--seconds", str(seconds),
+        "--max-rows", str(max_rows),
+    ]
+
 
 def process_rss_bytes(pid: int) -> int | None:
     """Return child process RSS on Windows without requiring psutil."""
@@ -141,11 +152,7 @@ def run_parent(
         raise ValueError("INVALID_RSS_LIMIT")
     if not 5 <= watchdog_seconds <= 120:
         raise ValueError("INVALID_WATCHDOG_DEADLINE")
-    cmd = [
-        sys.executable, "-m", __name__, "--child",
-        "--database", str(database), "--seconds", str(seconds),
-        "--max-rows", str(max_rows),
-    ]
+    cmd = child_command(database, seconds=seconds, max_rows=max_rows)
     # Child handles ONLY read-only offline snapshot queries.
     child = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL,
