@@ -1320,3 +1320,51 @@ def test_actual_paper_recovery_refuses_contradictory_or_undurable_bracket(
             ).is_exact is False
     finally:
         writer.close()
+
+
+@pytest.mark.parametrize('query_kind', ['bar', 'runtime', 'shadow'])
+def test_snapshot_bounded_diagnostic_stops_at_row_limit_without_mutation(
+    tmp_path, query_kind,
+):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'bounded-prefix.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp'}, 0),
+        bar(1, 'fp'),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'historical', 'phase': 'CLOSED'}, 2),
+        record(CaptureRecordType.SHADOW_OUTCOME,
+               {'shadow_version': 'PHASE_A'}, 3),
+    ))
+    before = store.count()
+    with sqlite3.connect(store.path) as connection:
+        connection.execute('PRAGMA query_only=ON')
+        result = sample_query(connection, query_kind, max_rows=1, seconds=1)
+    assert result['rows'] == 1
+    assert result['end_reason'] == 'ROW_LIMIT'
+    assert result['full_startup_benchmarked'] is False
+    assert store.count() == before
+
+
+def test_snapshot_bounded_diagnostic_refuses_unbounded_scan(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'bounded-guard.sqlite3')
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(ValueError, match='INVALID_ROW_LIMIT'):
+            sample_query(connection, 'runtime', max_rows=10001)
+        with pytest.raises(ValueError, match='INVALID_TIME_LIMIT'):
+            sample_query(connection, 'runtime', seconds=16)
+
+
+def test_snapshot_bounded_diagnostic_refuses_operational_path(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import (
+        validated_snapshot_path,
+    )
+
+    path = tmp_path / 'forward_capture.sqlite3'
+    path.write_bytes(b'not-a-database')
+    with pytest.raises(ValueError, match='NOT_APPROVED_OFFLINE_SNAPSHOT'):
+        validated_snapshot_path(path)
