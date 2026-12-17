@@ -14,9 +14,13 @@ import subprocess
 from tools.atlas_pr161_isolated_snapshot_stream_stress import process_rss_bytes
 
 
+def running_on_windows() -> bool:
+    return os.name == "nt"
+
+
 def windows_process_parent_map() -> dict[int, int]:
     """Read native Windows process table without psutil, subprocess or WMI."""
-    if os.name != "nt":
+    if not running_on_windows():
         raise RuntimeError("WINDOWS_PROCESS_TABLE_REQUIRED")
     from ctypes import wintypes
 
@@ -115,7 +119,7 @@ class WorkerProcessTree:
 
     def terminate(self, child) -> None:
         """Terminate only launched child and its discovered descendants."""
-        if os.name == "nt":
+        if running_on_windows():
             # /T includes descendants; /F is needed if worker is hung.
             # Target all recorded PIDs because the redirector can exit early.
             for pid in sorted(self.seen, reverse=True):
