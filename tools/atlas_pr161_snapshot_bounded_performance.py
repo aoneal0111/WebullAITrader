@@ -1,0 +1,155 @@
+"""Bounded WAL-aware startup-query diagnostic on a verified OFFLINE snapshot.
+
+Never constructs Atlas, calls a broker, or opens the operational database.
+Read-only SQLite may update shared-memory bookkeeping *inside the copy*.
+No count(*) and no full scan required. Stops on row, byte, or time budget.
+Measurements describe the inspected prefix, NOT complete startup time.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sqlite3
+from time import perf_counter
+
+from tools.atlas_pr161_indexed_recovery_research import probe_indexed_history
+
+_COLUMNS = "sequence,record_type,symbol,timestamp,payload_json"
+_QUERIES = {
+    "bar": (
+        f"SELECT {_COLUMNS} FROM capture_records NOT INDEXED "
+        "WHERE record_type IN ('MINUTE_BAR','OBSERVATION_SESSION') "
+        "ORDER BY sequence"
+    ),
+    "runtime": (
+        f"SELECT {_COLUMNS} FROM capture_records NOT INDEXED "
+        "WHERE record_type IN "
+        "('OBSERVATION_SESSION','PAPER_FILL','MANAGEMENT_CONTEXT',"
+        "'STATE_TRANSITION','COUNTERFACTUAL','MINUTE_BAR') "
+        "OR instr(payload_json, '\"lifecycle_id\"') > 0 "
+        "OR instr(payload_json, '\"generation_id\"') > 0 "
+        "OR instr(payload_json, '\"entry_trigger\"') > 0 "
+        "ORDER BY sequence"
+    ),
+    "shadow": (
+        f"SELECT {_COLUMNS} FROM capture_records NOT INDEXED "
+        "WHERE record_type IN "
+        "('OBSERVATION_SESSION','SHADOW_EVALUATION','SHADOW_OUTCOME') "
+        "ORDER BY sequence"
+    ),
+}
+
+
+def validated_snapshot_path(value: Path) -> Path:
+    path = value.resolve(strict=True)
+    # Both the name and forensic directory are required. Never accept a
+    # different path merely because it contains 'snapshot' as a substring.
+    if (
+        path.name != "forward_capture.sqlite3"
+        or not path.parent.name.startswith("pr161-offline-snapshot-")
+        or path.parent.parent.name != "AtlasForensics"
+    ):
+        raise ValueError("NOT_APPROVED_OFFLINE_SNAPSHOT")
+    if not Path(str(path) + "-wal").is_file():
+        raise ValueError("OFFLINE_WAL_MISSING")
+    return path
+
+
+def sample_query(
+    connection: sqlite3.Connection, name: str, *,
+    max_rows: int = 256, max_payload_bytes: int = 4 * 1024 * 1024,
+    seconds: float = 3,
+) -> dict[str, object]:
+    """Measure a bounded prefix with per-SQLite-op deadline interruption."""
+    if name not in _QUERIES:
+        raise ValueError("UNKNOWN_QUERY")
+    if not 1 <= max_rows <= 10000:
+        raise ValueError("INVALID_ROW_LIMIT")
+    if not 1024 <= max_payload_bytes <= 32 * 1024 * 1024:
+        raise ValueError("INVALID_BYTE_LIMIT")
+    if not 0.1 <= seconds <= 15:
+        raise ValueError("INVALID_TIME_LIMIT")
+    sql = _QUERIES[name]
+    plan = connection.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+    details = " | ".join(str(p[3]).upper() for p in plan)
+    if "TEMP B-TREE" in details:
+        raise RuntimeError("HISTORICAL_QUERY_REQUIRES_TEMP_SORT")
+    deadline = perf_counter() + seconds
+    started = perf_counter()
+    rows = 0
+    byte_count = 0
+    status = "ROW_LIMIT"
+    connection.set_progress_handler(
+        lambda: int(perf_counter() >= deadline), 1000,
+    )
+    try:
+        cursor = connection.execute(sql)
+        while rows < max_rows:
+            if perf_counter() >= deadline:
+                status = "TIME_LIMIT"
+                break
+            try:
+                item = cursor.fetchone()
+            except sqlite3.OperationalError as exc:
+                if perf_counter() >= deadline:
+                    status = "TIME_LIMIT"
+                    break
+                raise RuntimeError("SNAPSHOT_QUERY_ERROR") from exc
+            if item is None:
+                status = "END_OF_MATCHING_STREAM"
+                break
+            rows += 1
+            # Payloads are never decoded or emitted.
+            byte_count += len(item[4].encode("utf-8"))
+            if byte_count >= max_payload_bytes:
+                status = "BYTE_LIMIT"
+                break
+    except sqlite3.OperationalError as exc:
+        if perf_counter() >= deadline:
+            status = "TIME_LIMIT"
+        else:
+            raise RuntimeError("SNAPSHOT_QUERY_ERROR") from exc
+    finally:
+        connection.set_progress_handler(None, 0)
+        if "cursor" in locals():
+            cursor.close()
+    return {
+        "query": name, "rows": rows, "payload_bytes": byte_count,
+        "elapsed_seconds": round(perf_counter() - started, 4),
+        "end_reason": status, "temp_sort": False,
+        "full_startup_benchmarked": False,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", required=True, type=Path)
+    parser.add_argument("--seconds", type=float, default=3)
+    parser.add_argument("--max-rows", type=int, default=256)
+    args = parser.parse_args()
+    path = validated_snapshot_path(args.database)
+    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        print("SOURCE=OFFLINE_VERIFIED_SNAPSHOT", flush=True)
+        print("DATABASE_SQLITE_MODE=READ_ONLY", flush=True)
+        print("PAYLOADS_DECODED=0", flush=True)
+        for kind in _QUERIES:
+            result = sample_query(
+                connection, kind, seconds=args.seconds, max_rows=args.max_rows,
+            )
+            for key, value in result.items():
+                print(f"{kind.upper()}_{key.upper()}={value}", flush=True)
+        indexed = probe_indexed_history(connection, limit=100)
+        print(f"INDEXED_QUERIES={len(indexed)}", flush=True)
+        print("INDEXED_STATUS=PASS", flush=True)
+        print("FULL_STARTUP_TIMED=NO", flush=True)
+        print("OPERATIONAL_DB_OPENED=NO", flush=True)
+        print("SNAPSHOT_BOUNDED_ASSESSMENT=PASS", flush=True)
+    finally:
+        connection.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
