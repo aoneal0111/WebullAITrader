@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from tools.atlas_pr161_isolated_snapshot_stream_stress import process_rss_bytes
+from tools.atlas_pr161_windows_worker_tree import WorkerProcessTree
 
 
 WORKER_MODULE = "tools.atlas_pr161_synthetic_startup_benchmark"
@@ -59,6 +59,7 @@ def run(
         stderr=subprocess.PIPE, text=True,
     )
     started = time.monotonic()
+    monitor = WorkerProcessTree(child.pid)
     peak = 0
     observed = False
     reason = None
@@ -66,25 +67,27 @@ def run(
         while child.poll() is None:
             if time.monotonic() - started > watchdog_seconds:
                 reason = "WATCHDOG_LIMIT"
-                child.kill()
+                monitor.terminate(child)
                 break
-            rss = process_rss_bytes(child.pid)
-            if rss is None:
-                reason = "RSS_UNAVAILABLE"
-                child.kill()
+            try:
+                rss, _ = monitor.snapshot()
+            except (RuntimeError, OSError):
+                # The process may have exited between poll and snapshot;
+                # otherwise fail closed rather than trusting partial RSS.
+                if child.poll() is None:
+                    reason = "RSS_UNAVAILABLE"
+                    monitor.terminate(child)
                 break
             observed = True
             peak = max(peak, rss)
             if rss > rss_limit_mib * 1048576:
                 reason = "RSS_LIMIT"
-                child.kill()
+                monitor.terminate(child)
                 break
             time.sleep(0.05)
         stdout, stderr = child.communicate(timeout=5)
     except BaseException:
-        if child.poll() is None:
-            child.kill()
-        child.communicate()
+        monitor.terminate(child)
         raise
 
     metrics = {}
@@ -132,6 +135,8 @@ def run(
         "mixed_records": mixed_records,
         "elapsed_seconds": round(time.monotonic() - started, 2),
         "observed_peak_rss_mib": round(peak / 1048576, 2),
+        "peak_process_count": monitor.peak_process_count,
+        "tracked_process_count": len(monitor.seen),
         "worker_reported_peak_delta_mib": (
             round(worker_peak_delta / 1048576, 2)
             if worker_peak_delta is not None else None
