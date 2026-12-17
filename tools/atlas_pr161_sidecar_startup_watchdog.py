@@ -97,7 +97,23 @@ def run(
         }:
             metrics[key] = value
 
+    worker_peak_delta = None
+    try:
+        worker_peak_delta = int(metrics["RSS_PEAK_DELTA_BYTES"])
+    except (KeyError, ValueError):
+        pass
+    # The worker measures its own Python process. On Windows, the venv
+    # executable can be a redirecting launcher, so the parent may sample a
+    # tiny launcher while missing the real worker. Never call such a run a
+    # successful memory-bound test.
+    memory_consistent = (
+        worker_peak_delta is not None
+        and worker_peak_delta >= 0
+        and peak >= worker_peak_delta
+    )
+
     valid = (
+        memory_consistent and
         child.returncode == 0 and observed and reason is None
         and all(marker in stdout.splitlines()
                 if marker.endswith("PASS") or marker.endswith("120")
@@ -107,7 +123,8 @@ def run(
     return {
         "status": "PASS" if valid else "BLOCKED",
         "block_reason": reason or (
-            "WORKER_FAILED_OR_INCOMPLETE" if not valid else None
+            "RSS_MONITOR_MISMATCH" if not memory_consistent
+            else "WORKER_FAILED_OR_INCOMPLETE" if not valid else None
         ),
         "worker_exit": child.returncode,
         "worker_error_present": bool(stderr),
@@ -115,6 +132,11 @@ def run(
         "mixed_records": mixed_records,
         "elapsed_seconds": round(time.monotonic() - started, 2),
         "observed_peak_rss_mib": round(peak / 1048576, 2),
+        "worker_reported_peak_delta_mib": (
+            round(worker_peak_delta / 1048576, 2)
+            if worker_peak_delta is not None else None
+        ),
+        "parent_monitor_covers_worker": memory_consistent,
         "metrics": metrics,
         "real_warrior_sidecar_start_stop": True,
         "full_atlas_gui_startup": False,
