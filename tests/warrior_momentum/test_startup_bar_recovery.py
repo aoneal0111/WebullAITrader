@@ -1806,9 +1806,9 @@ def test_startup_watchdog_cannot_pass_when_monitor_misses_worker_memory(
             return None if self.poll_calls == 1 else 0
         def communicate(self, timeout=None):
             return (
-                "STARTUP_SECONDS=1.2\\nSTOP_SECONDS=0.1\\n"
-                "RESTORED_BARS=120\\nRSS_PEAK_DELTA_BYTES=20971520\\n"
-                "BENCH_CLEANUP=PASS\\nBENCH_STATUS=PASS\\n", "",
+                "STARTUP_SECONDS=1.2\nSTOP_SECONDS=0.1\n"
+                "RESTORED_BARS=120\nRSS_PEAK_DELTA_BYTES=20971520\n"
+                "BENCH_CLEANUP=PASS\nBENCH_STATUS=PASS\n", "",
             )
 
     monkeypatch.setattr(module.subprocess, 'Popen', lambda *a, **k: FakeWorker())
