@@ -11,6 +11,7 @@ RSS watchdog and deadline. All output avoids credentials and file paths.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 from pathlib import Path
@@ -65,8 +66,10 @@ def copy_snapshot(snapshot: Path, clone: Path) -> None:
 
 def run_worker(clone: Path) -> int:
     from app.strategies.warrior_momentum.desktop_sidecar import WarriorDesktopSidecar
-    if not clone.is_file():
-        raise RuntimeError("CLONE_NOT_FOUND")
+    if (not clone.is_file() or clone.name != CLONE_FILE
+            or not clone.parent.name.startswith("atlas-pr161-offline-clone-")
+            or clone.is_symlink()):
+        raise RuntimeError("DISPOSABLE_CLONE_PATH_REQUIRED")
     sidecar = WarriorDesktopSidecar(
         enabled=True,
         storage_path=clone,
@@ -88,6 +91,8 @@ def run_worker(clone: Path) -> int:
         sidecar.stop()
         print("REAL_SNAPSHOT_STOP_SECONDS=" + str(round(time.monotonic()-stop_began, 3)), flush=True)
         print("REAL_SNAPSHOT_STOP_STATUS=PASS", flush=True)
+        del sidecar
+        gc.collect()
     return 0
 
 
@@ -222,6 +227,7 @@ def main() -> int:
             "CAPTURE_SOURCE_NOT_FOUND", "SYMLINK_SOURCE_REFUSED",
             "CLONE_ALREADY_EXISTS", "SOURCE_CHANGED_DURING_COPY",
             "INVALID_RSS_LIMIT", "INVALID_WATCHDOG",
+            "DISPOSABLE_CLONE_PATH_REQUIRED",
         }
         category = str(error) if isinstance(error, (ValueError, RuntimeError)) and str(error) in allowed else "ISOLATED_CLONE_FAILURE"
         result = {"status": "BLOCKED", "reason": category}
