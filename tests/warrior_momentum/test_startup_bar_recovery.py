@@ -1757,3 +1757,35 @@ def test_paper_audit_readonly_broker_contract_calls_no_mutations():
     result = audit_account(SimpleNamespace(), broker_factory=lambda _: StubBroker())
     assert result['read_only_account_snapshot'] is True
     assert calls == ['connect', 'get_positions', 'get_orders', 'disconnect']
+
+
+def test_sidecar_startup_watchdog_refuses_unbounded_parameters():
+    from tools.atlas_pr161_sidecar_startup_watchdog import validate_limits
+
+    for kwargs, expected in (
+        ({'diagnostics': 250001}, 'INVALID_DIAGNOSTIC_COUNT'),
+        ({'mixed_records': 200001}, 'INVALID_MIXED_COUNT'),
+        ({'rss_limit_mib': 128}, 'INVALID_RSS_LIMIT'),
+        ({'watchdog_seconds': 301}, 'INVALID_WATCHDOG'),
+    ):
+        params = dict(diagnostics=100, mixed_records=50,
+                      rss_limit_mib=512, watchdog_seconds=30)
+        params.update(kwargs)
+        with pytest.raises(ValueError, match=expected):
+            validate_limits(**params)
+
+
+def test_sidecar_startup_watchdog_invokes_synthetic_worker_only():
+    import sys
+    from tools.atlas_pr161_sidecar_startup_watchdog import (
+        WORKER_MODULE, worker_command,
+    )
+
+    command = worker_command(120000, 80000)
+    assert command[:3] == [sys.executable, '-m', WORKER_MODULE]
+    assert command[3:] == [
+        '--diagnostics', '120000', '--mixed-records', '80000',
+        '--payload-bytes', '512',
+    ]
+    assert 'operational_main' not in ' '.join(command)
+    assert 'app.gui' not in ' '.join(command)
