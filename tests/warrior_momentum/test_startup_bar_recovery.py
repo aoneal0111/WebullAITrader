@@ -1508,3 +1508,102 @@ def test_isolated_snapshot_worker_launch_uses_importable_module_not_main(tmp_pat
     )
     assert result.returncode == 0
     assert '--max-rows' in result.stdout
+
+
+def test_actual_sidecar_start_stop_is_paper_only_and_releases_runtime(tmp_path):
+    """Use real Warrior start/stop, with no broker callback or live account."""
+    from app.strategies.warrior_momentum.models import WarriorCaptureHealth
+
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, environment='PAPER',
+        storage_path=tmp_path / 'isolated-real-start-stop.sqlite3',
+        account_context_source=lambda: None,
+        paper_entry_submitter=lambda *args, **kwargs:
+            pytest.fail('isolated startup attempted a broker ENTRY'),
+        paper_exit_submitter=lambda *args, **kwargs:
+            pytest.fail('isolated startup attempted a broker EXIT'),
+        paper_position_quantity_source=lambda _symbol: 0,
+    )
+    try:
+        sidecar.start('PAPER')
+        assert sidecar.environment == 'PAPER'
+        assert sidecar._health is WarriorCaptureHealth.RUNNING
+        assert sidecar._store is not None
+        assert sidecar._writer is not None
+        assert sidecar._service is not None
+        # Starting an offline capture with no account cannot authorize a
+        # trading order even if the sidecar's internal observation lane runs.
+        assert sidecar._paper_entry_submitter is not None
+    finally:
+        sidecar.stop()
+    assert sidecar._health is WarriorCaptureHealth.STOPPED
+    assert sidecar._writer is None
+    assert sidecar._service is None
+
+
+def test_real_sidecar_stop_interrupts_active_bar_recovery_and_releases_lock(
+    tmp_path, monkeypatch,
+):
+    """STOP races the actual start() bar-recovery phase, not a manual lock."""
+    from app.strategies.warrior_momentum.models import WarriorCaptureHealth
+
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, environment='PAPER',
+        storage_path=tmp_path / 'actual-start-cancel.sqlite3',
+        account_context_source=lambda: None,
+        paper_entry_submitter=lambda *args, **kwargs:
+            pytest.fail('cancelled startup submitted ENTRY'),
+        paper_exit_submitter=lambda *args, **kwargs:
+            pytest.fail('cancelled startup submitted EXIT'),
+        paper_position_quantity_source=lambda _symbol: 0,
+    )
+    store = ForwardCaptureStore(sidecar.storage_path)
+    store.append_batch(tuple(bar(i, sidecar.configuration_fingerprint)
+                             for i in range(20)))
+    entered = Event()
+    release = Event()
+    original = ForwardCaptureStore.records_for_bar_recovery
+
+    def paused_bar_stream(self, *, cancelled=None):
+        entered.set()
+        if not release.wait(timeout=4):
+            raise AssertionError('bar recovery was not released')
+        yield from original(self, cancelled=cancelled)
+
+    monkeypatch.setattr(
+        ForwardCaptureStore, 'records_for_bar_recovery', paused_bar_stream,
+    )
+    startup_errors = []
+    stop_errors = []
+
+    def start_sidecar():
+        try:
+            sidecar.start('PAPER')
+        except Exception as exc:
+            startup_errors.append(type(exc).__name__)
+
+    def stop_sidecar():
+        try:
+            sidecar.stop()
+        except Exception as exc:
+            stop_errors.append(type(exc).__name__)
+
+    startup = Thread(target=start_sidecar, daemon=True)
+    shutdown = Thread(target=stop_sidecar, daemon=True)
+    startup.start()
+    try:
+        assert entered.wait(timeout=4), 'startup did not reach real bar recovery'
+        shutdown.start()
+        assert sidecar._bar_recovery_cancel.wait(timeout=4)
+    finally:
+        release.set()
+        startup.join(timeout=7)
+        if shutdown.ident is not None:
+            shutdown.join(timeout=7)
+    assert not startup.is_alive()
+    assert not shutdown.is_alive()
+    assert not startup_errors
+    assert not stop_errors
+    assert sidecar._health is WarriorCaptureHealth.STOPPED
+    assert sidecar._writer is None
+    assert sidecar._service is None
