@@ -1680,3 +1680,80 @@ def test_paper_account_inventory_never_claims_exact_order_protection():
     assert outcome['symbols_with_flags'] == 0
     assert outcome['order_ownership_verified'] is False
     assert outcome['exact_protection_reconciled'] is False
+
+
+def test_paper_audit_loads_only_scoped_credentials_without_overriding_safety(
+    tmp_path,
+):
+    from tools.atlas_pr161_paper_account_readonly_inventory import (
+        load_explicit_paper_environment,
+    )
+
+    file = tmp_path / 'credentials.env'
+    file.write_text(
+        'WEBULL_TRADING_ACCOUNT_ID=test-paper-account\\n'
+        'WEBULL_TRADING_APP_KEY=test-paper-key\\n'
+        'WEBULL_TRADING_APP_SECRET=test-paper-secret\\n'
+        'WEBULL_TRADING_API_BASE_URL=https://example.invalid\\n'
+        'WEBULL_TRADING_STREAM_URL=wss://example.invalid/mqtt\\n'
+        'LIVE_TRADING_ENABLED=true\\n'
+        'WEBULL_TRADING_ENVIRONMENT=LIVE\\n',
+        encoding='utf-8',
+    )
+    original = {
+        'WEBULL_TRADING_ENVIRONMENT': 'PAPER',
+        'LIVE_TRADING_ENABLED': 'false',
+        'BROKER_INTEGRATION_MODE': 'PAPER',
+    }
+    result = load_explicit_paper_environment(file, original)
+    assert result['WEBULL_TRADING_ACCOUNT_ID'] == 'test-paper-account'
+    assert result['WEBULL_TRADING_APP_KEY'] == 'test-paper-key'
+    assert result['WEBULL_TRADING_APP_SECRET'] == 'test-paper-secret'
+    assert result['WEBULL_TRADING_ENVIRONMENT'] == 'PAPER'
+    assert result['LIVE_TRADING_ENABLED'] == 'false'
+    assert original.get('WEBULL_TRADING_APP_SECRET') is None
+
+
+def test_paper_audit_missing_scoped_credential_fails_without_secret_output(
+    tmp_path,
+):
+    from tools.atlas_pr161_paper_account_readonly_inventory import (
+        load_explicit_paper_environment,
+        diagnostic_category,
+    )
+
+    file = tmp_path / 'incomplete.env'
+    file.write_text('WEBULL_TRADING_APP_KEY=example-not-a-real-key\\n')
+    with pytest.raises(RuntimeError, match='SCOPED_PAPER_CREDENTIALS_MISSING'):
+        load_explicit_paper_environment(file, {})
+    assert diagnostic_category(RuntimeError('sensitive secret goes here')) == (
+        'CONFIGURATION_OR_RUNTIME'
+    )
+
+
+def test_paper_audit_readonly_broker_contract_calls_no_mutations():
+    from types import SimpleNamespace
+    from tools.atlas_pr161_paper_account_readonly_inventory import audit_account
+
+    calls = []
+    class StubBroker:
+        def connect(self):
+            calls.append('connect')
+        def get_positions(self):
+            calls.append('get_positions')
+            return ()
+        def get_orders(self):
+            calls.append('get_orders')
+            return ()
+        def disconnect(self):
+            calls.append('disconnect')
+        def submit_order(self, *_args):
+            pytest.fail('broker mutated from read-only inventory')
+        def cancel_order(self, *_args):
+            pytest.fail('broker cancelled from read-only inventory')
+        def replace_order(self, *_args):
+            pytest.fail('broker replaced from read-only inventory')
+
+    result = audit_account(SimpleNamespace(), broker_factory=lambda _: StubBroker())
+    assert result['read_only_account_snapshot'] is True
+    assert calls == ['connect', 'get_positions', 'get_orders', 'disconnect']
