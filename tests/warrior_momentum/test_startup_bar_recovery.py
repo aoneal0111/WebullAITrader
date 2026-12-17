@@ -1915,3 +1915,52 @@ def test_real_database_preflight_refuses_original_snapshot_alias(tmp_path):
     file.write_bytes(b'not-an-operational-database')
     with pytest.raises(ValueError, match='ORIGINAL_AND_SNAPSHOT_MUST_DIFFER'):
         inspect(file, file)
+
+
+def test_real_history_clone_refuses_original_as_snapshot(tmp_path):
+    from tools.atlas_pr161_offline_clone_startup import validate_paths
+
+    source = tmp_path / 'forward_capture.sqlite3'
+    source.write_bytes(b'placeholder-not-sqlite')
+    with pytest.raises(ValueError, match='ORIGINAL_AND_SNAPSHOT_MUST_DIFFER'):
+        validate_paths(source, source)
+
+
+def test_real_history_clone_requires_explicit_offline_forensic_source(tmp_path):
+    from tools.atlas_pr161_offline_clone_startup import validate_paths
+
+    source = tmp_path / 'original' / 'forward_capture.sqlite3'
+    other = tmp_path / 'other' / 'forward_capture.sqlite3'
+    source.parent.mkdir()
+    other.parent.mkdir()
+    source.write_bytes(b'placeholder-original')
+    other.write_bytes(b'placeholder-other')
+    with pytest.raises(ValueError, match='EXPLICIT_PR161_OFFLINE_SNAPSHOT_REQUIRED'):
+        validate_paths(other, source)
+
+
+def test_real_history_clone_copies_wal_and_never_mutates_source(tmp_path):
+    from tools.atlas_pr161_offline_clone_startup import copy_snapshot
+
+    source = tmp_path / 'pr161-offline-snapshot-test' / 'forward_capture.sqlite3'
+    source.parent.mkdir()
+    source.write_bytes(b'offline-db-bytes')
+    wal = source.with_name(source.name + '-wal')
+    wal.write_bytes(b'offline-wal-bytes')
+    clone = tmp_path / 'atlas-pr161-offline-clone-test' / 'forward_capture.sqlite3'
+    copy_snapshot(source, clone)
+    assert clone.read_bytes() == b'offline-db-bytes'
+    assert clone.with_name(clone.name + '-wal').read_bytes() == b'offline-wal-bytes'
+    assert source.read_bytes() == b'offline-db-bytes'
+    assert wal.read_bytes() == b'offline-wal-bytes'
+    with pytest.raises(RuntimeError, match='CLONE_ALREADY_EXISTS'):
+        copy_snapshot(source, clone)
+
+
+def test_real_history_child_refuses_operational_path_before_open(tmp_path):
+    from tools.atlas_pr161_offline_clone_startup import run_worker
+
+    file = tmp_path / 'forward_capture.sqlite3'
+    file.write_bytes(b'not-an-operational-sqlite')
+    with pytest.raises(RuntimeError, match='DISPOSABLE_CLONE_PATH_REQUIRED'):
+        run_worker(file)
