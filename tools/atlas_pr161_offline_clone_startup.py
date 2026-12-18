@@ -102,6 +102,25 @@ def run_worker(clone: Path) -> int:
             except Exception as error:
                 print("REAL_SNAPSHOT_STOP_STATUS=FAILED", flush=True)
                 print("REAL_SNAPSHOT_STOP_ERROR_CLASS=" + type(error).__name__, flush=True)
+                # A failed STOP leaves authoritative report ownership in place.
+                # A repeated STOP can drain that SAME worker; request_refresh()
+                # refuses new generations after close() has set _stopping.
+                # This is diagnostic only: a recovered retry is NOT a clean
+                # first-attempt STOP and must remain a blocked release gate.
+                if type(error).__name__ == "ReportWorkerShutdownPending":
+                    retry_started = time.monotonic()
+                    try:
+                        sidecar.stop()
+                    except Exception as retry_error:
+                        print("REAL_SNAPSHOT_STOP_RETRY_STATUS=FAILED", flush=True)
+                        print("REAL_SNAPSHOT_STOP_RETRY_ERROR_CLASS="
+                              + type(retry_error).__name__, flush=True)
+                    else:
+                        print("REAL_SNAPSHOT_STOP_RETRY_STATUS=PASS", flush=True)
+                    finally:
+                        print("REAL_SNAPSHOT_STOP_RETRY_SECONDS="
+                              + str(round(time.monotonic()-retry_started, 3)),
+                              flush=True)
                 report_worker = getattr(sidecar, "_report_worker", None)
                 if report_worker is not None:
                     try:
@@ -222,7 +241,10 @@ def run_parent(snapshot: Path, original: Path, rss_limit_mib: int,
         })
         for name in ("REAL_SNAPSHOT_STARTUP_SECONDS", "REAL_SNAPSHOT_STOP_SECONDS",
                      "REAL_SNAPSHOT_START_ERROR_CLASS", "REAL_SNAPSHOT_STOP_ERROR_CLASS",
-                     "REAL_SNAPSHOT_STOP_HEALTH"):
+                     "REAL_SNAPSHOT_STOP_HEALTH",
+                     "REAL_SNAPSHOT_STOP_RETRY_STATUS",
+                     "REAL_SNAPSHOT_STOP_RETRY_ERROR_CLASS",
+                     "REAL_SNAPSHOT_STOP_RETRY_SECONDS"):
             for line in lines:
                 if line.startswith(name + "="):
                     outcome[name.lower()] = line.partition("=")[2]
