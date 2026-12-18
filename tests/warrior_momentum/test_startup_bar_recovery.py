@@ -2063,3 +2063,79 @@ def test_offline_history_pending_stop_retries_same_worker_but_fails_first_stop_g
     assert "REAL_SNAPSHOT_STOP_STATUS=FAILED" in output
     assert "REAL_SNAPSHOT_STOP_RETRY_STATUS=PASS" in output
     assert "sensitive-report-identifier" not in output
+
+
+def test_latest_report_timestamp_stream_matches_legacy_day_and_offset_semantics(tmp_path):
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    from app.strategies.warrior_momentum.forward_report import _eastern_day_utc_bounds
+
+    eastern = ZoneInfo("America/New_York")
+    day = date(2026, 11, 16)
+    start, end = _eastern_day_utc_bounds(day)
+    store = ForwardCaptureStore(tmp_path / "report-records.sqlite3")
+    stamps = (
+        start - timedelta(seconds=1),
+        start,
+        start + timedelta(hours=6),
+        end - timedelta(seconds=1),
+        end,
+    )
+    rows = tuple(
+        CaptureRecord.create(
+            CaptureRecordType.LATENCY_DIAGNOSTIC,
+            "XYZ", stamp, {"index": index},
+            identity_parts=("report-covering-index", str(index)),
+        )
+        for index, stamp in enumerate(stamps)
+    )
+    rows += (
+        CaptureRecord.create(
+            CaptureRecordType.DAILY_REPORT,
+            "XYZ", end - timedelta(microseconds=1), {},
+            identity_parts=("report-covering-index", "excluded"),
+        ),
+    )
+    store.append_batch(rows)
+    legacy = max(
+        (item for item in store.record_timestamps_between(
+            start_utc=start, end_utc=end,
+            exclude_record_type=CaptureRecordType.DAILY_REPORT,
+        ) if item.astimezone(eastern).date() == day),
+        default=None,
+    )
+    assert store.latest_record_timestamp_for_eastern_day(
+        start_utc=start, end_utc=end,
+        eastern_date=day, eastern_timezone=eastern,
+        exclude_record_type=CaptureRecordType.DAILY_REPORT,
+    ) == legacy == end - timedelta(seconds=1)
+
+
+def test_latest_report_timestamp_uses_covering_index_without_sequence_sort(tmp_path):
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    from app.strategies.warrior_momentum.forward_report import _eastern_day_utc_bounds
+
+    eastern = ZoneInfo("America/New_York")
+    day = date(2026, 11, 16)
+    start, end = _eastern_day_utc_bounds(day)
+    store = ForwardCaptureStore(tmp_path / "index-plan.sqlite3")
+    assert store.latest_record_timestamp_for_eastern_day(
+        start_utc=start, end_utc=end,
+        eastern_date=day, eastern_timezone=eastern,
+        exclude_record_type=CaptureRecordType.DAILY_REPORT,
+    ) is None
+    with store._connect() as connection:
+        plan = tuple(
+            item[3] for item in connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT timestamp FROM capture_records INDEXED BY capture_type_time "
+                "WHERE julianday(timestamp) >= julianday(?) - 1.0 / 86400 "
+                "AND julianday(timestamp) < julianday(?) + 1.0 / 86400 "
+                "AND record_type<>?",
+                (start.isoformat(), end.isoformat(),
+                 CaptureRecordType.DAILY_REPORT.value),
+            )
+        )
+    assert any("COVERING INDEX capture_type_time" in item for item in plan)
+    assert not any("TEMP B-TREE" in item for item in plan)
