@@ -2032,3 +2032,34 @@ def test_real_history_stop_pending_reports_only_bounded_worker_state(
     assert "REAL_SNAPSHOT_REPORT_REQUESTS=2" in output
     assert "REAL_SNAPSHOT_REPORT_BUILD_COUNT=0" in output
     assert "sensitive-report-identifier" not in output
+
+
+def test_offline_history_pending_stop_retries_same_worker_but_fails_first_stop_gate(
+    tmp_path, monkeypatch, capsys,
+):
+    from app.strategies.warrior_momentum import desktop_sidecar
+    from app.strategies.warrior_momentum.report_worker import ReportWorkerShutdownPending
+    from tools.atlas_pr161_offline_clone_startup import run_worker
+
+    calls = []
+    class FakeSidecar:
+        def __init__(self, **kwargs):
+            self._report_worker = None
+        def start(self, environment):
+            assert environment == "PAPER"
+        def stop(self):
+            calls.append("stop")
+            if len(calls) == 1:
+                raise ReportWorkerShutdownPending("sensitive-report-identifier")
+
+    monkeypatch.setattr(desktop_sidecar, "WarriorDesktopSidecar", FakeSidecar)
+    folder = tmp_path / "atlas-pr161-offline-clone-retry"
+    folder.mkdir()
+    clone = folder / "forward_capture.sqlite3"
+    clone.write_bytes(b"placeholder")
+    assert run_worker(clone) == 1
+    output = capsys.readouterr().out
+    assert calls == ["stop", "stop"]
+    assert "REAL_SNAPSHOT_STOP_STATUS=FAILED" in output
+    assert "REAL_SNAPSHOT_STOP_RETRY_STATUS=PASS" in output
+    assert "sensitive-report-identifier" not in output
