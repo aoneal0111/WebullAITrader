@@ -1993,3 +1993,42 @@ def test_real_history_worker_reports_stop_exception_class_without_raw_message(
     assert 'REAL_SNAPSHOT_STOP_STATUS=FAILED' in output.out
     assert 'REAL_SNAPSHOT_STOP_ERROR_CLASS=TimeoutError' in output.out
     assert 'Do not reveal' not in output.out + output.err
+
+
+def test_real_history_stop_pending_reports_only_bounded_worker_state(
+    tmp_path, monkeypatch, capsys,
+):
+    from types import SimpleNamespace
+    from app.strategies.warrior_momentum import desktop_sidecar
+    from tools.atlas_pr161_offline_clone_startup import run_worker
+
+    class StubReport:
+        def metrics(self):
+            return SimpleNamespace(
+                busy=True, pending=False, stopped=False, requests=2,
+                completed=0, failures=1, latest_generation=2,
+                completed_generation=0, build_count=0,
+                last_build_duration_milliseconds=0,
+                last_records_materialized=0,
+            )
+
+    class FakeSidecar:
+        def __init__(self, **kwargs):
+            self._report_worker = StubReport()
+        def start(self, environment):
+            assert environment == "PAPER"
+        def stop(self):
+            raise TimeoutError("sensitive-report-identifier")
+
+    monkeypatch.setattr(desktop_sidecar, "WarriorDesktopSidecar", FakeSidecar)
+    folder = tmp_path / "atlas-pr161-offline-clone-metrics"
+    folder.mkdir()
+    clone = folder / "forward_capture.sqlite3"
+    clone.write_bytes(b"placeholder")
+    assert run_worker(clone) == 1
+    output = capsys.readouterr().out
+    assert "REAL_SNAPSHOT_REPORT_BUSY=True" in output
+    assert "REAL_SNAPSHOT_REPORT_PENDING=False" in output
+    assert "REAL_SNAPSHOT_REPORT_REQUESTS=2" in output
+    assert "REAL_SNAPSHOT_REPORT_BUILD_COUNT=0" in output
+    assert "sensitive-report-identifier" not in output
