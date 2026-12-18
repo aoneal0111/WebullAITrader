@@ -102,6 +102,25 @@ def run_worker(clone: Path) -> int:
             except Exception as error:
                 print("REAL_SNAPSHOT_STOP_STATUS=FAILED", flush=True)
                 print("REAL_SNAPSHOT_STOP_ERROR_CLASS=" + type(error).__name__, flush=True)
+                report_worker = getattr(sidecar, "_report_worker", None)
+                if report_worker is not None:
+                    try:
+                        report_metrics = report_worker.metrics()
+                        # Fixed field names and primitive metrics only; never
+                        # account data, SQLite payloads or error messages.
+                        for key in (
+                            "busy", "pending", "stopped", "requests",
+                            "completed", "failures", "latest_generation",
+                            "completed_generation", "build_count",
+                            "last_build_duration_milliseconds",
+                            "last_records_materialized",
+                        ):
+                            value = getattr(report_metrics, key)
+                            if isinstance(value, (bool, int)):
+                                print("REAL_SNAPSHOT_REPORT_" + key.upper()
+                                      + "=" + str(value), flush=True)
+                    except Exception:
+                        print("REAL_SNAPSHOT_REPORT_METRICS=UNAVAILABLE", flush=True)
                 # A stable enum from the sidecar, never exception text or SQLite.
                 health = getattr(sidecar, "_health", None)
                 value = getattr(health, "value", None)
@@ -207,6 +226,25 @@ def run_parent(snapshot: Path, original: Path, rss_limit_mib: int,
             for line in lines:
                 if line.startswith(name + "="):
                     outcome[name.lower()] = line.partition("=")[2]
+        for line in lines:
+            if not line.startswith("REAL_SNAPSHOT_REPORT_"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            name = key.removeprefix("REAL_SNAPSHOT_REPORT_")
+            if name in (
+                "BUSY", "PENDING", "STOPPED", "REQUESTS", "COMPLETED",
+                "FAILURES", "LATEST_GENERATION", "COMPLETED_GENERATION",
+                "BUILD_COUNT", "LAST_BUILD_DURATION_MILLISECONDS",
+                "LAST_RECORDS_MATERIALIZED", "METRICS",
+            ):
+                if value in ("True", "False"):
+                    outcome["report_" + name.lower()] = value == "True"
+                elif value.isdecimal():
+                    outcome["report_" + name.lower()] = int(value)
+                elif name == "METRICS" and value == "UNAVAILABLE":
+                    outcome["report_metrics"] = "UNAVAILABLE"
         outcome["status"] = (
             "PASS" if observed and stopped_for is None
             and worker.returncode == 0 and not stderr
