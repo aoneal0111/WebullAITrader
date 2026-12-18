@@ -223,18 +223,15 @@ def persist_daily_report(store: ForwardCaptureStore, report: DailyForwardReport)
     from .forward_models import CaptureRecord
 
     start_utc, end_utc = _eastern_day_utc_bounds(report.trading_date)
-    same_day = tuple(
-        timestamp for timestamp in store.record_timestamps_between(
-            start_utc=start_utc,
-            end_utc=end_utc,
-            exclude_record_type=CaptureRecordType.DAILY_REPORT,
-        )
-        if timestamp.astimezone(EASTERN).date() == report.trading_date
+    timestamp = store.latest_record_timestamp_for_eastern_day(
+        start_utc=start_utc,
+        end_utc=end_utc,
+        eastern_date=report.trading_date,
+        eastern_timezone=EASTERN,
+        exclude_record_type=CaptureRecordType.DAILY_REPORT,
     )
-    timestamp = max(
-        same_day,
-        default=datetime.combine(report.trading_date, time(0), tzinfo=EASTERN),
-    )
+    if timestamp is None:
+        timestamp = datetime.combine(report.trading_date, time(0), tzinfo=EASTERN)
     record = CaptureRecord.create(
         CaptureRecordType.DAILY_REPORT, "WARRIOR_MOMENTUM_V1", timestamp,
         {
