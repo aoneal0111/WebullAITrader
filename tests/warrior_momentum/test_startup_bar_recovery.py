@@ -1964,3 +1964,32 @@ def test_real_history_child_refuses_operational_path_before_open(tmp_path):
     file.write_bytes(b'not-an-operational-sqlite')
     with pytest.raises(RuntimeError, match='DISPOSABLE_CLONE_PATH_REQUIRED'):
         run_worker(file)
+
+
+def test_real_history_worker_reports_stop_exception_class_without_raw_message(
+    tmp_path, monkeypatch, capsys,
+):
+    from app.strategies.warrior_momentum import desktop_sidecar
+    from tools.atlas_pr161_offline_clone_startup import run_worker
+
+    class FakeSidecar:
+        def __init__(self, **kwargs):
+            assert kwargs['paper_entry_submitter'] is None
+            assert kwargs['paper_exit_submitter'] is None
+            assert kwargs['order_flow_client'] is None
+        def start(self, environment):
+            assert environment == 'PAPER'
+        def stop(self):
+            raise TimeoutError('Do not reveal sensitive exception contents')
+
+    monkeypatch.setattr(desktop_sidecar, 'WarriorDesktopSidecar', FakeSidecar)
+    folder = tmp_path / 'atlas-pr161-offline-clone-isolated'
+    folder.mkdir()
+    clone = folder / 'forward_capture.sqlite3'
+    clone.write_bytes(b'placeholder')
+    assert run_worker(clone) == 1
+    output = capsys.readouterr()
+    assert 'REAL_SNAPSHOT_START_STATUS=PASS' in output.out
+    assert 'REAL_SNAPSHOT_STOP_STATUS=FAILED' in output.out
+    assert 'REAL_SNAPSHOT_STOP_ERROR_CLASS=TimeoutError' in output.out
+    assert 'Do not reveal' not in output.out + output.err
