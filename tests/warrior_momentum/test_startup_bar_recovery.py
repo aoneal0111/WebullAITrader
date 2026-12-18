@@ -2139,3 +2139,63 @@ def test_latest_report_timestamp_uses_covering_index_without_sequence_sort(tmp_p
         )
     assert any("COVERING INDEX capture_type_time" in item for item in plan)
     assert not any("TEMP B-TREE" in item for item in plan)
+
+
+def test_report_timestamp_index_uses_type_and_timestamp_range(tmp_path):
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    from app.strategies.warrior_momentum.forward_report import _eastern_day_utc_bounds
+    eastern = ZoneInfo("America/New_York")
+    day = date(2026, 11, 16)
+    start, end = _eastern_day_utc_bounds(day)
+    store = ForwardCaptureStore(tmp_path / "range-report.sqlite3")
+    with store._connect() as connection:
+        details = [
+            item[3] for item in connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT timestamp FROM capture_records INDEXED BY capture_type_time "
+                "WHERE record_type=? AND timestamp>=? AND timestamp<?",
+                (CaptureRecordType.LATENCY_DIAGNOSTIC.value,
+                 (start - timedelta(days=2)).isoformat(),
+                 (end + timedelta(days=2)).isoformat()),
+            )
+        ]
+    assert any("COVERING INDEX capture_type_time" in item for item in details)
+    assert any("timestamp>?" in item for item in details)
+    assert not any("SCAN" in item or "TEMP B-TREE" in item for item in details)
+
+
+def test_report_timestamp_offsets_across_day_boundary_match_legacy(tmp_path):
+    from datetime import date, timezone
+    from zoneinfo import ZoneInfo
+    from app.strategies.warrior_momentum.forward_report import _eastern_day_utc_bounds
+    eastern = ZoneInfo("America/New_York")
+    day = date(2026, 11, 16)
+    start, end = _eastern_day_utc_bounds(day)
+    timestamps = (
+        (start - timedelta(hours=10)).astimezone(timezone(timedelta(hours=14))),
+        (start + timedelta(seconds=3)).astimezone(timezone(-timedelta(hours=12))),
+        (end - timedelta(seconds=3)).astimezone(timezone(timedelta(hours=14))),
+        (end + timedelta(hours=11)).astimezone(timezone(-timedelta(hours=12))),
+        start,
+        end,
+    )
+    store = ForwardCaptureStore(tmp_path / "offset-report.sqlite3")
+    store.append_batch(tuple(
+        CaptureRecord.create(
+            CaptureRecordType.LATENCY_DIAGNOSTIC, "ABC", stamp,
+            {"index": i}, identity_parts=("offset-report", str(i)),
+        ) for i, stamp in enumerate(timestamps)
+    ))
+    legacy = max(
+        (item for item in store.record_timestamps_between(
+            start_utc=start, end_utc=end,
+            exclude_record_type=CaptureRecordType.DAILY_REPORT,
+        ) if item.astimezone(eastern).date() == day),
+        default=None,
+    )
+    assert store.latest_record_timestamp_for_eastern_day(
+        start_utc=start, end_utc=end, eastern_date=day,
+        eastern_timezone=eastern,
+        exclude_record_type=CaptureRecordType.DAILY_REPORT,
+    ) == legacy == end - timedelta(seconds=3)
