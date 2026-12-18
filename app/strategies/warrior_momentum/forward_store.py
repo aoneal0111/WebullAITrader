@@ -318,6 +318,54 @@ class ForwardCaptureStore:
             rows = connection.execute(query, values).fetchall()
         return self._materialize(rows)
 
+    def latest_record_timestamp_for_eastern_day(
+        self,
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+        eastern_date,
+        eastern_timezone,
+        exclude_record_type: CaptureRecordType | None = None,
+    ) -> datetime | None:
+        """Maximum exact timestamp without materializing or sorting all rows.
+
+        The type-time index covers the timestamp and type columns, avoiding
+        expensive full payload-table reads and an ORDER BY sequence temp sort.
+        SQLite's julianday is only a conservative prefilter; Python retains
+        authority over Eastern-day membership and chronological ordering.
+        """
+        _validate_utc_window(start_utc, end_utc)
+        values: list[str] = [start_utc.isoformat(), end_utc.isoformat()]
+        exclusion = ""
+        if exclude_record_type is not None:
+            exclusion = " AND record_type<>?"
+            values.append(exclude_record_type.value)
+        query = (
+            "SELECT timestamp FROM capture_records INDEXED BY capture_type_time "
+            "WHERE julianday(timestamp) >= "
+            f"julianday(?) - {_SQL_BOUNDARY_MARGIN_DAYS!r} "
+            "AND julianday(timestamp) < "
+            f"julianday(?) + {_SQL_BOUNDARY_MARGIN_DAYS!r}"
+            f"{exclusion}"
+        )
+        latest = None
+        with self._connect() as connection:
+            cursor = connection.execute(query, values)
+            try:
+                while True:
+                    batch = cursor.fetchmany(256)
+                    if not batch:
+                        break
+                    for (raw,) in batch:
+                        candidate = datetime.fromisoformat(raw)
+                        if candidate.astimezone(eastern_timezone).date() != eastern_date:
+                            continue
+                        if latest is None or candidate > latest:
+                            latest = candidate
+            finally:
+                cursor.close()
+        return latest
+
     def record_timestamps_between(
         self,
         *,
