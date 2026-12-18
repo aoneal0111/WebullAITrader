@@ -81,19 +81,40 @@ def run_worker(clone: Path) -> int:
         paper_entry_rearmer=None,
         order_flow_client=None,
     )
+    start_ok = False
+    stop_ok = False
     began = time.monotonic()
     try:
-        sidecar.start("PAPER")
-        print("REAL_SNAPSHOT_STARTUP_SECONDS=" + str(round(time.monotonic()-began, 3)), flush=True)
-        print("REAL_SNAPSHOT_START_STATUS=PASS", flush=True)
+        try:
+            sidecar.start("PAPER")
+            start_ok = True
+            print("REAL_SNAPSHOT_STARTUP_SECONDS=" + str(round(time.monotonic()-began, 3)), flush=True)
+            print("REAL_SNAPSHOT_START_STATUS=PASS", flush=True)
+        except Exception as error:
+            print("REAL_SNAPSHOT_START_STATUS=FAILED", flush=True)
+            print("REAL_SNAPSHOT_START_ERROR_CLASS=" + type(error).__name__, flush=True)
+        finally:
+            stop_began = time.monotonic()
+            try:
+                sidecar.stop()
+                stop_ok = True
+                print("REAL_SNAPSHOT_STOP_STATUS=PASS", flush=True)
+            except Exception as error:
+                print("REAL_SNAPSHOT_STOP_STATUS=FAILED", flush=True)
+                print("REAL_SNAPSHOT_STOP_ERROR_CLASS=" + type(error).__name__, flush=True)
+                # A stable enum from the sidecar, never exception text or SQLite.
+                health = getattr(sidecar, "_health", None)
+                value = getattr(health, "value", None)
+                if isinstance(value, str) and value in (
+                    "DISABLED", "STOPPED", "RUNNING", "STARTING", "DEGRADED",
+                ):
+                    print("REAL_SNAPSHOT_STOP_HEALTH=" + value, flush=True)
+            finally:
+                print("REAL_SNAPSHOT_STOP_SECONDS=" + str(round(time.monotonic()-stop_began, 3)), flush=True)
     finally:
-        stop_began = time.monotonic()
-        sidecar.stop()
-        print("REAL_SNAPSHOT_STOP_SECONDS=" + str(round(time.monotonic()-stop_began, 3)), flush=True)
-        print("REAL_SNAPSHOT_STOP_STATUS=PASS", flush=True)
         del sidecar
         gc.collect()
-    return 0
+    return 0 if start_ok and stop_ok else 1
 
 
 def run_parent(snapshot: Path, original: Path, rss_limit_mib: int,
@@ -180,7 +201,9 @@ def run_parent(snapshot: Path, original: Path, rss_limit_mib: int,
             "startup_status": "PASS" if "REAL_SNAPSHOT_START_STATUS=PASS" in lines else "NOT_VERIFIED",
             "stop_status": "PASS" if "REAL_SNAPSHOT_STOP_STATUS=PASS" in lines else "NOT_VERIFIED",
         })
-        for name in ("REAL_SNAPSHOT_STARTUP_SECONDS", "REAL_SNAPSHOT_STOP_SECONDS"):
+        for name in ("REAL_SNAPSHOT_STARTUP_SECONDS", "REAL_SNAPSHOT_STOP_SECONDS",
+                     "REAL_SNAPSHOT_START_ERROR_CLASS", "REAL_SNAPSHOT_STOP_ERROR_CLASS",
+                     "REAL_SNAPSHOT_STOP_HEALTH"):
             for line in lines:
                 if line.startswith(name + "="):
                     outcome[name.lower()] = line.partition("=")[2]
