@@ -2516,6 +2516,8 @@ def test_isolated_composition_stderr_classifier_accepts_known_qt_warnings():
         "stderr_line_count": 2,
         "qt_offscreen_warning_count": 2,
         "known_qt_font_warning_count": 0,
+        "known_qt_font_directory_count": 0,
+        "known_qt_font_explanation_count": 0,
         "unknown_stderr_line_count": 0,
         "unknown_stderr_categories": {},
         "unknown_stderr_signatures": [],
@@ -2609,3 +2611,20 @@ def test_isolated_composition_does_not_suppress_other_qt_font_errors():
     assert result["unknown_stderr_line_count"] == 3
     assert "private" not in str(result)
     assert "UNKNOWN code" not in str(result)
+
+
+def test_qt_font_explanation_requires_full_known_message():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+    good = (
+        "Note that Qt no longer ships fonts. Deploy some "
+        "(from https://dejavu-fonts.github.io/) or switch to fontconfig."
+    )
+    result = classify_child_stderr(good + "\n")
+    assert result["known_qt_font_explanation_count"] == 1
+    assert result["known_qt_font_directory_count"] == 0
+    assert result["unknown_stderr_line_count"] == 0
+    bad = classify_child_stderr(good + " extra warning\n")
+    assert bad["known_qt_font_explanation_count"] == 0
+    assert bad["unknown_stderr_line_count"] == 1
