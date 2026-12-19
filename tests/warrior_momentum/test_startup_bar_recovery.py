@@ -2339,3 +2339,46 @@ def test_offline_reject_only_driver_is_used_by_injected_desktop_runtime():
         assert driver_factory.attempts == 1
     finally:
         runtime.close(timeout_seconds=1.0)
+
+
+def test_isolated_gui_shell_scrubs_credentials_and_disables_live(monkeypatch):
+    from tools.atlas_pr161_isolated_gui_shell import scrubbed_environment
+
+    monkeypatch.setenv("WEBULL_API_KEY", "unprintable-secret")
+    monkeypatch.setenv("ATLAS_DAILY_RESEARCH_ENABLED", "true")
+    monkeypatch.setenv("GROK_API_KEY", "unprintable-grok")
+    monkeypatch.setenv("EXECUTION_DATABASE_PATH", "production-db")
+    monkeypatch.setenv("CUSTOM_ACCESS_TOKEN", "unprintable-token")
+    result = scrubbed_environment()
+    assert result["WEBULL_TRADING_ENVIRONMENT"] == "PAPER"
+    assert result["LIVE_TRADING_ENABLED"] == "false"
+    assert result["GROK_MODE"] == "OFF"
+    assert result["QT_QPA_PLATFORM"] == "offscreen"
+    assert "WEBULL_API_KEY" not in result
+    assert "ATLAS_DAILY_RESEARCH_ENABLED" not in result
+    assert "GROK_API_KEY" not in result
+    assert "EXECUTION_DATABASE_PATH" not in result
+    assert "CUSTOM_ACCESS_TOKEN" not in result
+    assert "unprintable" not in str(result)
+
+
+def test_isolated_gui_shell_refuses_non_disposable_child_root(tmp_path):
+    from tools.atlas_pr161_isolated_gui_shell import child
+
+    with pytest.raises(ValueError, match="DISPOSABLE_QT_ROOT_REQUIRED"):
+        child(tmp_path)
+
+
+def test_isolated_gui_shell_source_never_invokes_desktop_composition():
+    from pathlib import Path
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "tools" / "atlas_pr161_isolated_gui_shell.py"
+    ).read_text(encoding="utf-8")
+    assert "from app.gui.main_window import MainWindow" in source
+    assert "driver_factory=driver" in source
+    assert "settings=settings" in source
+    assert "from app.gui.app import" not in source
+    assert "from app.composition.desktop import" not in source
+    assert "load_dotenv(" not in source
+    assert "create_desktop_composition(" not in source
