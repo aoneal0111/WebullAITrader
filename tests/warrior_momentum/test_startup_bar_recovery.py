@@ -2715,6 +2715,7 @@ def test_qt_font_source_exact_space_for_example_variant():
 
 
 def test_operational_readiness_preflight_is_never_start_authority(tmp_path):
+    from pathlib import Path
     from tools.atlas_pr161_operational_readiness_preflight import inspect
     source_root = Path(__file__).resolve().parents[2]
     result = inspect(source_root)
