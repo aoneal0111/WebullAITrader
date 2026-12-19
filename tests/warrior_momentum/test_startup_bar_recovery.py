@@ -2199,3 +2199,34 @@ def test_report_timestamp_offsets_across_day_boundary_match_legacy(tmp_path):
         eastern_timezone=eastern,
         exclude_record_type=CaptureRecordType.DAILY_REPORT,
     ) == legacy == end - timedelta(seconds=3)
+
+
+def test_desktop_isolation_preflight_identifies_real_startup_boundaries():
+    from pathlib import Path
+    from tools.atlas_pr161_desktop_isolation_preflight import (
+        audit_source_boundaries,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    result = audit_source_boundaries(root)
+    assert result['status'] == 'REQUIRES_ISOLATION'
+    assert result['safe_to_launch_operational_gui'] is False
+    assert result['atlas_started'] is False
+    assert result['broker_connected'] is False
+    assert result['orders_mutated'] is False
+    assert result['unknown_boundaries'] == []
+    assert all(
+        finding == 'PRESENT'
+        for finding in result['source_boundaries'].values()
+    )
+
+
+def test_desktop_isolation_preflight_fails_closed_when_source_missing(tmp_path):
+    from tools.atlas_pr161_desktop_isolation_preflight import (
+        audit_source_boundaries,
+    )
+
+    outcome = audit_source_boundaries(tmp_path)
+    assert outcome['safe_to_launch_operational_gui'] is False
+    assert outcome['atlas_started'] is False
+    assert len(outcome['unknown_boundaries']) > 0
