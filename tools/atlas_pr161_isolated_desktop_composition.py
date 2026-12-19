@@ -151,11 +151,35 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
         "This plugin does not support raise()",
         "This plugin does not support grabbing the keyboard",
     )
-    benign = sum(any(line == item for item in expected) for line in messages)
+    benign = sum(line in expected for line in messages)
+    # Fixed, coarse taxonomy: do not echo source strings, path fragments,
+    # secret-bearing values, prefixes of arbitrary lines, or hashes.
+    def shape(line: str) -> str:
+        if line.startswith("This plugin does not support "):
+            return "QT_PLUGIN_UNRECOGNIZED_CAPABILITY"
+        if line.startswith("qt.qpa."):
+            return "QT_PLATFORM_DIAGNOSTIC"
+        if line.startswith("QStandardPaths:"):
+            return "QT_STANDARD_PATHS_DIAGNOSTIC"
+        if line.startswith("QFont") or line.startswith("qt.qpa.fonts:"):
+            return "QT_FONT_DIAGNOSTIC"
+        if line.startswith("QObject::") or line.startswith("QThread:"):
+            return "QT_OBJECT_LIFECYCLE_DIAGNOSTIC"
+        if line.startswith("RuntimeWarning:") or line.startswith("UserWarning:"):
+            return "PYTHON_WARNING"
+        if line.startswith("WARNING:") or line.startswith("ERROR:"):
+            return "APPLICATION_LOG_DIAGNOSTIC"
+        return "UNCLASSIFIED"
+    unknown = [line for line in messages if line not in expected]
+    groups: dict[str, int] = {}
+    for line in unknown:
+        label = shape(line)
+        groups[label] = groups.get(label, 0) + 1
     return {
         "stderr_line_count": len(messages),
         "qt_offscreen_warning_count": benign,
-        "unknown_stderr_line_count": len(messages) - benign,
+        "unknown_stderr_line_count": len(unknown),
+        "unknown_stderr_categories": groups,
     }
 
 
