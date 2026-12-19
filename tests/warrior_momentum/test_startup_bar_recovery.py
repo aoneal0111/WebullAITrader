@@ -1,10 +1,17 @@
 """Recovery preserves bars and identity without decoding unrelated capture history."""
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+import sqlite3
+import tracemalloc
+from threading import Event, Thread
+import pytest
 
 from app.strategies.warrior_momentum.desktop_sidecar import WarriorDesktopSidecar
 from app.strategies.warrior_momentum.forward_models import CaptureRecord, CaptureRecordType
 from app.strategies.warrior_momentum.forward_store import ForwardCaptureStore
+from app.strategies.warrior_momentum.forward_queue import ForwardCaptureWriter
+from app.strategies.warrior_momentum.forward_runtime import WarriorForwardCaptureService
+from app.strategies.warrior_momentum.shadow_analysis import ShadowOpportunityAnalyzer
 
 NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 
@@ -45,3 +52,2150 @@ def test_recovery_filters_diagnostics_retains_legacy_identity_and_newest_120(tmp
     assert values[-1].close == Decimal('10')
     assert store.records_materialized_total() == 155
     assert store.count() == 3155
+
+
+
+def test_recovery_query_never_sorts_capture_payload_history(tmp_path):
+    store = ForwardCaptureStore(tmp_path / 'capture.sqlite3')
+    with sqlite3.connect(store.path) as db:
+        plan = db.execute(
+            "EXPLAIN QUERY PLAN SELECT schema_version,record_id,record_type,"
+            "symbol,timestamp,payload_json FROM capture_records NOT INDEXED "
+            "WHERE record_type IN (?,?) ORDER BY sequence",
+            (CaptureRecordType.MINUTE_BAR.value,
+             CaptureRecordType.OBSERVATION_SESSION.value),
+        ).fetchall()
+    assert not any("TEMP B-TREE" in row[3].upper() for row in plan)
+
+
+def test_recovery_cancellation_closes_sqlite_reader(tmp_path):
+    store = ForwardCaptureStore(tmp_path / 'capture.sqlite3')
+    store.append_batch(tuple(bar(i) for i in range(30)))
+    signal = [False]
+    generator = store.records_for_bar_recovery(cancelled=lambda: signal[0])
+    first = next(generator)
+    assert first.record_type is CaptureRecordType.MINUTE_BAR
+    signal[0] = True
+    with pytest.raises(RuntimeError, match='recovery cancelled'):
+        next(generator)
+    # Closing the generator releases its read connection on Windows.
+    generator.close()
+    assert store.count() == 30
+
+
+def test_recovery_rejects_pre_cancelled_start(tmp_path):
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, storage_path=tmp_path / 'capture.sqlite3',
+    )
+    sidecar._store = ForwardCaptureStore(sidecar.storage_path)
+    sidecar._bar_recovery_cancel.set()
+    with pytest.raises(RuntimeError, match='recovery cancelled'):
+        sidecar._restore_bars()
+
+
+def test_stop_interrupts_recovery_while_processing_lock_is_held(tmp_path, monkeypatch):
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, storage_path=tmp_path / 'capture.sqlite3',
+    )
+    store = ForwardCaptureStore(sidecar.storage_path)
+    sidecar._store = store
+    started, allow_next = Event(), Event()
+    failures = []
+
+    def interrupted_records(*, cancelled):
+        yield bar(1, sidecar.configuration_fingerprint)
+        started.set()
+        if not allow_next.wait(timeout=3):
+            raise AssertionError('test recovery was not released')
+        yield bar(2, sidecar.configuration_fingerprint)
+
+    monkeypatch.setattr(store, 'records_for_bar_recovery', interrupted_records)
+
+    def recovering():
+        try:
+            with sidecar._processing_lock:
+                sidecar._restore_bars()
+        except RuntimeError as exc:
+            failures.append(str(exc))
+
+    recovery_thread = Thread(target=recovering, daemon=True)
+    recovery_thread.start()
+    assert started.wait(timeout=3)
+    # STOP sets cancellation before it attempts to acquire processing lock.
+    stop_thread = Thread(target=sidecar.stop, daemon=True)
+    stop_thread.start()
+    try:
+        assert sidecar._bar_recovery_cancel.wait(timeout=3)
+    finally:
+        allow_next.set()
+        recovery_thread.join(timeout=3)
+        stop_thread.join(timeout=3)
+    assert not recovery_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert failures == ['Warrior bar recovery cancelled']
+
+
+def test_recovery_stream_memory_stays_bounded_with_large_unrelated_history(tmp_path):
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, storage_path=tmp_path / 'capture.sqlite3',
+    )
+    store = ForwardCaptureStore(sidecar.storage_path)
+    fp = sidecar.configuration_fingerprint
+    # Large unrelated diagnostic volume must not be decoded as bar history.
+    for start in range(0, 12000, 1000):
+        diagnostics = tuple(
+            record(CaptureRecordType.LATENCY_DIAGNOSTIC,
+                   dict(index=i, filler='x' * 512), i)
+            for i in range(start, start + 1000)
+        )
+        store.append_batch(diagnostics)
+    store.append_batch(tuple(bar(i, fp) for i in reversed(range(160))))
+    sidecar._store = store
+
+    tracemalloc.start()
+    try:
+        sidecar._restore_bars()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert store.records_materialized_total() == 160
+    assert len(sidecar._bars['XYZ']) == 120
+    assert sidecar._bars['XYZ'][0].timestamp == NOW + timedelta(minutes=40)
+    assert peak < 12 * 1024 * 1024
+
+
+def test_recovery_memory_with_many_symbols_and_out_of_order_bars(tmp_path):
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, storage_path=tmp_path / 'capture.sqlite3',
+    )
+    store = ForwardCaptureStore(sidecar.storage_path)
+    fingerprint = sidecar.configuration_fingerprint
+    symbols = 50
+    per_symbol = 140
+    # Construct in modest batches; tracemalloc measures only the recovery path.
+    for first in range(0, symbols * per_symbol, 500):
+        rows = []
+        for position in range(first, min(first + 500, symbols * per_symbol)):
+            symbol_index, number = divmod(position, per_symbol)
+            rows.append(record(
+                CaptureRecordType.MINUTE_BAR,
+                dict(
+                    configuration_fingerprint=fingerprint,
+                    bar_timestamp=(NOW + timedelta(minutes=per_symbol - number)).isoformat(),
+                    open='10', high='11', low='9', close='10', volume='100',
+                ),
+                index=position, symbol=f'S{symbol_index:03d}',
+            ))
+        store.append_batch(tuple(rows))
+    sidecar._store = store
+    tracemalloc.start()
+    try:
+        sidecar._restore_bars()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(sidecar._bars) == symbols
+    assert all(len(bars) == 120 for bars in sidecar._bars.values())
+    assert all(
+        bars[0].timestamp == NOW + timedelta(minutes=21)
+        and bars[-1].timestamp == NOW + timedelta(minutes=140)
+        for bars in sidecar._bars.values()
+    )
+    assert store.records_materialized_total() == symbols * per_symbol
+    assert peak < 24 * 1024 * 1024
+
+
+def test_runtime_recovery_streams_without_full_history_materialization(tmp_path, monkeypatch):
+    store = ForwardCaptureStore(tmp_path / 'runtime-recovery.sqlite3')
+    fp = 'test-runtime-fingerprint'
+    for start in range(0, 6000, 500):
+        store.append_batch(tuple(
+            record(
+                CaptureRecordType.LATENCY_DIAGNOSTIC,
+                dict(index=i, filler='x' * 400), index=i,
+            ) for i in range(start, start + 500)
+        ))
+    store.append_batch(tuple(bar(i, fp) for i in reversed(range(160))))
+
+    def forbid_unbounded_records(*args, **kwargs):
+        raise AssertionError('runtime recovery must not call store.records()')
+
+    monkeypatch.setattr(store, 'records', forbid_unbounded_records)
+    writer = ForwardCaptureWriter(store)
+    tracemalloc.start()
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint=fp,
+        )
+        _, peak = tracemalloc.get_traced_memory()
+        observed = sorted(
+            stamp for symbol, stamp in service._seen_bars if symbol == 'XYZ'
+        )
+    finally:
+        tracemalloc.stop()
+        writer.close()
+    assert len(observed) == 120
+    assert observed[0] == NOW + timedelta(minutes=40)
+    assert observed[-1] == NOW + timedelta(minutes=159)
+    assert peak < 12 * 1024 * 1024
+    # SQL must discard unrelated diagnostic payloads before object creation.
+    assert store.records_materialized_total() == 160
+
+
+def test_runtime_recovery_inherits_legacy_session_identity(tmp_path):
+    store = ForwardCaptureStore(tmp_path / 'legacy-runtime.sqlite3')
+    fp = 'legacy-fingerprint'
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               dict(action='START', configuration_fingerprint=fp)),
+        bar(1),
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               dict(action='END'), 2),
+        bar(3),
+    ))
+    writer = ForwardCaptureWriter(store)
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint=fp,
+        )
+        assert service._seen_bars == {('XYZ', NOW + timedelta(minutes=1))}
+    finally:
+        writer.close()
+
+
+def test_runtime_recovery_cancelled_before_read_releases_connection(tmp_path):
+    store = ForwardCaptureStore(tmp_path / 'cancel-runtime.sqlite3')
+    store.append_batch(tuple(bar(i) for i in range(20)))
+    generator = store.stream_records_for_runtime_recovery(
+        cancelled=lambda: True,
+    )
+    with pytest.raises(RuntimeError, match='runtime recovery cancelled'):
+        next(generator)
+    generator.close()
+    assert store.count() == 20
+
+
+def test_runtime_recovery_cancelled_between_buffered_records(tmp_path):
+    store = ForwardCaptureStore(tmp_path / 'cancel-runtime-batch.sqlite3')
+    store.append_batch(tuple(bar(i) for i in range(30)))
+    signal = [False]
+    generator = store.stream_records_for_runtime_recovery(
+        cancelled=lambda: signal[0],
+    )
+    assert next(generator).record_type is CaptureRecordType.MINUTE_BAR
+    signal[0] = True
+    with pytest.raises(RuntimeError, match='runtime recovery cancelled'):
+        next(generator)
+    generator.close()
+    assert store.count() == 30
+
+
+def test_shadow_recovery_does_not_materialize_full_capture_history(tmp_path, monkeypatch):
+    store = ForwardCaptureStore(tmp_path / 'shadow-stream.sqlite3')
+    for start in range(0, 5000, 500):
+        store.append_batch(tuple(record(
+            CaptureRecordType.LATENCY_DIAGNOSTIC,
+            dict(index=i, filler='x' * 400), i,
+        ) for i in range(start, start + 500)))
+
+    def forbid_records(*args, **kwargs):
+        raise AssertionError('shadow startup must not call unbounded store.records()')
+
+    monkeypatch.setattr(store, 'records', forbid_records)
+    tracemalloc.start()
+    try:
+        analyzer = ShadowOpportunityAnalyzer(
+            store, configuration_fingerprint='target-fingerprint',
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert analyzer._active == {}
+    assert store.records_materialized_total() == 0
+    assert peak < 12 * 1024 * 1024
+
+
+def test_synthetic_benchmark_reports_process_working_set_on_windows():
+    import os
+    from tools.atlas_pr161_synthetic_startup_benchmark import _rss_bytes
+
+    rss = _rss_bytes()
+    if os.name == "nt":
+        assert isinstance(rss, int) and rss > 0
+    elif rss is not None:
+        assert isinstance(rss, int) and rss > 0
+
+
+def test_shadow_first_pass_skips_lifecycle_payloads_and_bars(tmp_path):
+    from contextlib import closing
+
+    store = ForwardCaptureStore(tmp_path / 'shadow-only.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'active'}),
+        record(CaptureRecordType.PAPER_FILL, {'lifecycle_id': 'must-not-decode'}, 1),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'must-not-decode'}, 2),
+        bar(3, 'active'),
+        record(CaptureRecordType.SHADOW_EVALUATION,
+               {'shadow_version': 'PHASE_A'}, 4),
+        record(CaptureRecordType.SHADOW_OUTCOME,
+               {'shadow_version': 'PHASE_A'}, 5),
+        record(CaptureRecordType.OBSERVATION_SESSION, {'action': 'END'}, 6),
+    ))
+    with closing(store.stream_records_for_runtime_recovery(
+        shadow_only=True, include_bars=False,
+    )) as source:
+        observed = tuple(source)
+    assert [record.record_type for record in observed] == [
+        CaptureRecordType.OBSERVATION_SESSION,
+        CaptureRecordType.SHADOW_EVALUATION,
+        CaptureRecordType.SHADOW_OUTCOME,
+        CaptureRecordType.OBSERVATION_SESSION,
+    ]
+    assert store.records_materialized_total() == 4
+
+
+def test_actual_startup_sql_plans_do_not_sort_historical_payloads(tmp_path, monkeypatch):
+    """Capture executed SELECTs, rather than checking a copied query string."""
+    from contextlib import closing
+
+    store = ForwardCaptureStore(tmp_path / 'query-plan.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp'}),
+        bar(1, 'fp'),
+        record(CaptureRecordType.SHADOW_EVALUATION,
+               {'shadow_version': 'PHASE_A'}, 2),
+        record(CaptureRecordType.SHADOW_OUTCOME,
+               {'shadow_version': 'PHASE_A'}, 3),
+        record(CaptureRecordType.PAPER_FILL,
+               {'lifecycle_id': 'identity-only'}, 4),
+    ))
+    captured = []
+    original_connect = store._connect
+
+    def trace_connection():
+        connection = original_connect()
+        connection.set_trace_callback(
+            lambda sql: captured.append(sql)
+            if sql.lstrip().upper().startswith('SELECT SCHEMA_VERSION,RECORD_ID')
+            else None
+        )
+        return connection
+
+    monkeypatch.setattr(store, '_connect', trace_connection)
+    with closing(store.records_for_bar_recovery()) as reader:
+        tuple(reader)
+    with closing(store.stream_records_for_runtime_recovery()) as reader:
+        tuple(reader)
+    with closing(store.stream_records_for_runtime_recovery(
+        shadow_only=True, include_bars=False,
+    )) as reader:
+        tuple(reader)
+
+    assert len(captured) == 3
+    with sqlite3.connect(store.path) as connection:
+        for statement in captured:
+            plan = connection.execute('EXPLAIN QUERY PLAN ' + statement).fetchall()
+            details = ' '.join(str(row[3]).upper() for row in plan)
+            assert 'TEMP B-TREE' not in details
+            assert 'SCAN CAPTURE_RECORDS' in details
+            assert 'USING INDEX' not in details
+
+
+def test_runtime_reader_preserves_paper_lifecycle_evidence_and_sql_order(tmp_path):
+    from contextlib import closing
+
+    store = ForwardCaptureStore(tmp_path / 'lifecycle-stream.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'old'}),
+        record(CaptureRecordType.DECISION,
+               {'lifecycle_id': 'campaign-1-same-lifecycle',
+                'generation_id': 'old-generation'}, 1),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'campaign-1-same-lifecycle',
+                'filled_shares': '10'}, 2),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'campaign-1-same-lifecycle',
+                'phase': 'ACTIVE'}, 3),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'campaign-1-same-lifecycle',
+                'filled_shares': '5'}, 4),
+        record(CaptureRecordType.OBSERVATION_SESSION, {'action': 'END'}, 5),
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC,
+               {'index': 1, 'unrelated': True}, 6),
+    ))
+    with closing(store.stream_records_for_runtime_recovery()) as reader:
+        observed = tuple(reader)
+
+    assert [r.record_type for r in observed] == [
+        CaptureRecordType.OBSERVATION_SESSION,
+        CaptureRecordType.DECISION,
+        CaptureRecordType.PAPER_FILL,
+        CaptureRecordType.MANAGEMENT_CONTEXT,
+        CaptureRecordType.PAPER_FILL,
+        CaptureRecordType.OBSERVATION_SESSION,
+    ]
+    assert [r.payload.get('action') for r in observed
+            if r.record_type is CaptureRecordType.PAPER_FILL] == ['ENTRY', 'EXIT']
+    assert store.records_materialized_total() == len(observed)
+
+
+def _create_closed_readonly_audit_fixture(path):
+    """Fixture uses a fully closed, journal-free SQLite DB, not a WAL writer."""
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript("""
+            CREATE TABLE capture_metadata (
+                singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL
+            );
+            CREATE TABLE capture_records (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id TEXT NOT NULL UNIQUE,
+                schema_version INTEGER NOT NULL,
+                record_type TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+        """)
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_readonly_capture_audit_does_not_change_database_or_sidecars(tmp_path):
+    from tools.atlas_pr161_readonly_capture_audit import inspect_capture_database
+
+    path = tmp_path / 'capture.sqlite3'
+    _create_closed_readonly_audit_fixture(path)
+    assert not (tmp_path / 'capture.sqlite3-wal').exists()
+    before = path.stat()
+    before_artifacts = sorted(p.name for p in tmp_path.iterdir())
+    result = inspect_capture_database(path)
+    after = path.stat()
+    assert result['audit_status'] == 'PASS'
+    assert result['payload_rows_read'] == 0
+    assert result['full_history_timing_measured'] is False
+    assert all('TEMP B-TREE' not in str(plan) for plan
+               in result['query_plans'].values())
+    assert before.st_size == after.st_size
+    assert before.st_mtime_ns == after.st_mtime_ns
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_artifacts
+
+
+def test_readonly_capture_audit_refuses_nonempty_wal(tmp_path):
+    from tools.atlas_pr161_readonly_capture_audit import inspect_capture_database
+
+    path = tmp_path / 'capture.sqlite3'
+    _create_closed_readonly_audit_fixture(path)
+    # Simulate pending WAL evidence without opening a WAL-mode SQLite handle.
+    wal = tmp_path / 'capture.sqlite3-wal'
+    wal.write_bytes(b'pending-evidence')
+    with pytest.raises(RuntimeError, match='NONEMPTY_WAL_PRESENT'):
+        inspect_capture_database(path)
+    assert wal.read_bytes() == b'pending-evidence'
+    assert wal.stat().st_size == len(b'pending-evidence')
+
+
+def test_indexed_recovery_research_probes_old_and_new_evidence_without_payloads(tmp_path):
+    from tools.atlas_pr161_indexed_recovery_research import (
+        RECOVERY_TYPES, probe_indexed_history,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'index-only.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'old-but-still-open'}, 0),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-but-still-open', 'phase': 'ACTIVE'}, 1),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'other-position'}, 10),
+    ))
+    with sqlite3.connect(store.path) as connection:
+        observed = probe_indexed_history(connection, limit=2)
+    assert len(observed) == len(RECOVERY_TYPES) * 2
+    entry = next(item for item in observed
+                 if item['record_type'] == 'PAPER_FILL'
+                 and item['direction'] == 'ASC')
+    exit_item = next(item for item in observed
+                     if item['record_type'] == 'PAPER_FILL'
+                     and item['direction'] == 'DESC')
+    assert entry['first_timestamp'] == NOW.isoformat()
+    assert exit_item['first_timestamp'] == (NOW + timedelta(minutes=10)).isoformat()
+    assert all(item['covering_index'] is True for item in observed)
+    assert all(item['payloads_decoded'] == 0 for item in observed)
+    assert store.records_materialized_total() == 0
+
+
+def test_indexed_recovery_research_rejects_unbounded_sampling(tmp_path):
+    from tools.atlas_pr161_indexed_recovery_research import probe_indexed_history
+
+    store = ForwardCaptureStore(tmp_path / 'index-limit.sqlite3')
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(ValueError, match='limit'):
+            probe_indexed_history(connection, limit=1001)
+
+
+def test_indexed_lifecycle_evidence_matches_all_sequence_records_without_cutoff(tmp_path):
+    from tools.atlas_pr161_lifecycle_equivalence_research import (
+        compare_synthetic_lifecycle_rows,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'lifecycle-equivalence.sqlite3')
+    # Older campaign entry remains in evidence even after much newer records.
+    items = [
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'old'}, 0),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'old-open',
+                'filled_shares': 15}, 1),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-open', 'phase': 'ACTIVE'}, 2),
+    ]
+    items.extend(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC,
+               {'index': i, 'padding': 'x' * 64}, i)
+        for i in range(3, 205)
+    )
+    items.extend((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'END'}, 205),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'recent-closed',
+                'filled_shares': 8}, 206),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'recent-closed',
+                'filled_shares': 8}, 207),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'recent-closed', 'phase': 'CLOSED'}, 208),
+        # Timestamp ordering is not necessarily append sequence ordering.
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'current'}, 15),
+    ))
+    for first in range(0, len(items), 200):
+        store.append_batch(tuple(items[first:first + 200]))
+    with sqlite3.connect(store.path) as connection:
+        comparison = compare_synthetic_lifecycle_rows(connection)
+    assert comparison.matching
+    assert comparison.source_rows == comparison.indexed_rows == 8
+    assert dict(comparison.types) == {
+        'OBSERVATION_SESSION': 3,
+        'PAPER_FILL': 3,
+        'MANAGEMENT_CONTEXT': 2,
+    }
+
+
+def test_indexed_lifecycle_equivalence_refuses_unbounded_fixture(tmp_path):
+    from tools.atlas_pr161_lifecycle_equivalence_research import (
+        compare_synthetic_lifecycle_rows,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'lifecycle-cap.sqlite3')
+    store.append_batch(tuple(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'index': i}, i)
+        for i in range(20)
+    ))
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(RuntimeError, match='ROW_LIMIT_EXCEEDED'):
+            compare_synthetic_lifecycle_rows(connection, max_rows=10)
+
+
+def test_position_projection_index_matches_old_partial_and_cross_campaign_state(tmp_path):
+    from tools.atlas_pr161_position_projection_research import (
+        compare_synthetic_projected_state,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'position-projection.sqlite3')
+    records = [
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp-old'}, 0),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'old-active',
+                'paper_campaign_id': 'C1', 'filled_shares': 30}, 1),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'old-active',
+                'paper_campaign_id': 'C1', 'filled_shares': 10,
+                'label': 'FIRST_TARGET'}, 2),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-active', 'paper_campaign_id': 'C1',
+                'phase': 'MANAGING', 'remaining': 20, 'stop': '11.5',
+                'structural_stop': '9', 'planned_entry': '10',
+                'first_taken': True, 'second_taken': False}, 3),
+    ]
+    records.extend(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'n': i}, i)
+        for i in range(4, 215)
+    )
+    records.extend([
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'END'}, 215),
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp-new'}, 216),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'ENTRY', 'lifecycle_id': 'old-active',
+                'paper_campaign_id': 'C2', 'filled_shares': 5}, 217),
+        record(CaptureRecordType.PAPER_FILL,
+               {'action': 'EXIT', 'lifecycle_id': 'old-active',
+                'paper_campaign_id': 'C2', 'filled_shares': 5}, 218),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-active', 'paper_campaign_id': 'C2',
+                'phase': 'CLOSED', 'remaining': 0, 'stop': '11'}, 219),
+        # Earlier timestamp, later sequence: session attribution must use sequence.
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'old-active', 'paper_campaign_id': 'C1',
+                'phase': 'EXIT_WORKING', 'remaining': 20, 'stop': '12.25',
+                'structural_stop': '9', 'planned_entry': '10',
+                'first_taken': True, 'second_taken': False}, 7),
+    ])
+    for offset in range(0, len(records), 100):
+        store.append_batch(tuple(records[offset:offset + 100]))
+    with sqlite3.connect(store.path) as connection:
+        observed = compare_synthetic_projected_state(connection)
+    assert len(observed) == 2
+    old = next(x for x in observed if x.campaign == 'C1')
+    new = next(x for x in observed if x.campaign == 'C2')
+    assert old.remaining_from_fills == 20
+    assert old.last_context_remaining == 20
+    assert old.stop == '12.25'
+    assert old.last_context_phase == 'EXIT_WORKING'
+    assert old.first_taken is True
+    assert old.inherited_fingerprint == 'fp-old'
+    assert old.last_context_fingerprint == 'fp-new'
+    assert new.remaining_from_fills == 0
+    assert new.last_context_phase == 'CLOSED'
+    assert new.inherited_fingerprint == 'fp-new'
+
+
+def test_position_projection_refuses_large_fixture(tmp_path):
+    from tools.atlas_pr161_position_projection_research import (
+        compare_synthetic_projected_state,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'projection-limit.sqlite3')
+    store.append_batch(tuple(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'n': i}, i)
+        for i in range(20)
+    ))
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(RuntimeError, match='SYNTHETIC_STATE_LIMIT_EXCEEDED'):
+            compare_synthetic_projected_state(connection, max_rows=10)
+
+
+def test_actual_runtime_recovery_does_not_adopt_bare_old_context(tmp_path):
+    """A context alone must not create a managed PAPER position."""
+    store = ForwardCaptureStore(tmp_path / 'bare-context-runtime.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'START', 'configuration_fingerprint': 'previous-fp',
+        }),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT, {
+            'lifecycle_id': 'old-unknown-entry',
+            'paper_campaign_id': 'OLD',
+            'environment': 'PAPER',
+            'strategy': 'WARRIOR_MOMENTUM_V1',
+            'phase': 'MANAGING',
+            'stop': '9', 'structural_stop': '9',
+            'planned_entry': '10', 'remaining': 12,
+        }, 1),
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'END',
+        }, 2),
+    ))
+    submit_calls = []
+    writer = ForwardCaptureWriter(store)
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='current-fp',
+            paper_campaign_id='CURRENT',
+            paper_position_quantity_source=lambda _symbol: 12,
+            paper_entry_submitter=lambda *args: submit_calls.append(args),
+            paper_exit_submitter=lambda *args: submit_calls.append(args),
+        )
+        assert service._paper == {}
+        assert submit_calls == []
+    finally:
+        writer.close()
+
+
+def test_actual_runtime_recovery_rejects_pre_cancelled_start_without_orders(tmp_path):
+    """Recovery STOP must interrupt before any records are processed."""
+    store = ForwardCaptureStore(tmp_path / 'pre-cancel-real-runtime.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'START', 'configuration_fingerprint': 'current-fp',
+        }),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT, {
+            'lifecycle_id': 'old-position', 'phase': 'MANAGING',
+            'stop': '9', 'remaining': 12,
+        }, 1),
+    ))
+    submit_calls = []
+    writer = ForwardCaptureWriter(store)
+    try:
+        with pytest.raises(RuntimeError, match='runtime recovery cancelled'):
+            WarriorForwardCaptureService(
+                store, writer, configuration_fingerprint='current-fp',
+                recovery_cancelled=lambda: True,
+                paper_position_quantity_source=lambda _symbol: 12,
+                paper_entry_submitter=lambda *args: submit_calls.append(args),
+                paper_exit_submitter=lambda *args: submit_calls.append(args),
+            )
+        assert submit_calls == []
+        assert store.count() == 2
+    finally:
+        writer.close()
+
+
+def test_actual_runtime_recovery_discards_unattributed_exit_and_closed_context(tmp_path):
+    """An EXIT or CLOSED management context cannot invent an ENTRY."""
+    store = ForwardCaptureStore(tmp_path / 'closed-only-runtime.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'START', 'configuration_fingerprint': 'current-fp',
+        }),
+        record(CaptureRecordType.PAPER_FILL, {
+            'action': 'EXIT', 'filled_shares': 5, 'fill_price': '11',
+            'lifecycle_id': 'historical-closed', 'paper_campaign_id': 'CURRENT',
+        }, 1),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT, {
+            'lifecycle_id': 'historical-closed',
+            'paper_campaign_id': 'CURRENT', 'phase': 'CLOSED',
+        }, 2),
+    ))
+    writer = ForwardCaptureWriter(store)
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='current-fp',
+            paper_campaign_id='CURRENT',
+            paper_position_quantity_source=lambda _symbol: 0,
+        )
+        assert service._paper == {}
+    finally:
+        writer.close()
+
+
+def _old_valid_paper_position_records(*, context_overrides=None):
+    """One complete old-generation PAPER position, with a partial target."""
+    entry = {
+        'action': 'ENTRY', 'lifecycle_id': 'old-valid-paper-lifecycle',
+        'paper_campaign_id': 'OLDER_CAMPAIGN',
+        'filled_shares': 30, 'fill_price': '10',
+        'session': 'REGULAR', 'momentum_score': '88',
+        'setup': 'HIGH_OF_DAY_BREAKOUT', 'entry_trigger': '10',
+        'structural_stop': '9', 'stop_model': 'BREAKOUT_LEVEL',
+        'risk_per_share': '1', 'targets': ['11', '12', '13'],
+        'catalyst_state': 'TRUE', 'relative_volume': '5',
+    }
+    context = {
+        'lifecycle_id': 'old-valid-paper-lifecycle',
+        'paper_campaign_id': 'OLDER_CAMPAIGN',
+        'environment': 'PAPER', 'strategy': 'WARRIOR_MOMENTUM_V1',
+        'phase': 'MANAGING', 'stop': '10.75',
+        'structural_stop': '9', 'planned_entry': '10',
+        'remaining': 20, 'managed_quantity': 30,
+        'first_taken': True, 'second_taken': False,
+        'realized_from_partials': '10',
+        'profit_defense_armed': True,
+        'profit_defense_stop_tightened': True,
+    }
+    if context_overrides:
+        context.update(context_overrides)
+    return (
+        record(CaptureRecordType.OBSERVATION_SESSION, {
+            'action': 'START', 'configuration_fingerprint': 'old-generation',
+        }, 0),
+        record(CaptureRecordType.PAPER_FILL, entry, 1),
+        record(CaptureRecordType.PAPER_FILL, {
+            'action': 'EXIT', 'lifecycle_id': 'old-valid-paper-lifecycle',
+            'paper_campaign_id': 'OLDER_CAMPAIGN',
+            'filled_shares': 10, 'fill_price': '11',
+            'label': 'FIRST_TARGET',
+        }, 2),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT, context, 3),
+        record(CaptureRecordType.OBSERVATION_SESSION, {'action': 'END'}, 4),
+    )
+
+
+@pytest.mark.parametrize('broker_quantity,overrides,expected_restored', [
+    (20, {}, True),
+    (0, {}, False),
+    (20, {'structural_stop': '8.50'}, False),
+    (20, {'environment': 'LIVE'}, False),
+    (20, {'phase': 'CLOSED'}, False),
+    (20, {'planned_entry': '10.50'}, False),
+])
+def test_actual_prior_campaign_paper_recovery_requires_proven_context(
+    tmp_path, broker_quantity, overrides, expected_restored,
+):
+    """Migration across campaigns needs a complete immutable ENTRY/context match."""
+    store = ForwardCaptureStore(tmp_path / 'prior-campaign.sqlite3')
+    store.append_batch(_old_valid_paper_position_records(
+        context_overrides=overrides,
+    ))
+    writer = ForwardCaptureWriter(store)
+    submit_calls = []
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda symbol: broker_quantity,
+            paper_entry_submitter=lambda *args: submit_calls.append(args),
+            paper_exit_submitter=lambda *args: submit_calls.append(args),
+        )
+        if expected_restored:
+            assert set(service._paper) == {'XYZ'}
+            state = service._paper['XYZ']
+            assert state.remaining == 20
+            assert state.initial_quantity == 30
+            assert state.stop == Decimal('10.75')
+            assert state.first_taken is True
+            assert state.second_taken is False
+            assert state.profit_defense_stop_tightened is True
+            assert state.realized_from_partials == Decimal('10')
+        else:
+            assert service._paper == {}
+        assert submit_calls == []
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('quantity,context_overrides', [
+    (20, {}), (0, {}), (20, {'structural_stop': '8.50'}),
+    (20, {'environment': 'LIVE'}), (20, {'phase': 'CLOSED'}),
+    (20, {'planned_entry': '11'}),
+])
+def test_actual_warrior_recovery_state_matches_indexed_synthetic_input(
+    tmp_path, monkeypatch, quantity, context_overrides,
+):
+    """Same actual _recover(), two independently queried record input streams.
+
+    This is an equivalence oracle, not an operational index reader. Both
+    implementations inspect the entire bounded synthetic fixture; the second
+    enumerates records through the existing type/time index before restoring
+    the original append sequence.
+    """
+    from tools.atlas_pr161_lifecycle_equivalence_research import (
+        synthetic_indexed_runtime_records,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'actual-indexed-replay.sqlite3')
+    items = list(_old_valid_paper_position_records(
+        context_overrides=context_overrides,
+    ))
+    items.extend(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'padding': i}, 100 + i)
+        for i in range(250)
+    )
+    items.append(record(CaptureRecordType.DECISION, {
+        'lifecycle_id': 'old-valid-paper-lifecycle',
+        'generation_id': 'old-valid-paper-lifecycle',
+    }, 400))
+    for start in range(0, len(items), 100):
+        store.append_batch(tuple(items[start:start + 100]))
+    writer = ForwardCaptureWriter(store)
+
+    def recovered_snapshot():
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: quantity,
+        )
+        return {
+            symbol: (
+                state.initial_quantity, state.remaining, state.stop,
+                state.first_taken, state.second_taken,
+                state.realized_pnl, state.realized_from_partials,
+                state.profit_defense_stop_tightened,
+                state.signal.taxonomy_execution_identity,
+            )
+            for symbol, state in service._paper.items()
+        }
+
+    try:
+        sequential = recovered_snapshot()
+        with sqlite3.connect(store.path) as conn:
+            indexed = synthetic_indexed_runtime_records(conn)
+
+        def indexed_input(*, cancelled=None, **_kwargs):
+            for row in indexed:
+                if cancelled is not None and cancelled():
+                    raise RuntimeError('Warrior runtime recovery cancelled')
+                yield store._materialize([row[1:]])[0]
+
+        monkeypatch.setattr(
+            store, 'stream_records_for_runtime_recovery', indexed_input,
+        )
+        from_index = recovered_snapshot()
+        assert from_index == sequential
+        assert bool(from_index) == (
+            quantity > 0 and not context_overrides
+        )
+    finally:
+        writer.close()
+
+
+def test_synthetic_indexed_actual_recovery_refuses_unbounded_records(tmp_path):
+    from tools.atlas_pr161_lifecycle_equivalence_research import (
+        synthetic_indexed_runtime_records,
+    )
+
+    store = ForwardCaptureStore(tmp_path / 'actual-index-cap.sqlite3')
+    store.append_batch(tuple(
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC, {'n': i}, i)
+        for i in range(12)
+    ))
+    with sqlite3.connect(store.path) as conn:
+        with pytest.raises(RuntimeError, match='ROW_LIMIT_EXCEEDED'):
+            synthetic_indexed_runtime_records(conn, max_rows=10)
+
+
+@pytest.mark.parametrize('case,expected_exact,expected_active', [
+    ('valid', True, 1),
+    ('duplicate', False, 2),
+    ('undersized', False, 1),
+    ('below_tightened_stop', False, 1),
+    ('wrong_lifecycle', False, 0),
+    ('terminal', False, 0),
+    ('wrong_side', False, 0),
+    ('wrong_order_type', False, 0),
+])
+def test_actual_durable_stop_recognition_requires_unique_correct_ledger_leg(
+    tmp_path, case, expected_exact, expected_active,
+):
+    """Offline durable-ledger read cannot mistake duplicate/weak stops for proof."""
+    from types import SimpleNamespace
+    from app.strategies.warrior_momentum.forward_runtime import lifecycle_identity
+
+    store = ForwardCaptureStore(tmp_path / 'canonical-stop-fixture.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+    calls = []
+
+    class FakeBook:
+        def __init__(self):
+            self.orders = ()
+
+        def open_orders_for_symbol(self, symbol):
+            assert symbol == 'XYZ'
+            return self.orders
+
+    class FakeBridge:
+        def __init__(self):
+            self.order_book = FakeBook()
+
+        def submit_exit(self, *args):
+            calls.append(args)
+            raise AssertionError('read-only durable order inspection submitted an order')
+
+    bridge = FakeBridge()
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _symbol: 20,
+            paper_exit_submitter=bridge.submit_exit,
+        )
+        state = service._paper['XYZ']
+        identity = lifecycle_identity(state.signal)
+
+        def order(*, lifecycle=identity, quantity=20, stop=Decimal('10.75'),
+                  side='SELL', order_type='STOP', terminal=False):
+            request = SimpleNamespace(
+                side=SimpleNamespace(value=side),
+                order_type=SimpleNamespace(value=order_type),
+                strategy_lifecycle_id=lifecycle,
+                execution_reason='STOP',
+                stop_price=stop,
+            )
+            return SimpleNamespace(
+                request=request,
+                remaining_quantity=quantity,
+                is_terminal=terminal,
+            )
+
+        base = order()
+        if case == 'valid':
+            orders = (base,)
+        elif case == 'duplicate':
+            orders = (base, base)
+        elif case == 'undersized':
+            orders = (order(quantity=19),)
+        elif case == 'below_tightened_stop':
+            orders = (order(stop=Decimal('10.50')),)
+        elif case == 'wrong_lifecycle':
+            orders = (order(lifecycle='unrelated-generation'),)
+        elif case == 'terminal':
+            orders = (order(terminal=True),)
+        elif case == 'wrong_side':
+            orders = (order(side='BUY'),)
+        elif case == 'wrong_order_type':
+            orders = (order(order_type='LIMIT'),)
+        else:
+            raise AssertionError(case)
+        bridge.order_book.orders = orders
+        leg = service._durable_exit_leg(
+            state, 'STOP', desired_quantity=20,
+            desired_price=Decimal('10.75'),
+        )
+        assert leg.is_exact is expected_exact
+        assert len(leg.active_orders) == expected_active
+        assert calls == []
+    finally:
+        writer.close()
+
+
+def test_actual_recovered_position_is_not_assumed_broker_protected(tmp_path):
+    """A recovered internal stop is not evidence of an actual working STOP order."""
+    store = ForwardCaptureStore(tmp_path / 'unproven-protection.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: 20,
+        )
+        state = service._paper['XYZ']
+        assert state.remaining == 20
+        assert state.stop == Decimal('10.75')
+        assert state.protection_reconciled is False
+        assert not service._durable_exit_leg(
+            state, 'STOP', desired_quantity=20,
+            desired_price=state.stop,
+        ).is_exact
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('case,expected_mismatch,expected_exact', [
+    ('matching', False, True),
+    ('foreign_active', True, False),
+    ('foreign_terminal', False, False),
+    ('duplicate', False, False),
+    ('wrong_price', False, False),
+])
+def test_actual_durable_target_recognition_rejects_wrong_generation_and_duplicates(
+    tmp_path, case, expected_mismatch, expected_exact,
+):
+    from types import SimpleNamespace
+    from app.strategies.warrior_momentum.forward_runtime import lifecycle_identity
+
+    store = ForwardCaptureStore(tmp_path / 'target-ledger-fixture.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+
+    class FakeBook:
+        def __init__(self):
+            self.orders = ()
+
+        def open_orders_for_symbol(self, _symbol):
+            return self.orders
+
+    class FakeBridge:
+        def __init__(self):
+            self.order_book = FakeBook()
+
+        def submit_exit(self, *_args):
+            raise AssertionError('read-only target check submitted an order')
+
+    bridge = FakeBridge()
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: 20,
+            paper_exit_submitter=bridge.submit_exit,
+        )
+        state = service._paper['XYZ']
+        identity = lifecycle_identity(state.signal)
+
+        def make(*, lifecycle=identity, price=Decimal('12'), terminal=False):
+            return SimpleNamespace(
+                symbol='XYZ', is_terminal=terminal, remaining_quantity=6,
+                request=SimpleNamespace(
+                    side=SimpleNamespace(value='SELL'),
+                    order_type=SimpleNamespace(value='LIMIT'),
+                    strategy_lifecycle_id=lifecycle,
+                    execution_reason='SECOND_TARGET',
+                    limit_price=price,
+                ),
+            )
+
+        valid = make()
+        if case == 'matching':
+            orders = (valid,)
+        elif case == 'foreign_active':
+            orders = (make(lifecycle='other-lifecycle'),)
+        elif case == 'foreign_terminal':
+            orders = (make(lifecycle='other-lifecycle', terminal=True),)
+        elif case == 'duplicate':
+            orders = (valid, valid)
+        else:
+            orders = (make(price=Decimal('12.25')),)
+        bridge.order_book.orders = orders
+        assert service._has_target_lifecycle_mismatch(
+            state, 'SECOND_TARGET',
+        ) is expected_mismatch
+        leg = service._durable_exit_leg(
+            state, 'SECOND_TARGET',
+            desired_quantity=6, desired_price=Decimal('12'),
+        )
+        assert leg.is_exact is expected_exact
+    finally:
+        writer.close()
+
+
+class _IsolatedPaperBracketBridge:
+    """Durable synthetic ledger; no broker, no market, no disk side effects."""
+
+    def __init__(self, *, durable=True):
+        self.durable = durable
+        self.submissions = []
+        self.working = []
+        self.filled = []
+        self.order_book = self
+
+    def open_orders_for_symbol(self, symbol):
+        return tuple(x for x in self.working if x.symbol == symbol)
+
+    def history(self):
+        return tuple(self.filled)
+
+    def _order(self, symbol, quantity, price, role, lifecycle, *,
+               filled=0, terminal=False):
+        from types import SimpleNamespace
+        is_stop = role == 'STOP'
+        return SimpleNamespace(
+            order_id=f'fixture-{len(self.working) + len(self.filled) + 1}',
+            symbol=symbol, is_terminal=terminal,
+            remaining_quantity=quantity, filled_quantity=filled,
+            updated_at=NOW,
+            request=SimpleNamespace(
+                side=SimpleNamespace(value='SELL'),
+                order_type=SimpleNamespace(value='STOP' if is_stop else 'LIMIT'),
+                strategy_lifecycle_id=lifecycle,
+                execution_reason=role,
+                stop_price=price if is_stop else None,
+                limit_price=None if is_stop else price,
+            ),
+        )
+
+    def submit_exit(self, symbol, quantity, price, reason, lifecycle, *,
+                    target_stage_only=False):
+        self.submissions.append((symbol, quantity, price, reason,
+                                 lifecycle, target_stage_only))
+        if self.durable:
+            self.working.append(
+                self._order(symbol, quantity, price, reason, lifecycle)
+            )
+        return True
+
+
+@pytest.mark.parametrize('scenario', [
+    'existing_bracket', 'missing_stop', 'missing_target',
+    'missing_both', 'ack_without_durable_stop',
+])
+def test_actual_paper_recovery_reconciles_durable_bracket_without_duplicates(
+    tmp_path, scenario,
+):
+    """Exercise real reconciliation twice against an isolated canonical ledger."""
+    from app.strategies.warrior_momentum.forward_runtime import lifecycle_identity
+    store = ForwardCaptureStore(tmp_path / 'real-paper-bracket.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+    bridge = _IsolatedPaperBracketBridge(
+        durable=scenario != 'ack_without_durable_stop',
+    )
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: 20,
+            paper_exit_submitter=bridge.submit_exit,
+        )
+        state = service._paper['XYZ']
+        identity = lifecycle_identity(state.signal)
+        # Durable first target fill establishes that this is a partially
+        # exited position, not an intention-only 'first_taken' flag.
+        bridge.filled.append(bridge._order(
+            'XYZ', 0, Decimal('11'), 'FIRST_TARGET', identity,
+            filled=state.first_quantity, terminal=True,
+        ))
+        assert state.first_quantity > 0
+        assert state.second_quantity > 0
+        second_qty = min(state.second_quantity, state.remaining)
+        if scenario in {'existing_bracket', 'missing_target'}:
+            bridge.working.append(bridge._order(
+                'XYZ', 20, Decimal('10.75'), 'STOP', identity,
+            ))
+        if scenario in {'existing_bracket', 'missing_stop'}:
+            bridge.working.append(bridge._order(
+                'XYZ', second_qty, Decimal('12'), 'SECOND_TARGET', identity,
+            ))
+        result = service.reconcile_authoritative_protection('XYZ', NOW)
+        if scenario == 'ack_without_durable_stop':
+            assert result is False
+            assert state.protection_reconciled is False
+            assert bridge.submissions
+        else:
+            assert result is True
+            assert state.protection_reconciled is True
+            assert service._durable_exit_leg(
+                state, 'STOP', desired_quantity=20,
+                desired_price=Decimal('10.75'),
+            ).is_exact
+            assert service._durable_exit_leg(
+                state, 'SECOND_TARGET', desired_quantity=second_qty,
+                desired_price=Decimal('12'),
+            ).is_exact
+            before = len(bridge.submissions)
+            assert service.reconcile_authoritative_protection('XYZ', NOW)
+            assert len(bridge.submissions) == before
+            expected = {
+                'existing_bracket': 0,
+                'missing_stop': 1,
+                'missing_target': 1,
+                'missing_both': 2,
+            }[scenario]
+            assert len(bridge.submissions) == expected
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('fault', [
+    'duplicate_stop', 'foreign_target', 'accepted_target_not_durable',
+])
+def test_actual_paper_recovery_refuses_contradictory_or_undurable_bracket(
+    tmp_path, fault,
+):
+    from app.strategies.warrior_momentum.forward_runtime import lifecycle_identity
+
+    store = ForwardCaptureStore(tmp_path / 'contradictory-bracket.sqlite3')
+    store.append_batch(_old_valid_paper_position_records())
+    writer = ForwardCaptureWriter(store)
+    bridge = _IsolatedPaperBracketBridge()
+    try:
+        service = WarriorForwardCaptureService(
+            store, writer, configuration_fingerprint='new-generation',
+            paper_campaign_id='NEW_CAMPAIGN',
+            paper_position_quantity_source=lambda _: 20,
+            paper_exit_submitter=bridge.submit_exit,
+        )
+        state = service._paper['XYZ']
+        identity = lifecycle_identity(state.signal)
+        bridge.filled.append(bridge._order(
+            'XYZ', 0, Decimal('11'), 'FIRST_TARGET', identity,
+            filled=state.first_quantity, terminal=True,
+        ))
+        stop = bridge._order('XYZ', 20, state.stop, 'STOP', identity)
+        bridge.working.append(stop)
+        if fault == 'duplicate_stop':
+            bridge.working.append(bridge._order(
+                'XYZ', 20, state.stop, 'STOP', identity,
+            ))
+        elif fault == 'foreign_target':
+            bridge.working.append(bridge._order(
+                'XYZ', state.second_quantity, Decimal('12'),
+                'SECOND_TARGET', 'foreign-generation',
+            ))
+        else:
+            bridge.durable = False
+        result = service.reconcile_authoritative_protection('XYZ', NOW)
+        assert result is False
+        if fault == 'foreign_target':
+            assert bridge.submissions == []
+        if fault == 'accepted_target_not_durable':
+            assert any(call[3] == 'SECOND_TARGET' for call in bridge.submissions)
+            assert service._durable_exit_leg(
+                state, 'SECOND_TARGET', desired_quantity=state.second_quantity,
+                desired_price=Decimal('12'),
+            ).is_exact is False
+        if fault == 'duplicate_stop':
+            assert service._durable_exit_leg(
+                state, 'STOP', desired_quantity=20,
+                desired_price=state.stop,
+            ).is_exact is False
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('query_kind', ['bar', 'runtime', 'shadow'])
+def test_snapshot_bounded_diagnostic_stops_at_row_limit_without_mutation(
+    tmp_path, query_kind,
+):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'bounded-prefix.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp'}, 0),
+        bar(1, 'fp'),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'historical', 'phase': 'CLOSED'}, 2),
+        record(CaptureRecordType.SHADOW_OUTCOME,
+               {'shadow_version': 'PHASE_A'}, 3),
+    ))
+    before = store.count()
+    with sqlite3.connect(store.path) as connection:
+        connection.execute('PRAGMA query_only=ON')
+        result = sample_query(connection, query_kind, max_rows=1, seconds=1)
+    assert result['rows'] == 1
+    assert result['end_reason'] == 'ROW_LIMIT'
+    assert result['full_startup_benchmarked'] is False
+    assert store.count() == before
+
+
+def test_snapshot_bounded_diagnostic_refuses_unbounded_scan(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'bounded-guard.sqlite3')
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(ValueError, match='INVALID_ROW_LIMIT'):
+            sample_query(connection, 'runtime', max_rows=10001)
+        with pytest.raises(ValueError, match='INVALID_TIME_LIMIT'):
+            sample_query(connection, 'runtime', seconds=16)
+
+
+def test_snapshot_bounded_diagnostic_refuses_operational_path(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import (
+        validated_snapshot_path,
+    )
+
+    path = tmp_path / 'forward_capture.sqlite3'
+    path.write_bytes(b'not-a-database')
+    with pytest.raises(ValueError, match='NOT_APPROVED_OFFLINE_SNAPSHOT'):
+        validated_snapshot_path(path)
+
+
+def test_bounded_historical_sample_obeys_anchor_across_legacy_or_branches(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'anchored-scan.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.DECISION,
+               {'lifecycle_id': 'old-generation'}, 0),
+        record(CaptureRecordType.LATENCY_DIAGNOSTIC,
+               {'generation_id': 'old-generation'}, 1),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'current-generation'}, 2),
+        record(CaptureRecordType.DECISION,
+               {'entry_trigger': '10'}, 3),
+    ))
+    with sqlite3.connect(store.path) as connection:
+        latest_two = connection.execute(
+            'SELECT sequence FROM capture_records ORDER BY sequence DESC LIMIT 2'
+        ).fetchall()
+        anchor = min(row[0] for row in latest_two)
+        connection.execute('PRAGMA query_only=ON')
+        result = sample_query(
+            connection, 'runtime', max_rows=100,
+            start_sequence=anchor, seconds=1,
+        )
+    assert result['starting_sequence'] == anchor
+    assert result['rows'] == 2
+    assert result['end_reason'] == 'END_OF_MATCHING_STREAM'
+
+
+def test_bounded_historical_sample_refuses_invalid_anchor(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'invalid-anchor.sqlite3')
+    with sqlite3.connect(store.path) as connection:
+        with pytest.raises(ValueError, match='INVALID_START_SEQUENCE'):
+            sample_query(connection, 'runtime', start_sequence=0)
+
+
+def test_expanded_offline_snapshot_benchmark_samples_eight_sequence_anchors():
+    from tools.atlas_pr161_snapshot_bounded_performance import (
+        EXPANDED_SEQUENCE_FRACTIONS, DEFAULT_SEQUENCE_FRACTIONS,
+    )
+
+    assert EXPANDED_SEQUENCE_FRACTIONS == (
+        0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99,
+    )
+    assert len(EXPANDED_SEQUENCE_FRACTIONS) > len(DEFAULT_SEQUENCE_FRACTIONS)
+    assert len(set(EXPANDED_SEQUENCE_FRACTIONS)) == 8
+    assert all(0 < f < 1 for f in EXPANDED_SEQUENCE_FRACTIONS)
+
+
+def test_expanded_snapshot_sample_remains_bounded_by_byte_cap(tmp_path):
+    from tools.atlas_pr161_snapshot_bounded_performance import sample_query
+
+    store = ForwardCaptureStore(tmp_path / 'expanded-byte-limit.sqlite3')
+    store.append_batch(tuple(
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': f'life-{i}', 'filler': 'x' * 600}, i)
+        for i in range(25)
+    ))
+    with sqlite3.connect(store.path) as connection:
+        connection.execute('PRAGMA query_only=ON')
+        result = sample_query(
+            connection, 'runtime', max_rows=4096,
+            max_payload_bytes=1024, seconds=1,
+        )
+    assert result['end_reason'] == 'BYTE_LIMIT'
+    assert 1 <= result['rows'] < 25
+    assert result['payload_bytes'] >= 1024
+    assert result['full_startup_benchmarked'] is False
+
+
+@pytest.mark.parametrize('stream_name', ['bar', 'runtime', 'shadow'])
+def test_isolated_offline_stream_stress_obeys_row_limit(tmp_path, stream_name):
+    from tools.atlas_pr161_isolated_snapshot_stream_stress import stream_one
+
+    store = ForwardCaptureStore(tmp_path / 'worker-readonly.sqlite3')
+    store.append_batch((
+        record(CaptureRecordType.OBSERVATION_SESSION,
+               {'action': 'START', 'configuration_fingerprint': 'fp'}, 0),
+        bar(1, 'fp'),
+        record(CaptureRecordType.SHADOW_OUTCOME,
+               {'shadow_version': 'PHASE_A'}, 2),
+        record(CaptureRecordType.MANAGEMENT_CONTEXT,
+               {'lifecycle_id': 'fixture'}, 3),
+    ))
+    before = store.count()
+    with sqlite3.connect(store.path) as connection:
+        connection.execute('PRAGMA query_only=ON')
+        result = stream_one(connection, stream_name, seconds=1, max_rows=1)
+    assert result['rows'] == 1
+    assert result['end_reason'] == 'ROW_LIMIT'
+    assert not result['full_stream_completed']
+    assert store.count() == before
+
+
+def test_isolated_offline_stream_stress_validates_parent_watchdog_before_spawn(
+    tmp_path,
+):
+    from tools.atlas_pr161_isolated_snapshot_stream_stress import run_parent
+
+    for options, reason in (
+        ({'seconds': 40}, 'INVALID_STREAM_DEADLINE'),
+        ({'max_rows': 2000001}, 'INVALID_STREAM_ROW_LIMIT'),
+        ({'rss_limit_mib': 64}, 'INVALID_RSS_LIMIT'),
+        ({'watchdog_seconds': 121}, 'INVALID_WATCHDOG_DEADLINE'),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            run_parent(tmp_path / 'nonexistent.sqlite3', **options)
+
+
+def test_isolated_offline_stream_stress_has_no_broker_or_runtime_dependency():
+    from tools.atlas_pr161_isolated_snapshot_stream_stress import _QUERIES
+
+    assert set(_QUERIES) == {'bar', 'runtime', 'shadow'}
+    assert all('capture_records' in sql for sql in _QUERIES.values())
+    assert all('NOT INDEXED' in sql for sql in _QUERIES.values())
+
+
+def test_isolated_snapshot_worker_launch_uses_importable_module_not_main(tmp_path):
+    import subprocess
+    import sys
+    from tools.atlas_pr161_isolated_snapshot_stream_stress import (
+        CHILD_MODULE, child_command,
+    )
+
+    cmd = child_command(tmp_path / 'offline.sqlite3', seconds=1, max_rows=10)
+    assert cmd[:3] == [sys.executable, '-m', CHILD_MODULE]
+    assert cmd[2] != '__main__'
+    assert '--child' in cmd
+    # Exercise the same -m entry point used for the worker, without opening
+    # any capture file or needing a broker.
+    result = subprocess.run(
+        [sys.executable, '-m', CHILD_MODULE, '--help'],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == 0
+    assert '--max-rows' in result.stdout
+
+
+def test_actual_sidecar_start_stop_is_paper_only_and_releases_runtime(tmp_path):
+    """Use real Warrior start/stop, with no broker callback or live account."""
+    from app.strategies.warrior_momentum.desktop_sidecar import WarriorCaptureHealth
+
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, environment='PAPER',
+        storage_path=tmp_path / 'isolated-real-start-stop.sqlite3',
+        account_context_source=lambda: None,
+        paper_entry_submitter=lambda *args, **kwargs:
+            pytest.fail('isolated startup attempted a broker ENTRY'),
+        paper_exit_submitter=lambda *args, **kwargs:
+            pytest.fail('isolated startup attempted a broker EXIT'),
+        paper_position_quantity_source=lambda _symbol: 0,
+    )
+    try:
+        sidecar.start('PAPER')
+        assert sidecar.environment == 'PAPER'
+        assert sidecar._health is WarriorCaptureHealth.RUNNING
+        assert sidecar._store is not None
+        assert sidecar._writer is not None
+        assert sidecar._service is not None
+        # Starting an offline capture with no account cannot authorize a
+        # trading order even if the sidecar's internal observation lane runs.
+        assert sidecar._paper_entry_submitter is not None
+    finally:
+        sidecar.stop()
+    assert sidecar._health is WarriorCaptureHealth.STOPPED
+    assert sidecar._writer is None
+    assert sidecar._service is None
+
+
+def test_real_sidecar_stop_interrupts_active_bar_recovery_and_releases_lock(
+    tmp_path, monkeypatch,
+):
+    """STOP races the actual start() bar-recovery phase, not a manual lock."""
+    from app.strategies.warrior_momentum.desktop_sidecar import WarriorCaptureHealth
+
+    sidecar = WarriorDesktopSidecar(
+        enabled=True, environment='PAPER',
+        storage_path=tmp_path / 'actual-start-cancel.sqlite3',
+        account_context_source=lambda: None,
+        paper_entry_submitter=lambda *args, **kwargs:
+            pytest.fail('cancelled startup submitted ENTRY'),
+        paper_exit_submitter=lambda *args, **kwargs:
+            pytest.fail('cancelled startup submitted EXIT'),
+        paper_position_quantity_source=lambda _symbol: 0,
+    )
+    store = ForwardCaptureStore(sidecar.storage_path)
+    store.append_batch(tuple(bar(i, sidecar.configuration_fingerprint)
+                             for i in range(20)))
+    entered = Event()
+    release = Event()
+    original = ForwardCaptureStore.records_for_bar_recovery
+
+    def paused_bar_stream(self, *, cancelled=None):
+        entered.set()
+        if not release.wait(timeout=4):
+            raise AssertionError('bar recovery was not released')
+        yield from original(self, cancelled=cancelled)
+
+    monkeypatch.setattr(
+        ForwardCaptureStore, 'records_for_bar_recovery', paused_bar_stream,
+    )
+    startup_errors = []
+    stop_errors = []
+
+    def start_sidecar():
+        try:
+            sidecar.start('PAPER')
+        except Exception as exc:
+            startup_errors.append(type(exc).__name__)
+
+    def stop_sidecar():
+        try:
+            sidecar.stop()
+        except Exception as exc:
+            stop_errors.append(type(exc).__name__)
+
+    startup = Thread(target=start_sidecar, daemon=True)
+    shutdown = Thread(target=stop_sidecar, daemon=True)
+    startup.start()
+    try:
+        assert entered.wait(timeout=4), 'startup did not reach real bar recovery'
+        shutdown.start()
+        assert sidecar._bar_recovery_cancel.wait(timeout=4)
+    finally:
+        release.set()
+        startup.join(timeout=7)
+        if shutdown.ident is not None:
+            shutdown.join(timeout=7)
+    assert not startup.is_alive()
+    assert not shutdown.is_alive()
+    assert not startup_errors
+    assert not stop_errors
+    assert sidecar._health is WarriorCaptureHealth.STOPPED
+    assert sidecar._writer is None
+    assert sidecar._service is None
+
+
+def test_paper_account_inventory_refuses_live_or_ambiguous_mode():
+    from types import SimpleNamespace
+    from app.configuration.models import TradingEnvironment
+    from tools.atlas_pr161_paper_account_readonly_inventory import verify_paper_only
+
+    safe = {
+        'WEBULL_TRADING_ENVIRONMENT': 'PAPER',
+        'LIVE_TRADING_ENABLED': 'false',
+        'BROKER_INTEGRATION_MODE': 'PAPER',
+    }
+    config = SimpleNamespace(
+        environment=TradingEnvironment.PAPER,
+        live_trading_enabled=False,
+        trading=SimpleNamespace(environment=TradingEnvironment.PAPER),
+        broker_provider='webull',
+    )
+    verify_paper_only(safe, config)
+    for changed, expected in (
+        ({'WEBULL_TRADING_ENVIRONMENT': 'LIVE'}, 'EXPLICIT_PAPER'),
+        ({'WEBULL_TRADING_ENVIRONMENT': ''}, 'EXPLICIT_PAPER'),
+        ({'LIVE_TRADING_ENABLED': 'true'}, 'LIVE_TRADING_MUST'),
+        ({'BROKER_INTEGRATION_MODE': 'LIVE_READ_ONLY'}, 'PAPER_BROKER'),
+    ):
+        environment = dict(safe, **changed)
+        with pytest.raises(RuntimeError, match=expected):
+            verify_paper_only(environment, config)
+    config.trading.environment = TradingEnvironment.LIVE
+    with pytest.raises(RuntimeError, match='TRADING_CONNECTION_NOT_PAPER'):
+        verify_paper_only(safe, config)
+
+
+def test_paper_account_inventory_flags_missing_stop_without_order_mutations():
+    from types import SimpleNamespace
+    from tools.atlas_pr161_paper_account_readonly_inventory import (
+        summarize_paper_inventory,
+    )
+
+    position = SimpleNamespace(symbol='XYZ', quantity=Decimal('20'))
+    working = SimpleNamespace(
+        symbol='XYZ', quantity=Decimal('8'),
+        filled_quantity=Decimal('0'),
+        side=SimpleNamespace(value='SELL'),
+        order_type=SimpleNamespace(value='LIMIT'),
+        status=SimpleNamespace(value='ACKNOWLEDGED'),
+    )
+    outcome = summarize_paper_inventory((position,), (working,))
+    assert outcome['symbols_with_flags'] == 1
+    assert 'NO_WORKING_SELL_STOP' in outcome['symbols'][0]['flags']
+    assert 'SELL_STOP_QUANTITY_INSUFFICIENT' in outcome['symbols'][0]['flags']
+    assert outcome['broker_mutations_attempted'] is False
+    assert outcome['exact_protection_reconciled'] is False
+
+
+def test_paper_account_inventory_never_claims_exact_order_protection():
+    from types import SimpleNamespace
+    from tools.atlas_pr161_paper_account_readonly_inventory import (
+        summarize_paper_inventory,
+    )
+
+    position = SimpleNamespace(symbol='XYZ', quantity=Decimal('20'))
+    stop = SimpleNamespace(
+        symbol='XYZ', quantity=Decimal('20'),
+        filled_quantity=Decimal('0'),
+        side=SimpleNamespace(value='SELL'),
+        order_type=SimpleNamespace(value='STOP'),
+        status=SimpleNamespace(value='ACKNOWLEDGED'),
+    )
+    outcome = summarize_paper_inventory((position,), (stop,))
+    assert outcome['symbols_with_flags'] == 0
+    assert outcome['order_ownership_verified'] is False
+    assert outcome['exact_protection_reconciled'] is False
+
+
+def test_paper_audit_loads_only_scoped_credentials_without_overriding_safety(
+    tmp_path,
+):
+    from tools.atlas_pr161_paper_account_readonly_inventory import (
+        load_explicit_paper_environment,
+    )
+
+    file = tmp_path / 'credentials.env'
+    file.write_text(
+        'WEBULL_TRADING_ACCOUNT_ID=test-paper-account\n'
+        'WEBULL_TRADING_APP_KEY=test-paper-key\n'
+        'WEBULL_TRADING_APP_SECRET=test-paper-secret\n'
+        'WEBULL_TRADING_API_BASE_URL=https://example.invalid\n'
+        'WEBULL_TRADING_STREAM_URL=wss://example.invalid/mqtt\n'
+        'LIVE_TRADING_ENABLED=true\n'
+        'WEBULL_TRADING_ENVIRONMENT=LIVE\n',
+        encoding='utf-8',
+    )
+    original = {
+        'WEBULL_TRADING_ENVIRONMENT': 'PAPER',
+        'LIVE_TRADING_ENABLED': 'false',
+        'BROKER_INTEGRATION_MODE': 'PAPER',
+    }
+    result = load_explicit_paper_environment(file, original)
+    assert result['WEBULL_TRADING_ACCOUNT_ID'] == 'test-paper-account'
+    assert result['WEBULL_TRADING_APP_KEY'] == 'test-paper-key'
+    assert result['WEBULL_TRADING_APP_SECRET'] == 'test-paper-secret'
+    assert result['WEBULL_TRADING_ENVIRONMENT'] == 'PAPER'
+    assert result['LIVE_TRADING_ENABLED'] == 'false'
+    assert original.get('WEBULL_TRADING_APP_SECRET') is None
+
+
+def test_paper_audit_missing_scoped_credential_fails_without_secret_output(
+    tmp_path,
+):
+    from tools.atlas_pr161_paper_account_readonly_inventory import (
+        load_explicit_paper_environment,
+        diagnostic_category,
+    )
+
+    file = tmp_path / 'incomplete.env'
+    file.write_text('WEBULL_TRADING_APP_KEY=example-not-a-real-key\n')
+    with pytest.raises(RuntimeError, match='SCOPED_PAPER_CREDENTIALS_MISSING'):
+        load_explicit_paper_environment(file, {})
+    assert diagnostic_category(RuntimeError('sensitive secret goes here')) == (
+        'CONFIGURATION_OR_RUNTIME'
+    )
+
+
+def test_paper_audit_readonly_broker_contract_calls_no_mutations():
+    from types import SimpleNamespace
+    from tools.atlas_pr161_paper_account_readonly_inventory import audit_account
+
+    calls = []
+    class StubBroker:
+        def connect(self):
+            calls.append('connect')
+        def get_positions(self):
+            calls.append('get_positions')
+            return ()
+        def get_orders(self):
+            calls.append('get_orders')
+            return ()
+        def disconnect(self):
+            calls.append('disconnect')
+        def submit_order(self, *_args):
+            pytest.fail('broker mutated from read-only inventory')
+        def cancel_order(self, *_args):
+            pytest.fail('broker cancelled from read-only inventory')
+        def replace_order(self, *_args):
+            pytest.fail('broker replaced from read-only inventory')
+
+    result = audit_account(SimpleNamespace(), broker_factory=lambda _: StubBroker())
+    assert result['read_only_account_snapshot'] is True
+    assert calls == ['connect', 'get_positions', 'get_orders', 'disconnect']
+
+
+def test_sidecar_startup_watchdog_refuses_unbounded_parameters():
+    from tools.atlas_pr161_sidecar_startup_watchdog import validate_limits
+
+    for kwargs, expected in (
+        ({'diagnostics': 250001}, 'INVALID_DIAGNOSTIC_COUNT'),
+        ({'mixed_records': 200001}, 'INVALID_MIXED_COUNT'),
+        ({'rss_limit_mib': 128}, 'INVALID_RSS_LIMIT'),
+        ({'watchdog_seconds': 301}, 'INVALID_WATCHDOG'),
+    ):
+        params = dict(diagnostics=100, mixed_records=50,
+                      rss_limit_mib=512, watchdog_seconds=30)
+        params.update(kwargs)
+        with pytest.raises(ValueError, match=expected):
+            validate_limits(**params)
+
+
+def test_sidecar_startup_watchdog_invokes_synthetic_worker_only():
+    import sys
+    from tools.atlas_pr161_sidecar_startup_watchdog import (
+        WORKER_MODULE, worker_command,
+    )
+
+    command = worker_command(120000, 80000)
+    assert command[:3] == [sys.executable, '-m', WORKER_MODULE]
+    assert command[3:] == [
+        '--diagnostics', '120000', '--mixed-records', '80000',
+        '--payload-bytes', '512',
+    ]
+    assert 'operational_main' not in ' '.join(command)
+    assert 'app.gui' not in ' '.join(command)
+
+
+def test_startup_watchdog_cannot_pass_when_monitor_misses_worker_memory(
+    monkeypatch,
+):
+    from tools import atlas_pr161_sidecar_startup_watchdog as module
+
+    class FakeWorker:
+        returncode = 0
+        pid = 100
+        def __init__(self):
+            self.poll_calls = 0
+        def poll(self):
+            self.poll_calls += 1
+            return None if self.poll_calls == 1 else 0
+        def communicate(self, timeout=None):
+            return (
+                "STARTUP_SECONDS=1.2\nSTOP_SECONDS=0.1\n"
+                "RESTORED_BARS=120\nRSS_PEAK_DELTA_BYTES=20971520\n"
+                "BENCH_CLEANUP=PASS\nBENCH_STATUS=PASS\n", "",
+            )
+
+    class FakeMonitor:
+        peak_process_count = 1
+        seen = {100}
+        def __init__(self, root_pid):
+            assert root_pid == 100
+        def snapshot(self):
+            return 4 * 1048576, 1
+        def terminate(self, child):
+            pytest.fail('worker should not require forced termination')
+
+    monkeypatch.setattr(module.subprocess, 'Popen', lambda *a, **k: FakeWorker())
+    monkeypatch.setattr(module, 'WorkerProcessTree', FakeMonitor)
+    monkeypatch.setattr(module.time, 'sleep', lambda _seconds: None)
+    outcome = module.run(
+        diagnostics=10, mixed_records=1, rss_limit_mib=512,
+        watchdog_seconds=30,
+    )
+    assert outcome['status'] == 'BLOCKED'
+    assert outcome['block_reason'] == 'RSS_MONITOR_MISMATCH'
+    assert outcome['parent_monitor_covers_worker'] is False
+
+
+def test_process_tree_discovers_real_venv_redirector_descendants():
+    from tools.atlas_pr161_windows_worker_tree import descendant_ids
+
+    parents = {
+        100: 10,
+        110: 100,
+        120: 110,
+        130: 120,
+        140: 999,
+    }
+    assert descendant_ids(100, parents) == {100, 110, 120, 130}
+    assert descendant_ids(140, parents) == {140}
+    with pytest.raises(ValueError, match='INVALID_WORKER_PID'):
+        descendant_ids(0, parents)
+
+
+def test_process_tree_rss_sums_launcher_and_actual_worker(monkeypatch):
+    from tools import atlas_pr161_windows_worker_tree as tree
+
+    monkeypatch.setattr(tree, 'running_on_windows', lambda: True)
+    monkeypatch.setattr(
+        tree, 'windows_process_parent_map',
+        lambda: {100: 1, 110: 100, 120: 110, 140: 999},
+    )
+    monkeypatch.setattr(
+        tree, 'process_rss_bytes',
+        lambda pid: {100: 4, 110: 32, 120: 2}[pid] * 1048576,
+    )
+    monitor = tree.WorkerProcessTree(100)
+    observed, count = monitor.snapshot()
+    assert observed == 38 * 1048576
+    assert count == 3
+    assert monitor.peak_process_count == 3
+    assert monitor.seen == {100, 110, 120}
+
+
+def test_process_tree_monitor_fails_closed_on_unreadable_descendant(monkeypatch):
+    from tools import atlas_pr161_windows_worker_tree as tree
+
+    monkeypatch.setattr(tree, 'running_on_windows', lambda: True)
+    monkeypatch.setattr(tree, 'windows_process_parent_map', lambda: {100: 1, 110: 100})
+    monkeypatch.setattr(
+        tree, 'process_rss_bytes', lambda pid: 1000 if pid == 100 else None,
+    )
+    with pytest.raises(RuntimeError, match='WORKER_RSS_UNAVAILABLE'):
+        tree.WorkerProcessTree(100).snapshot()
+
+
+def test_real_database_preflight_is_stat_only_and_never_opens_sqlite(tmp_path, monkeypatch):
+    from tools import atlas_pr161_real_db_startup_preflight as module
+
+    original = tmp_path / 'original' / 'forward_capture.sqlite3'
+    snapshot = tmp_path / 'snapshot' / 'forward_capture.sqlite3'
+    original.parent.mkdir()
+    snapshot.parent.mkdir()
+    original.write_bytes(b'old-sqlite-placeholder')
+    snapshot.write_bytes(b'isolated-snapshot-placeholder')
+    (tmp_path / 'original' / 'forward_capture.sqlite3-wal').write_bytes(b'wal')
+    before = (
+        original.read_bytes(), snapshot.read_bytes(),
+        (tmp_path / 'original' / 'forward_capture.sqlite3-wal').read_bytes(),
+    )
+    result = module.inspect(original, snapshot)
+    assert result['original_database_opened'] is False
+    assert result['offline_snapshot_opened'] is False
+    assert result['database_modified'] is False
+    assert result['atlas_started'] is False
+    assert result['safe_to_start_full_atlas'] is False
+    assert result['original_wal']['bytes'] == 3
+    assert before == (
+        original.read_bytes(), snapshot.read_bytes(),
+        (tmp_path / 'original' / 'forward_capture.sqlite3-wal').read_bytes(),
+    )
+
+
+def test_real_database_preflight_refuses_original_snapshot_alias(tmp_path):
+    from tools.atlas_pr161_real_db_startup_preflight import inspect
+
+    file = tmp_path / 'forward_capture.sqlite3'
+    file.write_bytes(b'not-an-operational-database')
+    with pytest.raises(ValueError, match='ORIGINAL_AND_SNAPSHOT_MUST_DIFFER'):
+        inspect(file, file)
+
+
+def test_real_history_clone_refuses_original_as_snapshot(tmp_path):
+    from tools.atlas_pr161_offline_clone_startup import validate_paths
+
+    source = tmp_path / 'forward_capture.sqlite3'
+    source.write_bytes(b'placeholder-not-sqlite')
+    with pytest.raises(ValueError, match='ORIGINAL_AND_SNAPSHOT_MUST_DIFFER'):
+        validate_paths(source, source)
+
+
+def test_real_history_clone_requires_explicit_offline_forensic_source(tmp_path):
+    from tools.atlas_pr161_offline_clone_startup import validate_paths
+
+    source = tmp_path / 'original' / 'forward_capture.sqlite3'
+    other = tmp_path / 'other' / 'forward_capture.sqlite3'
+    source.parent.mkdir()
+    other.parent.mkdir()
+    source.write_bytes(b'placeholder-original')
+    other.write_bytes(b'placeholder-other')
+    with pytest.raises(ValueError, match='EXPLICIT_PR161_OFFLINE_SNAPSHOT_REQUIRED'):
+        validate_paths(other, source)
+
+
+def test_real_history_clone_copies_wal_and_never_mutates_source(tmp_path):
+    from tools.atlas_pr161_offline_clone_startup import copy_snapshot
+
+    source = tmp_path / 'pr161-offline-snapshot-test' / 'forward_capture.sqlite3'
+    source.parent.mkdir()
+    source.write_bytes(b'offline-db-bytes')
+    wal = source.with_name(source.name + '-wal')
+    wal.write_bytes(b'offline-wal-bytes')
+    clone = tmp_path / 'atlas-pr161-offline-clone-test' / 'forward_capture.sqlite3'
+    copy_snapshot(source, clone)
+    assert clone.read_bytes() == b'offline-db-bytes'
+    assert clone.with_name(clone.name + '-wal').read_bytes() == b'offline-wal-bytes'
+    assert source.read_bytes() == b'offline-db-bytes'
+    assert wal.read_bytes() == b'offline-wal-bytes'
+    with pytest.raises(RuntimeError, match='CLONE_ALREADY_EXISTS'):
+        copy_snapshot(source, clone)
+
+
+def test_real_history_child_refuses_operational_path_before_open(tmp_path):
+    from tools.atlas_pr161_offline_clone_startup import run_worker
+
+    file = tmp_path / 'forward_capture.sqlite3'
+    file.write_bytes(b'not-an-operational-sqlite')
+    with pytest.raises(RuntimeError, match='DISPOSABLE_CLONE_PATH_REQUIRED'):
+        run_worker(file)
+
+
+def test_real_history_worker_reports_stop_exception_class_without_raw_message(
+    tmp_path, monkeypatch, capsys,
+):
+    from app.strategies.warrior_momentum import desktop_sidecar
+    from tools.atlas_pr161_offline_clone_startup import run_worker
+
+    class FakeSidecar:
+        def __init__(self, **kwargs):
+            assert kwargs['paper_entry_submitter'] is None
+            assert kwargs['paper_exit_submitter'] is None
+            assert kwargs['order_flow_client'] is None
+        def start(self, environment):
+            assert environment == 'PAPER'
+        def stop(self):
+            raise TimeoutError('Do not reveal sensitive exception contents')
+
+    monkeypatch.setattr(desktop_sidecar, 'WarriorDesktopSidecar', FakeSidecar)
+    folder = tmp_path / 'atlas-pr161-offline-clone-isolated'
+    folder.mkdir()
+    clone = folder / 'forward_capture.sqlite3'
+    clone.write_bytes(b'placeholder')
+    assert run_worker(clone) == 1
+    output = capsys.readouterr()
+    assert 'REAL_SNAPSHOT_START_STATUS=PASS' in output.out
+    assert 'REAL_SNAPSHOT_STOP_STATUS=FAILED' in output.out
+    assert 'REAL_SNAPSHOT_STOP_ERROR_CLASS=TimeoutError' in output.out
+    assert 'Do not reveal' not in output.out + output.err
+
+
+def test_real_history_stop_pending_reports_only_bounded_worker_state(
+    tmp_path, monkeypatch, capsys,
+):
+    from types import SimpleNamespace
+    from app.strategies.warrior_momentum import desktop_sidecar
+    from tools.atlas_pr161_offline_clone_startup import run_worker
+
+    class StubReport:
+        def metrics(self):
+            return SimpleNamespace(
+                busy=True, pending=False, stopped=False, requests=2,
+                completed=0, failures=1, latest_generation=2,
+                completed_generation=0, build_count=0,
+                last_build_duration_milliseconds=0,
+                last_records_materialized=0,
+            )
+
+    class FakeSidecar:
+        def __init__(self, **kwargs):
+            self._report_worker = StubReport()
+        def start(self, environment):
+            assert environment == "PAPER"
+        def stop(self):
+            raise TimeoutError("sensitive-report-identifier")
+
+    monkeypatch.setattr(desktop_sidecar, "WarriorDesktopSidecar", FakeSidecar)
+    folder = tmp_path / "atlas-pr161-offline-clone-metrics"
+    folder.mkdir()
+    clone = folder / "forward_capture.sqlite3"
+    clone.write_bytes(b"placeholder")
+    assert run_worker(clone) == 1
+    output = capsys.readouterr().out
+    assert "REAL_SNAPSHOT_REPORT_BUSY=True" in output
+    assert "REAL_SNAPSHOT_REPORT_PENDING=False" in output
+    assert "REAL_SNAPSHOT_REPORT_REQUESTS=2" in output
+    assert "REAL_SNAPSHOT_REPORT_BUILD_COUNT=0" in output
+    assert "sensitive-report-identifier" not in output
+
+
+def test_offline_history_pending_stop_retries_same_worker_but_fails_first_stop_gate(
+    tmp_path, monkeypatch, capsys,
+):
+    from app.strategies.warrior_momentum import desktop_sidecar
+    from app.strategies.warrior_momentum.report_worker import ReportWorkerShutdownPending
+    from tools.atlas_pr161_offline_clone_startup import run_worker
+
+    calls = []
+    class FakeSidecar:
+        def __init__(self, **kwargs):
+            self._report_worker = None
+        def start(self, environment):
+            assert environment == "PAPER"
+        def stop(self):
+            calls.append("stop")
+            if len(calls) == 1:
+                raise ReportWorkerShutdownPending("sensitive-report-identifier")
+
+    monkeypatch.setattr(desktop_sidecar, "WarriorDesktopSidecar", FakeSidecar)
+    folder = tmp_path / "atlas-pr161-offline-clone-retry"
+    folder.mkdir()
+    clone = folder / "forward_capture.sqlite3"
+    clone.write_bytes(b"placeholder")
+    assert run_worker(clone) == 1
+    output = capsys.readouterr().out
+    assert calls == ["stop", "stop"]
+    assert "REAL_SNAPSHOT_STOP_STATUS=FAILED" in output
+    assert "REAL_SNAPSHOT_STOP_RETRY_STATUS=PASS" in output
+    assert "sensitive-report-identifier" not in output
+
+
+def test_latest_report_timestamp_stream_matches_legacy_day_and_offset_semantics(tmp_path):
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    from app.strategies.warrior_momentum.forward_report import _eastern_day_utc_bounds
+
+    eastern = ZoneInfo("America/New_York")
+    day = date(2026, 11, 16)
+    start, end = _eastern_day_utc_bounds(day)
+    store = ForwardCaptureStore(tmp_path / "report-records.sqlite3")
+    stamps = (
+        start - timedelta(seconds=1),
+        start,
+        start + timedelta(hours=6),
+        end - timedelta(seconds=1),
+        end,
+    )
+    rows = tuple(
+        CaptureRecord.create(
+            CaptureRecordType.LATENCY_DIAGNOSTIC,
+            "XYZ", stamp, {"index": index},
+            identity_parts=("report-covering-index", str(index)),
+        )
+        for index, stamp in enumerate(stamps)
+    )
+    rows += (
+        CaptureRecord.create(
+            CaptureRecordType.DAILY_REPORT,
+            "XYZ", end - timedelta(microseconds=1), {},
+            identity_parts=("report-covering-index", "excluded"),
+        ),
+    )
+    store.append_batch(rows)
+    legacy = max(
+        (item for item in store.record_timestamps_between(
+            start_utc=start, end_utc=end,
+            exclude_record_type=CaptureRecordType.DAILY_REPORT,
+        ) if item.astimezone(eastern).date() == day),
+        default=None,
+    )
+    assert store.latest_record_timestamp_for_eastern_day(
+        start_utc=start, end_utc=end,
+        eastern_date=day, eastern_timezone=eastern,
+        exclude_record_type=CaptureRecordType.DAILY_REPORT,
+    ) == legacy == end - timedelta(seconds=1)
+
+
+def test_latest_report_timestamp_uses_covering_index_without_sequence_sort(tmp_path):
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    from app.strategies.warrior_momentum.forward_report import _eastern_day_utc_bounds
+
+    eastern = ZoneInfo("America/New_York")
+    day = date(2026, 11, 16)
+    start, end = _eastern_day_utc_bounds(day)
+    store = ForwardCaptureStore(tmp_path / "index-plan.sqlite3")
+    assert store.latest_record_timestamp_for_eastern_day(
+        start_utc=start, end_utc=end,
+        eastern_date=day, eastern_timezone=eastern,
+        exclude_record_type=CaptureRecordType.DAILY_REPORT,
+    ) is None
+    with store._connect() as connection:
+        plan = tuple(
+            item[3] for item in connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT timestamp FROM capture_records INDEXED BY capture_type_time "
+                "WHERE julianday(timestamp) >= julianday(?) - 1.0 / 86400 "
+                "AND julianday(timestamp) < julianday(?) + 1.0 / 86400 "
+                "AND record_type<>?",
+                (start.isoformat(), end.isoformat(),
+                 CaptureRecordType.DAILY_REPORT.value),
+            )
+        )
+    assert any("COVERING INDEX capture_type_time" in item for item in plan)
+    assert not any("TEMP B-TREE" in item for item in plan)
+
+
+def test_report_timestamp_index_uses_type_and_timestamp_range(tmp_path):
+    from datetime import date
+    from zoneinfo import ZoneInfo
+    from app.strategies.warrior_momentum.forward_report import _eastern_day_utc_bounds
+    eastern = ZoneInfo("America/New_York")
+    day = date(2026, 11, 16)
+    start, end = _eastern_day_utc_bounds(day)
+    store = ForwardCaptureStore(tmp_path / "range-report.sqlite3")
+    with store._connect() as connection:
+        details = [
+            item[3] for item in connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT timestamp FROM capture_records INDEXED BY capture_type_time "
+                "WHERE record_type=? AND timestamp>=? AND timestamp<?",
+                (CaptureRecordType.LATENCY_DIAGNOSTIC.value,
+                 (start - timedelta(days=2)).isoformat(),
+                 (end + timedelta(days=2)).isoformat()),
+            )
+        ]
+    assert any("COVERING INDEX capture_type_time" in item for item in details)
+    assert any("timestamp>?" in item for item in details)
+    assert not any("SCAN" in item or "TEMP B-TREE" in item for item in details)
+
+
+def test_report_timestamp_offsets_across_day_boundary_match_legacy(tmp_path):
+    from datetime import date, timezone
+    from zoneinfo import ZoneInfo
+    from app.strategies.warrior_momentum.forward_report import _eastern_day_utc_bounds
+    eastern = ZoneInfo("America/New_York")
+    day = date(2026, 11, 16)
+    start, end = _eastern_day_utc_bounds(day)
+    timestamps = (
+        (start - timedelta(hours=10)).astimezone(timezone(timedelta(hours=14))),
+        (start + timedelta(seconds=3)).astimezone(timezone(-timedelta(hours=12))),
+        (end - timedelta(seconds=3)).astimezone(timezone(timedelta(hours=14))),
+        (end + timedelta(hours=11)).astimezone(timezone(-timedelta(hours=12))),
+        start,
+        end,
+    )
+    store = ForwardCaptureStore(tmp_path / "offset-report.sqlite3")
+    store.append_batch(tuple(
+        CaptureRecord.create(
+            CaptureRecordType.LATENCY_DIAGNOSTIC, "ABC", stamp,
+            {"index": i}, identity_parts=("offset-report", str(i)),
+        ) for i, stamp in enumerate(timestamps)
+    ))
+    legacy = max(
+        (item for item in store.record_timestamps_between(
+            start_utc=start, end_utc=end,
+            exclude_record_type=CaptureRecordType.DAILY_REPORT,
+        ) if item.astimezone(eastern).date() == day),
+        default=None,
+    )
+    assert store.latest_record_timestamp_for_eastern_day(
+        start_utc=start, end_utc=end, eastern_date=day,
+        eastern_timezone=eastern,
+        exclude_record_type=CaptureRecordType.DAILY_REPORT,
+    ) == legacy == end - timedelta(seconds=3)

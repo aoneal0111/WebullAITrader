@@ -114,14 +114,33 @@ class WarriorReportWorker:
             self._condition.notify()
             return self._generation
 
-    def close(self, *, timeout_seconds: float = 5.0) -> bool:
-        if timeout_seconds < 0:
+    def close(
+        self, *, timeout_seconds: float = 5.0,
+        final_drain_seconds: float = 0.0,
+    ) -> bool:
+        """Bounded report drain; optional grace only for a running final build.
+
+        The default retains the existing five-second behavior. On shutdown,
+        the sidecar may explicitly allow one bounded final-drain window after
+        the standard deadline, but never launches a new report or advertises
+        STOPPED while the worker is alive. A timeout is reported only if the
+        entire permitted shutdown window expires.
+        """
+        if timeout_seconds < 0 or final_drain_seconds < 0:
             raise ValueError("report worker timeout cannot be negative")
         with self._condition:
             self._stopping = True
             self._condition.notify_all()
         self._thread.join(timeout_seconds)
         stopped = not self._thread.is_alive()
+        if not stopped and final_drain_seconds:
+            with self._condition:
+                # Only grant grace to a report that is already in progress.
+                # Do not silently extend shutdown for queued/new requests.
+                draining = self._busy and self._pending is None
+            if draining:
+                self._thread.join(final_drain_seconds)
+                stopped = not self._thread.is_alive()
         with self._condition:
             self._stopped = stopped
         if not stopped:
