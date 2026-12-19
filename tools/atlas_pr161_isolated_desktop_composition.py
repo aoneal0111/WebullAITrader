@@ -175,11 +175,48 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
     for line in unknown:
         label = shape(line)
         groups[label] = groups.get(label, 0) + 1
+
+    def diagnostic_signature(line: str) -> dict[str, object]:
+        # Fixed-width structural clues only. Never include raw text, fragments,
+        # hashes, exact lengths, identifiers or arbitrary exception details.
+        # All quantized counts are bounded to avoid identifying long secrets.
+        length = len(line)
+        if length < 32:
+            length_band = "UNDER_32"
+        elif length < 96:
+            length_band = "32_TO_95"
+        elif length < 256:
+            length_band = "96_TO_255"
+        else:
+            length_band = "256_PLUS"
+        known_markers = {
+            "QT_FONT_SYSTEM": ("QFont", "qt.qpa.fonts:", "Fontconfig", "fontconfig"),
+            "QT_PLATFORM": ("qt.qpa.", "QStandardPaths:", "QWindows", "QPlatform"),
+            "QT_STYLE": ("QCss", "QStyle", "Could not parse stylesheet"),
+            "QT_OBJECT": ("QObject::", "QThread:", "QWidget::"),
+            "PYTHON_TRACE": ("Traceback (most recent", "File ", "Exception:", "Error:"),
+            "LOG_LEVEL": ("INFO ", "DEBUG ", "WARNING ", "ERROR ", "CRITICAL "),
+            "LOG_TIMESTAMP": ("2026-", "2025-"),
+            "PATH_INDICATOR": ("\\\\", "/home/", "/Users/", ":\\\\"),
+        }
+        present_markers = sorted(
+            label for label, needles in known_markers.items()
+            if any(needle in line for needle in needles)
+        )
+        return {
+            "category": shape(line),
+            "length_band": length_band,
+            "markers": present_markers,
+            "multiline_fragment": line.lstrip().startswith(("at ", "  File ")),
+        }
+
     return {
         "stderr_line_count": len(messages),
         "qt_offscreen_warning_count": benign,
         "unknown_stderr_line_count": len(unknown),
         "unknown_stderr_categories": groups,
+        "unknown_stderr_signatures": [diagnostic_signature(line) for line in unknown[:8]],
+        "unknown_stderr_signatures_truncated": len(unknown) > 8,
     }
 
 
