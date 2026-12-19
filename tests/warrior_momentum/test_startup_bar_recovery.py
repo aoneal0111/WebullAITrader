@@ -2397,3 +2397,29 @@ def test_isolated_gui_shell_supplies_no_order_execution_dependencies():
     assert "order_command_factory=None," in source
     assert "if window.orders._trading_service is not None:" in source
     assert "if window.orders._order_command_factory is not None:" in source
+
+
+def test_full_composition_isolation_child_requires_disposable_root(tmp_path):
+    from tools.atlas_pr161_isolated_desktop_composition import worker
+    with pytest.raises(ValueError, match="ISOLATED_ROOT_REQUIRED"):
+        worker(tmp_path)
+
+
+def test_full_composition_integration_uses_reject_only_and_no_paper_gateway():
+    from pathlib import Path
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "tools" / "atlas_pr161_isolated_desktop_composition.py"
+    ).read_text(encoding="utf-8")
+    assert "placement_runtime=placement" in source
+    assert "cancellation_runtime=cancellation" in source
+    assert "driver_factory=driver" in source
+    assert "if composition.paper_trading_commands is not None:" in source
+    assert "if composition.autonomous_paper_bridge is not None:" in source
+    assert "trading_service=None," in source
+    assert "order_command_factory=None," in source
+    assert "with deny_python_network():" in source
+    assert "load_configuration(env=settings)" in source
+    assert "create_desktop_composition(" in source
+    assert "from app.gui.app import" not in source
+    assert "load_dotenv(" not in source
