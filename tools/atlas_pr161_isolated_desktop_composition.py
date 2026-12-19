@@ -151,6 +151,30 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
         "This plugin does not support raise()",
         "This plugin does not support grabbing the keyboard",
     )
+    # These two messages are emitted together by the PySide6 Qt offscreen
+    # platform when a wheel does not bundle the legacy Qt font directory.
+    # Only the exact known explanatory text and a constrained missing-font
+    # directory warning are recognized. No arbitrary font warning is exempt.
+    qt_no_bundled_fonts = (
+        "Note that Qt no longer ships fonts. Deploy some "
+        "(from https://dejavu-fonts.github.io/) or switch to fontconfig."
+    )
+    def known_missing_qt_font_directory(line: str) -> bool:
+        prefix = "QFontDatabase: Cannot find font directory "
+        if not line.startswith(prefix) or len(line) > 512:
+            return False
+        directory = line[len(prefix):].rstrip(".")
+        normalized = directory.replace("\\\\", "/").lower()
+        return (
+            normalized.endswith("/fonts")
+            and ("pyside6/" in normalized or "/qt/" in normalized)
+            and not any(char in directory for char in ("\\n", "\\r", "\\x00"))
+        )
+
+    known_font_warnings = [
+        line for line in messages
+        if line == qt_no_bundled_fonts or known_missing_qt_font_directory(line)
+    ]
     benign = sum(line in expected for line in messages)
     # Fixed, coarse taxonomy: do not echo source strings, path fragments,
     # secret-bearing values, prefixes of arbitrary lines, or hashes.
@@ -170,7 +194,12 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
         if line.startswith("WARNING:") or line.startswith("ERROR:"):
             return "APPLICATION_LOG_DIAGNOSTIC"
         return "UNCLASSIFIED"
-    unknown = [line for line in messages if line not in expected]
+    unknown = [
+        line for line in messages
+        if line not in expected
+        and line != qt_no_bundled_fonts
+        and not known_missing_qt_font_directory(line)
+    ]
     groups: dict[str, int] = {}
     for line in unknown:
         label = shape(line)
@@ -213,6 +242,7 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
     return {
         "stderr_line_count": len(messages),
         "qt_offscreen_warning_count": benign,
+        "known_qt_font_warning_count": len(known_font_warnings),
         "unknown_stderr_line_count": len(unknown),
         "unknown_stderr_categories": groups,
         "unknown_stderr_signatures": [diagnostic_signature(line) for line in unknown[:8]],
