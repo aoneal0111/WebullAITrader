@@ -2672,3 +2672,22 @@ def test_qt_font_phrase_mismatch_reports_only_bounded_edit_structure():
     assert all(k in {"insert", "delete", "replace"} for k in diff["change_operations"])
     assert "Deploy" not in str(result)
     assert "dejavu-fonts.github.io" not in str(result)
+
+
+def test_qt_font_explanation_accepts_only_known_for_example_variant():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+    expected = (
+        "Note that Qt no longer ships fonts. Deploy some "
+        "(from https://dejavu-fonts.github.io/, for example) "
+        "or switch to fontconfig."
+    )
+    result = classify_child_stderr(expected + "\n")
+    assert result["known_qt_font_explanation_count"] == 1
+    assert result["unknown_stderr_line_count"] == 0
+    for injected in (" extra", " SECRET_TOKEN", " or connect to broker"):
+        unexpected = classify_child_stderr(expected.replace("for example", "for example" + injected) + "\n")
+        assert unexpected["known_qt_font_explanation_count"] == 0
+        assert unexpected["unknown_stderr_line_count"] == 1
+        assert injected.strip() not in str(unexpected)
