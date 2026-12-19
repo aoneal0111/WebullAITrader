@@ -217,6 +217,51 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
         label = shape(line)
         groups[label] = groups.get(label, 0) + 1
 
+    def qt_font_phrase_mismatch(line: str) -> dict[str, object]:
+        """Compare structure to known warning without exposing unknown text.
+
+        No raw offsets, substrings, hashes, identifiers or arbitrary lengths.
+        The comparison never changes whether stderr blocks the release gate.
+        """
+        from difflib import SequenceMatcher
+        target = qt_no_bundled_fonts
+        # Never calculate a detailed match profile for unrelated output.
+        if not (
+            line.startswith("Note that Qt no longer ships fonts")
+            and line.endswith("fontconfig.")
+            and "dejavu-fonts.github.io" in line
+            and 90 <= len(line) <= 150
+        ):
+            return {}
+        operations = SequenceMatcher(None, target, line, autojunk=False).get_opcodes()
+        change_types = {"replace": 0, "insert": 0, "delete": 0}
+        changed_chars = 0
+        regions: set[str] = set()
+        for operation, start, end, actual_start, actual_end in operations:
+            if operation == "equal":
+                continue
+            change_types[operation] += 1
+            changed_chars += max(end - start, actual_end - actual_start)
+            regions.add(
+                "START" if start < 35 else
+                "URL_SECTION" if start < 92 else "END"
+            )
+        return {
+            "matches_expected_exactly": line == target,
+            "relative_length": (
+                "SAME" if len(line) == len(target) else
+                "LONGER" if len(line) > len(target) else "SHORTER"
+            ),
+            "change_operations": change_types,
+            "changed_characters_band": (
+                "NONE" if not changed_chars else
+                "ONE" if changed_chars == 1 else
+                "TWO_TO_FOUR" if changed_chars <= 4 else
+                "FIVE_PLUS"
+            ),
+            "change_regions": sorted(regions),
+        }
+
     def diagnostic_signature(line: str) -> dict[str, object]:
         # Fixed-width structural clues only. Never include raw text, fragments,
         # hashes, exact lengths, identifiers or arbitrary exception details.
@@ -251,6 +296,7 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
             "multiline_fragment": line.lstrip().startswith(("at ", "  File ")),
             # Boolean-only probes of the expected Qt explanatory warning.
             # Never return a substring, a hash, a path or the actual message.
+            "qt_font_mismatch": qt_font_phrase_mismatch(line),
             "qt_font_explanation_clues": {
                 "starts_note_that": line.startswith("Note that "),
                 "contains_no_longer_ships_fonts": "Qt no longer ships fonts" in line,
