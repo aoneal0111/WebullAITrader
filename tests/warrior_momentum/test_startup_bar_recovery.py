@@ -2816,7 +2816,7 @@ def test_paper_protection_reconciliation_without_campaign_never_dispatches():
     commands.create_placement_request.assert_not_called()
 
 
-def _synthetic_active_paper_protection_fixture(*, duplicate=False, stop_quantity=100):
+def _synthetic_active_paper_protection_fixture(*, duplicate=False, stop_quantity=100, missing_stop=False, missing_structural_stop=False):
     """In-memory lifecycle; no database, gateway, or market data."""
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -2830,7 +2830,7 @@ def _synthetic_active_paper_protection_fixture(*, duplicate=False, stop_quantity
         symbol="SYNTH", filled_quantity=Decimal("100"),
         request=SimpleNamespace(
             side=OrderSide.BUY, strategy_lifecycle_id=identity,
-            structural_stop_price=Decimal("9"), metadata={},
+            structural_stop_price=(None if missing_structural_stop else Decimal("9")), metadata={},
         ),
     )
     def stop_order(name, quantity, minute):
@@ -2849,7 +2849,8 @@ def _synthetic_active_paper_protection_fixture(*, duplicate=False, stop_quantity
         )
 
     stop1 = stop_order("stop-1", stop_quantity, 1)
-    stops = (stop1, stop_order("stop-2", stop_quantity, 2)) if duplicate else (stop1,)
+    stops = (() if missing_stop else
+             (stop1, stop_order("stop-2", stop_quantity, 2)) if duplicate else (stop1,))
     book = SimpleNamespace(
         history=lambda: (entry, *stops),
         open_orders_for_symbol=lambda _symbol: stops,
@@ -2892,3 +2893,34 @@ def test_active_paper_stop_quantity_mismatch_rejected_amend_does_not_cancel():
     trading.cancel_order.assert_not_called()
     trading.place_order.assert_not_called()
     commands.create_placement_request.assert_not_called()
+
+
+def test_active_paper_matching_stop_reconciles_without_order_mutation():
+    bridge, trading, commands, amender, stops = (
+        _synthetic_active_paper_protection_fixture(stop_quantity=100)
+    )
+    assert bridge.reconcile_protection() == ("SYNTH",)
+    assert "SYNTH" not in bridge._management_incomplete
+    assert len(stops) == 1
+    trading.cancel_order.assert_not_called()
+    trading.place_order.assert_not_called()
+    commands.create_cancellation_request.assert_not_called()
+    commands.create_placement_request.assert_not_called()
+    amender.assert_not_called()
+
+
+def test_active_paper_missing_stop_and_missing_geometry_stays_incomplete():
+    bridge, trading, commands, amender, stops = (
+        _synthetic_active_paper_protection_fixture(
+            missing_stop=True, missing_structural_stop=True,
+        )
+    )
+    assert stops == ()
+    assert bridge.reconcile_protection() == ()
+    assert "SYNTH" in bridge._management_incomplete
+    assert "SYNTH" in bridge._active_by_symbol
+    trading.cancel_order.assert_not_called()
+    trading.place_order.assert_not_called()
+    commands.create_cancellation_request.assert_not_called()
+    commands.create_placement_request.assert_not_called()
+    amender.assert_not_called()
