@@ -962,7 +962,9 @@ class WarriorDesktopSidecar:
                 self._request_report_refresh(
                     now.astimezone(EASTERN).date(), persist=True
                 )
-                if not report_worker.close(timeout_seconds=5.0):
+                if not report_worker.close(
+                    timeout_seconds=5.0, final_drain_seconds=5.0,
+                ):
                     # The worker may still persist the final report. Keep its
                     # writer/service ownership until a subsequent Stop drains
                     # it; do not advertise a clean stop or allow a new session.
