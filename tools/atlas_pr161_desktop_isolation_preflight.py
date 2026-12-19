@@ -61,7 +61,7 @@ def audit_source_boundaries(repo_root: Path) -> dict:
         "startup_risks": [
             "GUI_LOADS_DOTENV",
             "PAPER_GATEWAY_AND_ORDER_HISTORY",
-            "WARrior_CAPTURE_DATABASE",
+            "WARRIOR_CAPTURE_DATABASE",
             "CRYPTO_PAPER_DATABASE",
             "BROKER_CAPABLE_RUNTIME",
             "SYMBOL_INTELLIGENCE_STARTUP",
