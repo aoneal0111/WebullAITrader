@@ -2820,7 +2820,7 @@ def _synthetic_active_paper_protection_fixture(*, duplicate=False, stop_quantity
     """In-memory lifecycle; no database, gateway, or market data."""
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from app.orders.models import OrderSide, OrderType
+    from app.paper_trading.order_models import OrderSide, OrderType
     from app.strategies.warrior_momentum.autonomous_paper import (
         AutonomousPaperExecutionBridge,
     )
