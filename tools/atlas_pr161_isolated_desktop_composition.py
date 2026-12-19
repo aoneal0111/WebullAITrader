@@ -249,6 +249,18 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
             "length_band": length_band,
             "markers": present_markers,
             "multiline_fragment": line.lstrip().startswith(("at ", "  File ")),
+            # Boolean-only probes of the expected Qt explanatory warning.
+            # Never return a substring, a hash, a path or the actual message.
+            "qt_font_explanation_clues": {
+                "starts_note_that": line.startswith("Note that "),
+                "contains_no_longer_ships_fonts": "Qt no longer ships fonts" in line,
+                "contains_deploy_some": "Deploy some" in line,
+                "contains_dejavu_domain": "dejavu-fonts.github.io" in line,
+                "contains_switch_to_fontconfig": "switch to fontconfig" in line,
+                "ends_fontconfig_period": line.endswith("fontconfig."),
+                "contains_qfont_database": "QFontDatabase" in line,
+            } if shape(line) == "UNCLASSIFIED" and
+                 ("fontconfig" in line or "QFont" in line) else {},
         }
 
     return {
