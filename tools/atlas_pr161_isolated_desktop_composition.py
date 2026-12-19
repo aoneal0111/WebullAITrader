@@ -164,7 +164,7 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
         if not line.startswith(prefix) or len(line) > 512:
             return False
         directory = line[len(prefix):].rstrip(".")
-        normalized = directory.replace("\\\\", "/").lower()
+        normalized = directory.replace("\\", "/").lower()
         return (
             normalized.endswith("/fonts")
             and ("pyside6/" in normalized or "/qt/" in normalized)
