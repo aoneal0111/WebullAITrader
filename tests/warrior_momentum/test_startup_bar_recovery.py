@@ -2517,6 +2517,8 @@ def test_isolated_composition_stderr_classifier_accepts_known_qt_warnings():
         "qt_offscreen_warning_count": 2,
         "unknown_stderr_line_count": 0,
         "unknown_stderr_categories": {},
+        "unknown_stderr_signatures": [],
+        "unknown_stderr_signatures_truncated": False,
     }
 
 
@@ -2552,3 +2554,24 @@ def test_isolated_composition_stderr_shape_reports_only_allowlisted_categories()
     assert "NEVER_EMIT" not in str(result)
     assert "private" not in str(result)
     assert "secret" not in str(result)
+
+
+def test_isolated_composition_stderr_signatures_are_bounded_and_secret_free():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+
+    output = classify_child_stderr(
+        "QFont::setFamily: SECRET_VALUE\\\\example-identifier\n"
+        + "some-unrecognized-sensitive-info x" * 50 + "\n"
+    )
+    assert output["unknown_stderr_line_count"] == 2
+    signatures = output["unknown_stderr_signatures"]
+    assert signatures[0]["category"] == "QT_FONT_DIAGNOSTIC"
+    assert signatures[1]["category"] == "UNCLASSIFIED"
+    assert all(sig["length_band"] in {
+        "UNDER_32", "32_TO_95", "96_TO_255", "256_PLUS"
+    } for sig in signatures)
+    assert "SECRET_VALUE" not in str(output)
+    assert "example-identifier" not in str(output)
+    assert "unrecognized-sensitive-info" not in str(output)
