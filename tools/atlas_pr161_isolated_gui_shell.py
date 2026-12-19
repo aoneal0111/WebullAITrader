@@ -49,6 +49,7 @@ def child(root: Path) -> int:
     if not root.is_dir() or not root.name.startswith("atlas-pr161-qt-shell-"):
         raise ValueError("DISPOSABLE_QT_ROOT_REQUIRED")
     os.chdir(root)
+    print("GUI_SHELL_STAGE=ROOT_VALIDATED", flush=True)
     from tools.atlas_pr161_offline_network_guard import deny_python_network
 
     with deny_python_network():
@@ -63,16 +64,21 @@ def child(root: Path) -> int:
             reject_only_dependencies,
         )
 
+        print("GUI_SHELL_STAGE=IMPORTS_COMPLETE", flush=True)
         application = QApplication.instance() or QApplication(["atlas-pr161-gui-shell"])
+        print("GUI_SHELL_STAGE=QAPPLICATION_CREATED", flush=True)
         application.setQuitOnLastWindowClosed(True)
         bus = OperationsBus()
         state_store = ApplicationStateStore(bus)
+        print("GUI_SHELL_STAGE=STATE_CREATED", flush=True)
         driver, placement, cancellation = reject_only_dependencies()
         runtime = create_desktop_runtime_service(
             bus, driver_factory=driver, runtime_mode=RuntimeMode.PAPER,
         )
         trading = TradingService(placement, cancellation)
+        print("GUI_SHELL_STAGE=REJECT_ONLY_RUNTIME_CREATED", flush=True)
         settings = QSettings(str(root / "qt-settings.ini"), QSettings.Format.IniFormat)
+        print("GUI_SHELL_STAGE=QT_SETTINGS_CREATED", flush=True)
         window = MainWindow(
             bus, state_store, runtime,
             trading_service=trading,
@@ -80,7 +86,9 @@ def child(root: Path) -> int:
             warrior_forward_sidecar=None,
             asset_modules=None,
         )
+        print("GUI_SHELL_STAGE=MAIN_WINDOW_CONSTRUCTED", flush=True)
         window.show()
+        print("GUI_SHELL_STAGE=MAIN_WINDOW_SHOWN", flush=True)
         state = {"gui_event_processed": False, "gui_closed": False}
         def check_and_close():
             state["gui_event_processed"] = bool(window.isVisible())
@@ -90,6 +98,7 @@ def child(root: Path) -> int:
         QTimer.singleShot(150, check_and_close)
         QTimer.singleShot(5000, application.quit)
         result = application.exec()
+        print("GUI_SHELL_STAGE=QT_EVENT_LOOP_FINISHED", flush=True)
         closed = bool(state["gui_closed"])
         assert runtime.close(timeout_seconds=1.0)
         print("GUI_SHELL_QT_EVENT_PROCESSED=" + str(state["gui_event_processed"]), flush=True)
@@ -163,6 +172,9 @@ def run_parent(deadline_seconds: int, rss_limit_mib: int) -> dict:
             "worker_exit": child_process.returncode,
             "worker_stderr_present": bool(stderr),
             "worker_error_class": field("GUI_SHELL_ERROR_CLASS"),
+            "worker_error_origin": field("GUI_SHELL_ERROR_ORIGIN"),
+            "last_child_stage": next((line.partition("=")[2] for line in reversed(lines)
+                                if line.startswith("GUI_SHELL_STAGE=")), None),
             "rss_mib_peak": round(max_rss / 1048576, 2),
             "memory_observed": observed,
             "failure_reason": stop_reason,
@@ -197,6 +209,16 @@ def main() -> int:
             return child(args.child_root)
         except BaseException as error:
             print("GUI_SHELL_ERROR_CLASS=" + type(error).__name__, flush=True)
+            from traceback import extract_tb
+            frames = extract_tb(error.__traceback__)
+            allowed = {"main_window.py", "runtime_service.py", "state_store.py",
+                       "isolated_gui_shell.py", "asset_navigation.py",
+                       "dashboard.py", "qt_state_bridge.py", "theme.py"}
+            origin = next((frame for frame in reversed(frames)
+                           if Path(frame.filename).name in allowed), None)
+            if origin is not None:
+                print("GUI_SHELL_ERROR_ORIGIN=" + Path(origin.filename).name
+                      + ":" + str(origin.lineno), flush=True)
             return 1
     try:
         outcome = run_parent(args.watchdog_seconds, args.rss_limit_mib)
