@@ -2516,6 +2516,7 @@ def test_isolated_composition_stderr_classifier_accepts_known_qt_warnings():
         "stderr_line_count": 2,
         "qt_offscreen_warning_count": 2,
         "unknown_stderr_line_count": 0,
+        "unknown_stderr_categories": {},
     }
 
 
@@ -2527,3 +2528,27 @@ def test_isolated_composition_stderr_classifier_does_not_leak_unknown_text():
     assert output["unknown_stderr_line_count"] == 1
     assert "private" not in str(output)
     assert "unsafe" not in str(output)
+
+
+def test_isolated_composition_stderr_shape_reports_only_allowlisted_categories():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+
+    source = (
+        "This plugin does not support aNewCapability()\n"
+        "qt.qpa.plugin: secret=NEVER_EMIT\n"
+        "QObject:: unknown-private-object-id\n"
+        "a/private/path/another-secret\n"
+    )
+    result = classify_child_stderr(source)
+    assert result["unknown_stderr_line_count"] == 4
+    assert result["unknown_stderr_categories"] == {
+        "QT_PLUGIN_UNRECOGNIZED_CAPABILITY": 1,
+        "QT_PLATFORM_DIAGNOSTIC": 1,
+        "QT_OBJECT_LIFECYCLE_DIAGNOSTIC": 1,
+        "UNCLASSIFIED": 1,
+    }
+    assert "NEVER_EMIT" not in str(result)
+    assert "private" not in str(result)
+    assert "secret" not in str(result)
