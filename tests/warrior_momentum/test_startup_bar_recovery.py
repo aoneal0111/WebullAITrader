@@ -2265,3 +2265,36 @@ def test_desktop_isolated_configuration_refuses_operational_paths_and_live(tmp_p
     assert 'CREDENTIAL_PRESENT' in result['failures']
     assert 'never-print-this' not in str(result)
     assert result['safe_to_launch_full_gui'] is False
+
+
+def test_offline_network_guard_blocks_socket_connect_and_dns_without_network():
+    import socket
+    from tools.atlas_pr161_offline_network_guard import (
+        OfflineNetworkDenied, deny_python_network,
+    )
+
+    original_connect = socket.socket.connect
+    original_dns = socket.getaddrinfo
+    with deny_python_network():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+            with pytest.raises(OfflineNetworkDenied, match="PR161_OFFLINE_NETWORK_DENIED"):
+                conn.connect(("127.0.0.1", 1))
+        with pytest.raises(OfflineNetworkDenied, match="PR161_OFFLINE_NETWORK_DENIED"):
+            socket.getaddrinfo("example.invalid", 443)
+        with pytest.raises(OfflineNetworkDenied, match="PR161_OFFLINE_NETWORK_DENIED"):
+            socket.create_connection(("127.0.0.1", 1))
+    assert socket.socket.connect is original_connect
+    assert socket.getaddrinfo is original_dns
+
+
+def test_offline_network_guard_restores_after_error():
+    import socket
+    from tools.atlas_pr161_offline_network_guard import (
+        deny_python_network,
+    )
+
+    original_connect = socket.socket.connect
+    with pytest.raises(RuntimeError, match="fixture"):
+        with deny_python_network():
+            raise RuntimeError("fixture")
+    assert socket.socket.connect is original_connect
