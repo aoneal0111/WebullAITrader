@@ -2465,3 +2465,40 @@ def test_desktop_memory_observability_accepts_missing_paper_order_book():
     assert captured["paper_order_book"]() == {}
     create_desktop_memory_observability(**base, paper_order_book=owner)
     assert captured["paper_order_book"]() == {"count": 3}
+
+
+def test_composition_qt_cleanup_skips_deleted_window_without_wrapper_access():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        close_qt_window_if_valid,
+    )
+
+    class DeletedWrapper:
+        def isVisible(self):
+            raise AssertionError("DELETED_QT_WRAPPER_WAS_ACCESSED")
+        def close(self):
+            raise AssertionError("DELETED_QT_WRAPPER_WAS_CLOSED")
+
+    close_qt_window_if_valid(DeletedWrapper(), lambda window: False)
+    close_qt_window_if_valid(None, lambda window: False)
+
+
+def test_composition_qt_cleanup_closes_only_live_visible_windows():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        close_qt_window_if_valid,
+    )
+
+    class Window:
+        def __init__(self, visible):
+            self.visible = visible
+            self.closed = False
+        def isVisible(self):
+            return self.visible
+        def close(self):
+            self.closed = True
+
+    visible = Window(True)
+    hidden = Window(False)
+    close_qt_window_if_valid(visible, lambda window: True)
+    close_qt_window_if_valid(hidden, lambda window: True)
+    assert visible.closed
+    assert not hidden.closed
