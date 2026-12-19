@@ -2736,3 +2736,21 @@ def test_operational_readiness_preflight_fails_closed_for_missing_sources(tmp_pa
     assert len(result["missing_boundary_ids"]) == 12
     assert result["safe_to_start_operational_atlas"] is False
     assert result["safe_to_merge_pr"] is False
+
+
+def test_pr161_readiness_reports_paper_startup_order_mutation_risk():
+    from pathlib import Path
+    from tools.atlas_pr161_operational_readiness_preflight import inspect
+
+    result = inspect(Path(__file__).resolve().parents[2])
+    assert result["potential_startup_order_mutations"] == [
+        "correlated_exit_cancellation",
+        "startup_protection_reconciliation",
+        "startup_quarantine_invocation",
+        "working_buy_quarantine_cancellation",
+    ]
+    assert result["startup_order_mutation_gate"] == (
+        "NOT_SAFE_TO_EXERCISE_WITH_REAL_ACCOUNT"
+    )
+    assert result["safe_to_start_operational_atlas"] is False
+    assert result["paper_entries_authorized"] is False
