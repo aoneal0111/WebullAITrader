@@ -43,6 +43,7 @@ def worker(root: Path) -> int:
     with deny_python_network():
         from PySide6.QtCore import QSettings, QTimer
         from PySide6.QtWidgets import QApplication
+        from shiboken6 import isValid as qt_object_is_valid
         from app.configuration.loader import load_configuration
         from app.composition.desktop_runtime_config import DesktopRuntimeConfiguration
         from app.composition.runtime_mode import RuntimeMode
@@ -116,12 +117,19 @@ def worker(root: Path) -> int:
             if driver.attempts or placement.attempts or cancellation.attempts:
                 raise RuntimeError("DISPATCH_ATTEMPTED")
         finally:
-            if window is not None and window.isVisible():
-                window.close()
-            if composition is not None:
-                if not composition.close(timeout_seconds=5.0):
-                    raise RuntimeError("COMPOSITION_CLOSE_INCOMPLETE")
-            desktop_module.load_configuration = original_load
+            try:
+                # MainWindow sets WA_DeleteOnClose: after close(), its Python
+                # wrapper may remain even though the Qt C++ instance is gone.
+                # A stale-wrapper isVisible() call raises RuntimeError and
+                # previously masked the actual composition shutdown outcome.
+                if window is not None and qt_object_is_valid(window):
+                    if window.isVisible():
+                        window.close()
+                if composition is not None:
+                    if not composition.close(timeout_seconds=5.0):
+                        raise RuntimeError("COMPOSITION_CLOSE_INCOMPLETE")
+            finally:
+                desktop_module.load_configuration = original_load
         print("COMPOSITION_STAGE=CLOSED", flush=True)
     return 0
 
