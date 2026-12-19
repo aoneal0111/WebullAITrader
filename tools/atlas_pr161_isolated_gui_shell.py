@@ -81,11 +81,20 @@ def child(root: Path) -> int:
         print("GUI_SHELL_STAGE=QT_SETTINGS_CREATED", flush=True)
         window = MainWindow(
             bus, state_store, runtime,
-            trading_service=trading,
+            # OrdersPage requires both trading service and command factory,
+            # or neither. Pass neither for a visibly disabled order entry.
+            # The reject-only TradingService remains available to test its
+            # boundary but is not exposed to interactive Qt widgets.
+            trading_service=None,
+            order_command_factory=None,
             settings=settings,
             warrior_forward_sidecar=None,
             asset_modules=None,
         )
+        if window.orders._trading_service is not None:
+            raise RuntimeError("ORDER_PAGE_NOT_DISABLED")
+        if window.orders._order_command_factory is not None:
+            raise RuntimeError("ORDER_FACTORY_NOT_DISABLED")
         print("GUI_SHELL_STAGE=MAIN_WINDOW_CONSTRUCTED", flush=True)
         window.show()
         print("GUI_SHELL_STAGE=MAIN_WINDOW_SHOWN", flush=True)
