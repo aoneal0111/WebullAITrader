@@ -2382,3 +2382,18 @@ def test_isolated_gui_shell_source_never_invokes_desktop_composition():
     assert "from app.composition.desktop import" not in source
     assert "load_dotenv(" not in source
     assert "create_desktop_composition(" not in source
+
+
+def test_isolated_gui_shell_supplies_no_order_execution_dependencies():
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "tools" / "atlas_pr161_isolated_gui_shell.py"
+    ).read_text(encoding="utf-8")
+    # OrdersPage refuses partially supplied dependencies. The shell deliberately
+    # provides neither, which renders its order-entry controls disabled.
+    assert "trading_service=None," in source
+    assert "order_command_factory=None," in source
+    assert "if window.orders._trading_service is not None:" in source
+    assert "if window.orders._order_command_factory is not None:" in source
