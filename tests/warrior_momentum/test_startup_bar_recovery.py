@@ -2651,3 +2651,24 @@ def test_unknown_qt_font_explanation_clues_are_booleans_only():
     assert clues["ends_fontconfig_period"] is False
     assert all(type(value) is bool for value in clues.values())
     assert "PRIVATE_IDENTIFIER" not in str(result)
+
+
+def test_qt_font_phrase_mismatch_reports_only_bounded_edit_structure():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+    message = (
+        "Note that Qt no longer ships fonts. Deploy some "
+        "(from https://dejavu-fonts.github.io/) or switch to fontconfig."
+    )
+    altered = message.replace("Deploy some", "Deploy  some")
+    result = classify_child_stderr(altered + "\n")
+    assert result["unknown_stderr_line_count"] == 1
+    diff = result["unknown_stderr_signatures"][0]["qt_font_mismatch"]
+    assert diff["matches_expected_exactly"] is False
+    assert diff["relative_length"] == "LONGER"
+    assert diff["changed_characters_band"] == "ONE"
+    assert diff["change_operations"]["insert"] == 1
+    assert all(k in {"insert", "delete", "replace"} for k in diff["change_operations"])
+    assert "Deploy" not in str(result)
+    assert "dejavu-fonts.github.io" not in str(result)
