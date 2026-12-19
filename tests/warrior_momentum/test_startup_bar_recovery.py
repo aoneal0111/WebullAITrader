@@ -2230,3 +2230,38 @@ def test_desktop_isolation_preflight_fails_closed_when_source_missing(tmp_path):
     assert outcome['safe_to_launch_operational_gui'] is False
     assert outcome['atlas_started'] is False
     assert len(outcome['unknown_boundaries']) > 0
+
+
+def test_desktop_isolated_configuration_redirects_paths_and_disables_entries(tmp_path):
+    from tools.atlas_pr161_desktop_isolated_config import (
+        isolated_config, validate_isolation, SQLITE_PATH_KEYS, DISABLED_FLAGS,
+    )
+    env = isolated_config(tmp_path)
+    result = validate_isolation(env, tmp_path)
+    assert result['config_valid']
+    assert result['all_entries_disabled']
+    assert result['safe_to_launch_full_gui'] is False
+    assert result['broker_credentials_present'] is False
+    assert result['database_opened'] is False
+    assert result['atlas_started'] is False
+    assert len(SQLITE_PATH_KEYS) >= 7
+    assert all(env[name] == 'false' for name in DISABLED_FLAGS)
+
+
+def test_desktop_isolated_configuration_refuses_operational_paths_and_live(tmp_path):
+    from tools.atlas_pr161_desktop_isolated_config import (
+        isolated_config, validate_isolation,
+    )
+    config = isolated_config(tmp_path)
+    config['WARRIOR_FORWARD_CAPTURE_PATH'] = str(
+        tmp_path.parent / 'production' / 'forward_capture.sqlite3'
+    )
+    config['LIVE_TRADING_ENABLED'] = 'true'
+    config['WEBULL_TRADING_API_KEY'] = 'never-print-this'
+    result = validate_isolation(config, tmp_path)
+    assert result['config_valid'] is False
+    assert 'PATH_NOT_ISOLATED_WARRIOR_FORWARD_CAPTURE_PATH' in result['failures']
+    assert 'UNSAFE_FLAG_LIVE_TRADING_ENABLED' in result['failures']
+    assert 'CREDENTIAL_PRESENT' in result['failures']
+    assert 'never-print-this' not in str(result)
+    assert result['safe_to_launch_full_gui'] is False
