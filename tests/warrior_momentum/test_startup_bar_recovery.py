@@ -2628,3 +2628,26 @@ def test_qt_font_explanation_requires_full_known_message():
     bad = classify_child_stderr(good + " extra warning\n")
     assert bad["known_qt_font_explanation_count"] == 0
     assert bad["unknown_stderr_line_count"] == 1
+
+
+def test_unknown_qt_font_explanation_clues_are_booleans_only():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+    message = (
+        "Please note that Qt no longer ships fonts. Deploy some "
+        "(from https://dejavu-fonts.github.io/) or switch to fontconfig. "
+        "PRIVATE_IDENTIFIER"
+    )
+    result = classify_child_stderr(message + "\n")
+    assert result["unknown_stderr_line_count"] == 1
+    assert result["known_qt_font_explanation_count"] == 0
+    clues = result["unknown_stderr_signatures"][0]["qt_font_explanation_clues"]
+    assert clues["starts_note_that"] is False
+    assert clues["contains_no_longer_ships_fonts"] is True
+    assert clues["contains_deploy_some"] is True
+    assert clues["contains_dejavu_domain"] is True
+    assert clues["contains_switch_to_fontconfig"] is True
+    assert clues["ends_fontconfig_period"] is False
+    assert all(type(value) is bool for value in clues.values())
+    assert "PRIVATE_IDENTIFIER" not in str(result)
