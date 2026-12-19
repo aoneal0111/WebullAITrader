@@ -2298,3 +2298,44 @@ def test_offline_network_guard_restores_after_error():
         with deny_python_network():
             raise RuntimeError("fixture")
     assert socket.socket.connect is original_connect
+
+
+def test_offline_desktop_reject_only_dependencies_block_trading_service():
+    from app.services.trading_service import TradingService
+    from tools.atlas_pr161_reject_only_desktop_dependencies import (
+        IsolatedDesktopDispatchDenied, reject_only_dependencies,
+    )
+
+    driver, placement, cancellation = reject_only_dependencies()
+    trading = TradingService(placement, cancellation)
+    with pytest.raises(IsolatedDesktopDispatchDenied, match="ORDER_PLACEMENT_DENIED"):
+        trading.place_order(object())
+    with pytest.raises(IsolatedDesktopDispatchDenied, match="ORDER_CANCELLATION_DENIED"):
+        trading.cancel_order(object())
+    with pytest.raises(IsolatedDesktopDispatchDenied, match="BROKER_RUNTIME_DENIED"):
+        driver()
+    assert placement.attempts == 1
+    assert cancellation.attempts == 1
+    assert driver.attempts == 1
+
+
+def test_offline_reject_only_driver_is_used_by_injected_desktop_runtime():
+    from app.composition.desktop_runtime import create_desktop_runtime_service
+    from app.composition.runtime_mode import RuntimeMode
+    from app.operations_core import OperationsBus
+    from tools.atlas_pr161_reject_only_desktop_dependencies import (
+        IsolatedDesktopDispatchDenied, RejectOnlyDriverFactory,
+    )
+
+    driver_factory = RejectOnlyDriverFactory()
+    runtime = create_desktop_runtime_service(
+        OperationsBus(), driver_factory=driver_factory,
+        runtime_mode=RuntimeMode.PAPER,
+    )
+    try:
+        with pytest.raises(IsolatedDesktopDispatchDenied, match="BROKER_RUNTIME_DENIED"):
+            runtime.start()
+        assert not runtime.is_active
+        assert driver_factory.attempts == 1
+    finally:
+        runtime.close(timeout_seconds=1.0)
