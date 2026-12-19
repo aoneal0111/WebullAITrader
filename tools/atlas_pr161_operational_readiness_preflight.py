@@ -34,9 +34,18 @@ REQUIRED_SOURCE_MARKERS = (
     ("streamed_bar_recovery", "app/strategies/warrior_momentum/desktop_sidecar.py",
      "records_for_bar_recovery("),
 )
-PROHIBITED_AUTOMATION = (
-    "test_may_authorize_operational_trading",
-    "automatic_order_repair",
+# These are order-mutating operations invoked during *construction* of the
+# default PAPER desktop. Their existence requires a separate reject-only
+# behavioral gate; this preflight cannot prove whether they would execute.
+POTENTIAL_STARTUP_MUTATIONS = (
+    ("working_buy_quarantine_cancellation", "app/equity_overhaul/admission.py",
+     "self.service.cancel_order(request)"),
+    ("correlated_exit_cancellation", "app/strategies/warrior_momentum/autonomous_paper.py",
+     "self.trading_service.cancel_order("),
+    ("startup_quarantine_invocation", "app/composition/desktop.py",
+     "qualified_equity_service.quarantine_working_buys("),
+    ("startup_protection_reconciliation", "app/composition/desktop.py",
+     "autonomous_paper_bridge.reconcile_protection()"),
 )
 
 
@@ -55,10 +64,21 @@ def inspect(root: Path) -> dict[str, object]:
             continue
         if marker not in source:
             missing.append(name)
+    startup_mutation_evidence = []
+    for name, relative, marker in POTENTIAL_STARTUP_MUTATIONS:
+        candidate = root / relative
+        try:
+            present = marker in candidate.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            present = False
+        if present:
+            startup_mutation_evidence.append(name)
     return {
         "source_boundaries_present": not missing,
         "missing_boundary_ids": sorted(missing),
         "source_boundaries_checked": len(REQUIRED_SOURCE_MARKERS),
+        "potential_startup_order_mutations": sorted(startup_mutation_evidence),
+        "startup_order_mutation_gate": "NOT_SAFE_TO_EXERCISE_WITH_REAL_ACCOUNT",
         "isolation_integration_previous_result": "MUST_VERIFY_SEPARATELY",
         "real_paper_gateway_exercised": False,
         "production_capture_opened": False,
