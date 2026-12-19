@@ -2661,7 +2661,7 @@ def test_qt_font_phrase_mismatch_reports_only_bounded_edit_structure():
         "Note that Qt no longer ships fonts. Deploy some "
         "(from https://dejavu-fonts.github.io/) or switch to fontconfig."
     )
-    altered = message.replace("Deploy some", "Deploy  some")
+    altered = message.replace("Deploy some", "Deploy some!")
     result = classify_child_stderr(altered + "\n")
     assert result["unknown_stderr_line_count"] == 1
     diff = result["unknown_stderr_signatures"][0]["qt_font_mismatch"]
