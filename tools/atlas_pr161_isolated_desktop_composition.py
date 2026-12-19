@@ -178,7 +178,7 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
         import re
         return bool(re.fullmatch(
             r"Note that Qt no longer ships fonts\.\s+Deploy some\s+"
-            r"\(from\s+https?://dejavu-fonts\.github\.io/?(?:, for example)?\)"
+            r"\(from\s+https?://dejavu-fonts\.github\.io/?(?: for example|, for example)?\)"
             r"\s+or switch to fontconfig\.?",
             line,
         ))
