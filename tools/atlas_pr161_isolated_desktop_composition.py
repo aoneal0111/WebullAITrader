@@ -58,12 +58,15 @@ def worker(root: Path) -> int:
         original_load = desktop_module.load_configuration
         desktop_module.load_configuration = lambda: configuration
         print("COMPOSITION_STAGE=CONFIGURATION_LOADED", flush=True)
+        print("COMPOSITION_STAGE=QAPPLICATION_STARTING", flush=True)
         app = QApplication.instance() or QApplication(["atlas-pr161-isolated-full"])
         app.setQuitOnLastWindowClosed(True)
+        print("COMPOSITION_STAGE=QAPPLICATION_CREATED", flush=True)
         driver, placement, cancellation = reject_only_dependencies()
         composition = None
         window = None
         try:
+            print("COMPOSITION_STAGE=COMPOSITION_STARTING", flush=True)
             composition = desktop_module.create_desktop_composition(
                 driver_factory=driver,
                 configuration=DesktopRuntimeConfiguration(runtime_mode=RuntimeMode.PAPER),
@@ -183,6 +186,8 @@ def run_parent(watchdog_seconds: int, rss_limit_mib: int) -> dict:
             "worker_exit": child.returncode,
             "stderr_present": bool(stderr),
             "error_class": field("COMPOSITION_ERROR_CLASS"),
+            "error_origin": field("COMPOSITION_ERROR_ORIGIN"),
+            "error_attribute": field("COMPOSITION_ERROR_ATTRIBUTE"),
             "last_stage": last_stage,
             "memory_observed": observed,
             "peak_rss_mib": round(peak / 1048576, 2),
@@ -217,6 +222,21 @@ def main() -> int:
             return worker(args.child_root)
         except BaseException as error:
             print("COMPOSITION_ERROR_CLASS=" + type(error).__name__, flush=True)
+            from traceback import extract_tb
+            origin = next((frame for frame in reversed(extract_tb(error.__traceback__))
+                           if frame.filename.endswith(".py") and
+                           ("app" in Path(frame.filename).parts or
+                            "tools" in Path(frame.filename).parts)), None)
+            if origin is not None:
+                print("COMPOSITION_ERROR_ORIGIN=" + Path(origin.filename).name
+                      + ":" + str(origin.lineno), flush=True)
+            # Allowlist identifiers only; never emit a raw exception string.
+            if isinstance(error, AttributeError) and getattr(error, "name", None) in {
+                "load_configuration", "create_desktop_composition", "environment",
+                "value", "close", "enabled", "evaluator", "runtime_mode",
+                "paper_trading_commands", "trading_service", "symbol_intelligence",
+            }:
+                print("COMPOSITION_ERROR_ATTRIBUTE=" + error.name, flush=True)
             return 1
     try:
         result = run_parent(args.watchdog_seconds, args.rss_limit_mib)
