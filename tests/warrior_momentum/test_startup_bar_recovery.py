@@ -2814,3 +2814,81 @@ def test_paper_protection_reconciliation_without_campaign_never_dispatches():
     trading.place_order.assert_not_called()
     commands.create_cancellation_request.assert_not_called()
     commands.create_placement_request.assert_not_called()
+
+
+def _synthetic_active_paper_protection_fixture(*, duplicate=False, stop_quantity=100):
+    """In-memory lifecycle; no database, gateway, or market data."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.orders.models import OrderSide, OrderType
+    from app.strategies.warrior_momentum.autonomous_paper import (
+        AutonomousPaperExecutionBridge,
+    )
+
+    identity = "WARRIOR_MOMENTUM_V1|SYNTH|campaign"
+    entry = SimpleNamespace(
+        symbol="SYNTH", filled_quantity=Decimal("100"),
+        request=SimpleNamespace(
+            side=OrderSide.BUY, strategy_lifecycle_id=identity,
+            structural_stop_price=Decimal("9"), metadata={},
+        ),
+    )
+    def stop_order(name, quantity, minute):
+        return SimpleNamespace(
+            symbol="SYNTH", order_id=name,
+            filled_quantity=Decimal("0"),
+            remaining_quantity=Decimal(quantity),
+            updated_at=NOW + timedelta(minutes=minute),
+            request=SimpleNamespace(
+                side=OrderSide.SELL, order_type=OrderType.STOP,
+                strategy_lifecycle_id=identity,
+                client_order_id="client-" + name,
+                stop_price=Decimal("9"),
+                metadata={},
+            ),
+        )
+
+    stop1 = stop_order("stop-1", stop_quantity, 1)
+    stops = (stop1, stop_order("stop-2", stop_quantity, 2)) if duplicate else (stop1,)
+    book = SimpleNamespace(
+        history=lambda: (entry, *stops),
+        open_orders_for_symbol=lambda _symbol: stops,
+    )
+    trading = Mock()
+    trading.cancel_order.side_effect = RuntimeError("ISOLATED_CANCEL_DENIED")
+    command_factory = Mock()
+    command_factory.create_cancellation_request.return_value = object()
+    amend = Mock(side_effect=RuntimeError("ISOLATED_AMEND_DENIED"))
+    bridge = AutonomousPaperExecutionBridge(
+        trading, command_factory, mode="PAPER", enabled=False,
+        order_book=book, protection_amender=amend,
+    )
+    bridge._active_by_symbol["SYNTH"] = identity
+    return bridge, trading, command_factory, amend, stops
+
+
+def test_active_paper_duplicate_stops_rejected_cancel_keeps_position_unready():
+    bridge, trading, commands, amender, stops = (
+        _synthetic_active_paper_protection_fixture(duplicate=True)
+    )
+    assert bridge.reconcile_protection() == ()
+    assert "SYNTH" in bridge._management_incomplete
+    assert bridge._active_by_symbol["SYNTH"].endswith("|campaign")
+    assert len(stops) == 2
+    trading.cancel_order.assert_called_once()
+    trading.place_order.assert_not_called()
+    commands.create_placement_request.assert_not_called()
+    amender.assert_not_called()
+
+
+def test_active_paper_stop_quantity_mismatch_rejected_amend_does_not_cancel():
+    bridge, trading, commands, amender, stops = (
+        _synthetic_active_paper_protection_fixture(stop_quantity=25)
+    )
+    assert bridge.reconcile_protection() == ()
+    assert "SYNTH" in bridge._management_incomplete
+    assert stops[0].remaining_quantity == Decimal("25")
+    amender.assert_called_once_with("stop-1", 100, Decimal("9"))
+    trading.cancel_order.assert_not_called()
+    trading.place_order.assert_not_called()
+    commands.create_placement_request.assert_not_called()
