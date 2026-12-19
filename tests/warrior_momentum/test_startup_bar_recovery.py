@@ -2712,3 +2712,26 @@ def test_qt_font_source_exact_space_for_example_variant():
     assert with_extra["known_qt_font_explanation_count"] == 1
     assert with_extra["unknown_stderr_line_count"] == 1
     assert "unexpected-broker-warning" not in str(with_extra)
+
+
+def test_operational_readiness_preflight_is_never_start_authority(tmp_path):
+    from tools.atlas_pr161_operational_readiness_preflight import inspect
+    source_root = Path(__file__).resolve().parents[2]
+    result = inspect(source_root)
+    assert result["source_boundaries_present"]
+    assert result["source_boundaries_checked"] == 12
+    assert result["safe_to_start_operational_atlas"] is False
+    assert result["safe_to_merge_pr"] is False
+    assert result["paper_entries_authorized"] is False
+    assert result["real_paper_gateway_exercised"] is False
+    assert result["production_capture_opened"] is False
+    assert result["next_gate"] == "CONTROLLED_OFFLINE_PAPER_EXECUTION_AND_RECONCILIATION"
+
+
+def test_operational_readiness_preflight_fails_closed_for_missing_sources(tmp_path):
+    from tools.atlas_pr161_operational_readiness_preflight import inspect
+    result = inspect(tmp_path)
+    assert result["source_boundaries_present"] is False
+    assert len(result["missing_boundary_ids"]) == 12
+    assert result["safe_to_start_operational_atlas"] is False
+    assert result["safe_to_merge_pr"] is False
