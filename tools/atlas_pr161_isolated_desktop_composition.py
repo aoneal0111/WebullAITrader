@@ -26,6 +26,12 @@ MODULE = "tools.atlas_pr161_isolated_desktop_composition"
 ALLOWED_ROOT_PREFIX = "atlas-pr161-full-composition-"
 
 
+def close_qt_window_if_valid(window: object | None, is_valid) -> None:
+    """Do not access Qt wrappers already destroyed by WA_DeleteOnClose."""
+    if window is not None and is_valid(window) and window.isVisible():
+        window.close()
+
+
 def worker(root: Path) -> int:
     if not root.is_dir() or root.is_symlink() or not root.name.startswith(ALLOWED_ROOT_PREFIX):
         raise ValueError("ISOLATED_ROOT_REQUIRED")
@@ -122,9 +128,7 @@ def worker(root: Path) -> int:
                 # wrapper may remain even though the Qt C++ instance is gone.
                 # A stale-wrapper isVisible() call raises RuntimeError and
                 # previously masked the actual composition shutdown outcome.
-                if window is not None and qt_object_is_valid(window):
-                    if window.isVisible():
-                        window.close()
+                close_qt_window_if_valid(window, qt_object_is_valid)
                 if composition is not None:
                     if not composition.close(timeout_seconds=5.0):
                         raise RuntimeError("COMPOSITION_CLOSE_INCOMPLETE")
