@@ -138,6 +138,27 @@ def worker(root: Path) -> int:
     return 0
 
 
+def classify_child_stderr(stderr: str) -> dict[str, object]:
+    """Summarize stderr without copying paths, identifiers or exception text.
+
+    Qt offscreen plugins routinely emit benign capability warnings. Unknown
+    output remains visible as a *count*, never as arbitrary stderr content,
+    and prevents a clean release-gate PASS.
+    """
+    messages = [line.strip() for line in stderr.splitlines() if line.strip()]
+    expected = (
+        "This plugin does not support propagateSizeHints()",
+        "This plugin does not support raise()",
+        "This plugin does not support grabbing the keyboard",
+    )
+    benign = sum(any(line == item for item in expected) for line in messages)
+    return {
+        "stderr_line_count": len(messages),
+        "qt_offscreen_warning_count": benign,
+        "unknown_stderr_line_count": len(messages) - benign,
+    }
+
+
 def run_parent(watchdog_seconds: int, rss_limit_mib: int) -> dict:
     if not 15 <= watchdog_seconds <= 120 or not 256 <= rss_limit_mib <= 1024:
         raise ValueError("INVALID_LIMITS")
@@ -194,6 +215,7 @@ def run_parent(watchdog_seconds: int, rss_limit_mib: int) -> dict:
             return next((line[len(prefix):] for line in lines if line.startswith(prefix)), None)
         last_stage = next((line.partition("=")[2] for line in reversed(lines)
                            if line.startswith("COMPOSITION_STAGE=")), None)
+        result.update(classify_child_stderr(stderr))
         result.update({
             "worker_exit": child.returncode,
             "stderr_present": bool(stderr),
@@ -212,6 +234,7 @@ def run_parent(watchdog_seconds: int, rss_limit_mib: int) -> dict:
         })
         result["status"] = "PASS" if (
             failure is None and observed and child.returncode == 0
+            and result["unknown_stderr_line_count"] == 0
             and last_stage == "CLOSED"
             and result["qt_event_processed"] and result["window_closed"]
             and all(result[key] == "0" for key in (
