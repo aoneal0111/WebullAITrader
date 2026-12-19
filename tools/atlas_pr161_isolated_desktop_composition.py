@@ -171,9 +171,21 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
             and not any(char in directory for char in ("\\n", "\\r", "\\x00"))
         )
 
+    def known_qt_font_explanation(line: str) -> bool:
+        # Qt documentation has shipped minor whitespace/URL spelling
+        # variants. Match only the complete warning with this fixed wording;
+        # never exempt arbitrary fontconfig or other stderr diagnostics.
+        import re
+        return bool(re.fullmatch(
+            r"Note that Qt no longer ships fonts\\.\\s+Deploy some\\s+"
+            r"\\(from\\s+https?://dejavu-fonts\\.github\\.io/?\\)"
+            r"\\s+or switch to fontconfig\\.?",
+            line,
+        ))
+
     known_font_warnings = [
         line for line in messages
-        if line == qt_no_bundled_fonts or known_missing_qt_font_directory(line)
+        if known_qt_font_explanation(line) or known_missing_qt_font_directory(line)
     ]
     benign = sum(line in expected for line in messages)
     # Fixed, coarse taxonomy: do not echo source strings, path fragments,
@@ -197,7 +209,7 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
     unknown = [
         line for line in messages
         if line not in expected
-        and line != qt_no_bundled_fonts
+        and not known_qt_font_explanation(line)
         and not known_missing_qt_font_directory(line)
     ]
     groups: dict[str, int] = {}
@@ -243,6 +255,8 @@ def classify_child_stderr(stderr: str) -> dict[str, object]:
         "stderr_line_count": len(messages),
         "qt_offscreen_warning_count": benign,
         "known_qt_font_warning_count": len(known_font_warnings),
+        "known_qt_font_directory_count": sum(known_missing_qt_font_directory(line) for line in messages),
+        "known_qt_font_explanation_count": sum(known_qt_font_explanation(line) for line in messages),
         "unknown_stderr_line_count": len(unknown),
         "unknown_stderr_categories": groups,
         "unknown_stderr_signatures": [diagnostic_signature(line) for line in unknown[:8]],
