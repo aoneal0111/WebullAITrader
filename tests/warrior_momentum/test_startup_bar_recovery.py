@@ -2584,9 +2584,9 @@ def test_isolated_composition_accepts_only_exact_qt_missing_font_pair():
     )
     lines = (
         "QFontDatabase: Cannot find font directory "
-        "C:\\\\user\\\\.venv\\\\Lib\\\\site-packages\\\\PySide6\\\\Qt\\\\lib\\\\fonts.\\n"
+        "C:\\\\user\\\\.venv\\\\Lib\\\\site-packages\\\\PySide6\\\\Qt\\\\lib\\\\fonts.\n"
         "Note that Qt no longer ships fonts. Deploy some "
-        "(from https://dejavu-fonts.github.io/) or switch to fontconfig.\\n"
+        "(from https://dejavu-fonts.github.io/) or switch to fontconfig.\n"
     )
     result = classify_child_stderr(lines)
     assert result["known_qt_font_warning_count"] == 2
@@ -2600,9 +2600,9 @@ def test_isolated_composition_does_not_suppress_other_qt_font_errors():
         classify_child_stderr,
     )
     unexpected = (
-        "QFontDatabase: Cannot find font directory C:\\\\private\\\\tokens.\\n"
-        "Note that Qt no longer ships fonts. Deploy some UNKNOWN code.\\n"
-        "QFontDatabase: error in font loader.\\n"
+        "QFontDatabase: Cannot find font directory C:\\\\private\\\\tokens.\n"
+        "Note that Qt no longer ships fonts. Deploy some UNKNOWN code.\n"
+        "QFontDatabase: error in font loader.\n"
     )
     result = classify_child_stderr(unexpected)
     assert result["known_qt_font_warning_count"] == 0
