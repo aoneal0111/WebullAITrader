@@ -2754,3 +2754,63 @@ def test_pr161_readiness_reports_paper_startup_order_mutation_risk():
     )
     assert result["safe_to_start_operational_atlas"] is False
     assert result["paper_entries_authorized"] is False
+
+
+def test_paper_startup_quarantine_reject_only_blocks_unqualified_buy():
+    """Real quarantine policy, fake orders, no order book or broker gateway."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.equity_overhaul.admission import (
+        QualifiedEquityTradingService, production_policy,
+    )
+
+    buy_request = SimpleNamespace(
+        side=SimpleNamespace(value="BUY"), metadata={},
+        strategy_lifecycle_id="WARRIOR_MOMENTUM_V1|TEST|initial",
+        client_order_id="synthetic-buy",
+    )
+    sell_request = SimpleNamespace(
+        side=SimpleNamespace(value="SELL"), metadata={},
+        strategy_lifecycle_id="WARRIOR_MOMENTUM_V1|TEST|initial",
+        client_order_id="synthetic-sell",
+    )
+    buy = SimpleNamespace(request=buy_request, order_id="synthetic-buy-order")
+    sell = SimpleNamespace(request=sell_request, order_id="synthetic-sell-order")
+    book = SimpleNamespace(open_orders=lambda: (buy, sell))
+
+    def reject_cancel(_request):
+        raise RuntimeError("ISOLATED_CANCEL_DENIED")
+
+    underlying = Mock()
+    underlying.cancel_order.side_effect = reject_cancel
+    factory = Mock()
+    factory.create_cancellation_request.return_value = object()
+    service = QualifiedEquityTradingService(underlying, production_policy())
+    assert service.quarantine_working_buys(book, factory) is False
+    underlying.cancel_order.assert_called_once()
+    underlying.place_order.assert_not_called()
+    factory.create_cancellation_request.assert_called_once_with(
+        "synthetic-buy-order", "synthetic-buy",
+        source="equity-strategy-quarantine",
+    )
+    assert book.open_orders() == (buy, sell)
+
+
+def test_paper_protection_reconciliation_without_campaign_never_dispatches():
+    """Real protection method on a synthetic empty startup, no execution."""
+    from unittest.mock import Mock
+    from app.strategies.warrior_momentum.autonomous_paper import (
+        AutonomousPaperExecutionBridge,
+    )
+
+    trading = Mock()
+    commands = Mock()
+    book = Mock()
+    bridge = AutonomousPaperExecutionBridge(
+        trading, commands, mode="PAPER", enabled=False, order_book=book,
+    )
+    assert bridge.reconcile_protection() == ()
+    trading.cancel_order.assert_not_called()
+    trading.place_order.assert_not_called()
+    commands.create_cancellation_request.assert_not_called()
+    commands.create_placement_request.assert_not_called()
