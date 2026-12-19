@@ -162,6 +162,7 @@ def run_parent(deadline_seconds: int, rss_limit_mib: int) -> dict:
         outcome.update({
             "worker_exit": child_process.returncode,
             "worker_stderr_present": bool(stderr),
+            "worker_error_class": field("GUI_SHELL_ERROR_CLASS"),
             "rss_mib_peak": round(max_rss / 1048576, 2),
             "memory_observed": observed,
             "failure_reason": stop_reason,
@@ -192,7 +193,11 @@ def main() -> int:
     parser.add_argument("--rss-limit-mib", type=int, default=768)
     args = parser.parse_args()
     if args.child_root:
-        return child(args.child_root)
+        try:
+            return child(args.child_root)
+        except BaseException as error:
+            print("GUI_SHELL_ERROR_CLASS=" + type(error).__name__, flush=True)
+            return 1
     try:
         outcome = run_parent(args.watchdog_seconds, args.rss_limit_mib)
     except Exception as error:
