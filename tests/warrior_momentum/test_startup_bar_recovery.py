@@ -2691,3 +2691,24 @@ def test_qt_font_explanation_accepts_only_known_for_example_variant():
         assert unexpected["known_qt_font_explanation_count"] == 0
         assert unexpected["unknown_stderr_line_count"] == 1
         assert injected.strip() not in str(unexpected)
+
+
+def test_qt_font_source_exact_space_for_example_variant():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+    source_wording = (
+        "Note that Qt no longer ships fonts. Deploy some "
+        "(from https://dejavu-fonts.github.io/ for example) "
+        "or switch to fontconfig."
+    )
+    result = classify_child_stderr(source_wording + "\n")
+    assert result["known_qt_font_explanation_count"] == 1
+    assert result["unknown_stderr_line_count"] == 0
+    # Do not ignore any unrelated additional warning, even next to a known one.
+    with_extra = classify_child_stderr(
+        source_wording + "\n" + "unexpected-broker-warning\n"
+    )
+    assert with_extra["known_qt_font_explanation_count"] == 1
+    assert with_extra["unknown_stderr_line_count"] == 1
+    assert "unexpected-broker-warning" not in str(with_extra)
