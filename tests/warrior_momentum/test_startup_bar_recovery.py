@@ -2502,3 +2502,28 @@ def test_composition_qt_cleanup_closes_only_live_visible_windows():
     close_qt_window_if_valid(hidden, lambda window: True)
     assert visible.closed
     assert not hidden.closed
+
+
+def test_isolated_composition_stderr_classifier_accepts_known_qt_warnings():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+    output = classify_child_stderr(
+        "This plugin does not support propagateSizeHints()\n"
+        "This plugin does not support raise()\n"
+    )
+    assert output == {
+        "stderr_line_count": 2,
+        "qt_offscreen_warning_count": 2,
+        "unknown_stderr_line_count": 0,
+    }
+
+
+def test_isolated_composition_stderr_classifier_does_not_leak_unknown_text():
+    from tools.atlas_pr161_isolated_desktop_composition import (
+        classify_child_stderr,
+    )
+    output = classify_child_stderr("private/path/secret-token=unsafe\n")
+    assert output["unknown_stderr_line_count"] == 1
+    assert "private" not in str(output)
+    assert "unsafe" not in str(output)
