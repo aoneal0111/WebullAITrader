@@ -2423,3 +2423,45 @@ def test_full_composition_integration_uses_reject_only_and_no_paper_gateway():
     assert "create_desktop_composition(" in source
     assert "from app.gui.app import" not in source
     assert "load_dotenv(" not in source
+
+
+def test_desktop_memory_observability_accepts_missing_paper_order_book():
+    from types import SimpleNamespace
+    from app.composition.desktop_observability import create_desktop_memory_observability
+
+    captured = {}
+    def factory(providers, **kwargs):
+        captured.update(providers)
+        return SimpleNamespace(enabled=False)
+
+    owner = SimpleNamespace(memory_metrics=lambda: {"count": 3})
+    projections = SimpleNamespace(
+        **{key: owner for key in (
+            "order_projection", "position_projection", "decision_projection",
+            "health_projection", "watchlist_projection", "timeline_projection",
+        )}
+    )
+    options = dict(
+        memory_observability_enabled=False,
+        memory_observability_path="disposable-unused.jsonl",
+        memory_observability_interval_seconds=60.0,
+        memory_tracemalloc_enabled=False,
+        memory_tracemalloc_snapshot_interval_seconds=600.0,
+        memory_gc_tracked_objects_enabled=False,
+    )
+    base = dict(
+        operational_configuration=SimpleNamespace(**options),
+        warrior_forward_sidecar=None,
+        runtime_driver_metrics=lambda *args: {},
+        trade_intelligence_observer=owner,
+        adaptive_entry_research_observer=owner,
+        crypto_research_runtime=owner,
+        runtime_projections=projections,
+        state_store=owner,
+        bus=owner,
+        observability_factory=factory,
+    )
+    create_desktop_memory_observability(**base, paper_order_book=None)
+    assert captured["paper_order_book"]() == {}
+    create_desktop_memory_observability(**base, paper_order_book=owner)
+    assert captured["paper_order_book"]() == {"count": 3}
