@@ -1,0 +1,231 @@
+"""Isolated PR161 full desktop-composition and Qt smoke.
+
+Never import app.gui.app, load a dotenv file, instantiate default Webull
+driver, or use production storage. Runs inside a scrubbed subprocess and
+disposable working directory. Uses explicitly injected reject-only driver,
+placement and cancellation runtimes; production PAPER gateway is not built.
+
+Only tests composition construction and Qt-shell lifecycle, not actual
+trading readiness or live/paper execution.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+from tools.atlas_pr161_isolated_gui_shell import scrubbed_environment
+from tools.atlas_pr161_windows_worker_tree import WorkerProcessTree
+
+MODULE = "tools.atlas_pr161_isolated_desktop_composition"
+ALLOWED_ROOT_PREFIX = "atlas-pr161-full-composition-"
+
+
+def worker(root: Path) -> int:
+    if not root.is_dir() or root.is_symlink() or not root.name.startswith(ALLOWED_ROOT_PREFIX):
+        raise ValueError("ISOLATED_ROOT_REQUIRED")
+    os.chdir(root)
+    from tools.atlas_pr161_offline_network_guard import deny_python_network
+    from tools.atlas_pr161_desktop_isolated_config import (
+        isolated_config, validate_isolation,
+    )
+    settings = isolated_config(root)
+    result = validate_isolation(settings, root)
+    if not result["config_valid"]:
+        raise ValueError("ISOLATED_CONFIG_INVALID")
+
+    print("COMPOSITION_STAGE=CONFIGURATION_VALIDATED", flush=True)
+    with deny_python_network():
+        from PySide6.QtCore import QSettings, QTimer
+        from PySide6.QtWidgets import QApplication
+        from app.configuration.loader import load_configuration
+        from app.composition.desktop_runtime_config import DesktopRuntimeConfiguration
+        from app.composition.runtime_mode import RuntimeMode
+        from app.gui.main_window import MainWindow
+        from tools.atlas_pr161_reject_only_desktop_dependencies import (
+            reject_only_dependencies,
+        )
+        import app.composition.desktop as desktop_module
+
+        configuration = load_configuration(env=settings)
+        # Patch the desktop composition's own configuration binding only.
+        # The child process contains no Webull credentials and no .env load.
+        original_load = desktop_module.load_configuration
+        desktop_module.load_configuration = lambda: configuration
+        print("COMPOSITION_STAGE=CONFIGURATION_LOADED", flush=True)
+        app = QApplication.instance() or QApplication(["atlas-pr161-isolated-full"])
+        app.setQuitOnLastWindowClosed(True)
+        driver, placement, cancellation = reject_only_dependencies()
+        composition = None
+        window = None
+        try:
+            composition = desktop_module.create_desktop_composition(
+                driver_factory=driver,
+                configuration=DesktopRuntimeConfiguration(runtime_mode=RuntimeMode.PAPER),
+                placement_runtime=placement,
+                cancellation_runtime=cancellation,
+                paper_persistence_path=root / "db" / "isolated-paper-execution.sqlite3",
+            )
+            print("COMPOSITION_STAGE=COMPOSED", flush=True)
+            if composition.paper_trading_commands is not None:
+                raise RuntimeError("PAPER_GATEWAY_WAS_CONSTRUCTED")
+            if composition.autonomous_paper_bridge is not None:
+                raise RuntimeError("AUTONOMOUS_BRIDGE_WAS_CONSTRUCTED")
+            if composition.runtime_service.is_active:
+                raise RuntimeError("BROKER_RUNTIME_WAS_STARTED")
+            # The UI order page must have neither execution dependency.
+            window = MainWindow(
+                composition.bus,
+                composition.state_store,
+                composition.runtime_service,
+                trading_service=None,
+                order_command_factory=None,
+                warrior_forward_sidecar=None,
+                asset_modules=None,
+                settings=QSettings(str(root / "qt.ini"), QSettings.Format.IniFormat),
+            )
+            if window.orders._trading_service is not None:
+                raise RuntimeError("UI_ORDER_ENTRY_ENABLED")
+            print("COMPOSITION_STAGE=GUI_CONSTRUCTED", flush=True)
+            window.show()
+            state = {"processed": False, "closed": False}
+            def close_window():
+                state["processed"] = bool(window.isVisible())
+                window.close()
+                state["closed"] = not window.isVisible()
+                app.quit()
+            QTimer.singleShot(150, close_window)
+            QTimer.singleShot(5000, app.quit)
+            event_result = app.exec()
+            print("COMPOSITION_STAGE=QT_EVENT_LOOP_FINISHED", flush=True)
+            if event_result != 0 or not state["processed"] or not state["closed"]:
+                raise RuntimeError("GUI_LIFECYCLE_INCOMPLETE")
+            print("COMPOSITION_GUI_PROCESSED=True", flush=True)
+            print("COMPOSITION_GUI_CLOSED=True", flush=True)
+            print("COMPOSITION_BROKER_ATTEMPTS=" + str(driver.attempts), flush=True)
+            print("COMPOSITION_PLACEMENT_ATTEMPTS=" + str(placement.attempts), flush=True)
+            print("COMPOSITION_CANCELLATION_ATTEMPTS=" + str(cancellation.attempts), flush=True)
+            if driver.attempts or placement.attempts or cancellation.attempts:
+                raise RuntimeError("DISPATCH_ATTEMPTED")
+        finally:
+            if window is not None and window.isVisible():
+                window.close()
+            if composition is not None:
+                if not composition.close(timeout_seconds=5.0):
+                    raise RuntimeError("COMPOSITION_CLOSE_INCOMPLETE")
+            desktop_module.load_configuration = original_load
+        print("COMPOSITION_STAGE=CLOSED", flush=True)
+    return 0
+
+
+def run_parent(watchdog_seconds: int, rss_limit_mib: int) -> dict:
+    if not 15 <= watchdog_seconds <= 120 or not 256 <= rss_limit_mib <= 1024:
+        raise ValueError("INVALID_LIMITS")
+    result = {
+        "status": "BLOCKED", "full_desktop_composition_tested": True,
+        "operational_atlas_started": False, "broker_connected": False,
+        "trading_authorized": False, "production_capture_opened": False,
+    }
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix=ALLOWED_ROOT_PREFIX) as root_name:
+        root = Path(root_name)
+        env = scrubbed_environment()
+        env["HOME"] = str(root)
+        env["USERPROFILE"] = str(root)
+        env["APPDATA"] = str(root / "appdata")
+        env["LOCALAPPDATA"] = str(root / "localappdata")
+        child = subprocess.Popen(
+            [sys.executable, "-m", MODULE, "--child-root", str(root)],
+            cwd=str(Path(__file__).resolve().parents[1]), env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        watcher = WorkerProcessTree(child.pid)
+        peak = 0
+        observed = False
+        failure = None
+        try:
+            while child.poll() is None:
+                if time.monotonic() - start > watchdog_seconds:
+                    failure = "WATCHDOG_EXPIRED"
+                    watcher.terminate(child)
+                    break
+                try:
+                    current, _ = watcher.snapshot()
+                except (OSError, RuntimeError):
+                    if child.poll() is None:
+                        failure = "MEMORY_UNAVAILABLE"
+                        watcher.terminate(child)
+                    break
+                observed = True
+                peak = max(peak, current)
+                if current > rss_limit_mib * 1048576:
+                    failure = "RSS_LIMIT"
+                    watcher.terminate(child)
+                    break
+                time.sleep(0.05)
+            stdout, stderr = child.communicate(timeout=5)
+        except BaseException:
+            watcher.terminate(child)
+            raise
+        lines = stdout.splitlines()
+        def field(name: str):
+            prefix = name + "="
+            return next((line[len(prefix):] for line in lines if line.startswith(prefix)), None)
+        last_stage = next((line.partition("=")[2] for line in reversed(lines)
+                           if line.startswith("COMPOSITION_STAGE=")), None)
+        result.update({
+            "worker_exit": child.returncode,
+            "stderr_present": bool(stderr),
+            "error_class": field("COMPOSITION_ERROR_CLASS"),
+            "last_stage": last_stage,
+            "memory_observed": observed,
+            "peak_rss_mib": round(peak / 1048576, 2),
+            "failure_reason": failure,
+            "qt_event_processed": field("COMPOSITION_GUI_PROCESSED") == "True",
+            "window_closed": field("COMPOSITION_GUI_CLOSED") == "True",
+            "broker_attempts": field("COMPOSITION_BROKER_ATTEMPTS"),
+            "placement_attempts": field("COMPOSITION_PLACEMENT_ATTEMPTS"),
+            "cancellation_attempts": field("COMPOSITION_CANCELLATION_ATTEMPTS"),
+        })
+        result["status"] = "PASS" if (
+            failure is None and observed and child.returncode == 0
+            and last_stage == "CLOSED"
+            and result["qt_event_processed"] and result["window_closed"]
+            and all(result[key] == "0" for key in (
+                "broker_attempts", "placement_attempts", "cancellation_attempts",
+            ))
+        ) else "BLOCKED"
+    result["temporary_root_deleted"] = True
+    result["elapsed_seconds"] = round(time.monotonic() - start, 2)
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--child-root", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--watchdog-seconds", type=int, default=60)
+    parser.add_argument("--rss-limit-mib", type=int, default=768)
+    args = parser.parse_args()
+    if args.child_root is not None:
+        try:
+            return worker(args.child_root)
+        except BaseException as error:
+            print("COMPOSITION_ERROR_CLASS=" + type(error).__name__, flush=True)
+            return 1
+    try:
+        result = run_parent(args.watchdog_seconds, args.rss_limit_mib)
+    except BaseException as error:
+        result = {"status": "BLOCKED", "error_class": type(error).__name__,
+                  "operational_atlas_started": False}
+    print(json.dumps(result, sort_keys=True, indent=2), flush=True)
+    return 0 if result["status"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
