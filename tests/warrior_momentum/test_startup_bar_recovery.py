@@ -2828,6 +2828,7 @@ def _synthetic_active_paper_protection_fixture(*, duplicate=False, stop_quantity
     identity = "WARRIOR_MOMENTUM_V1|SYNTH|campaign"
     entry = SimpleNamespace(
         symbol="SYNTH", side=OrderSide.BUY, filled_quantity=Decimal("100"),
+        created_at=NOW, order_id="synthetic-entry-order",
         request=SimpleNamespace(
             side=OrderSide.BUY, strategy_lifecycle_id=identity,
             structural_stop_price=(None if missing_structural_stop else Decimal("9")), metadata={},
