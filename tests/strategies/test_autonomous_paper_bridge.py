@@ -875,7 +875,7 @@ def test_triggered_stop_cancels_passive_target_before_protective_replace() -> No
     composition.close()
 
 
-def test_restart_open_position_blocks_duplicate_entry_and_uses_restored_quantity(tmp_path) -> None:
+def test_restart_open_position_blocks_duplicate_entry_and_unproven_stop(tmp_path) -> None:
     path = tmp_path / "paper.sqlite3"
     first = create_paper_trading_command_composition(
         persistence_path=str(path), position_quantity_source=lambda _symbol: Decimal("100"),
@@ -890,8 +890,15 @@ def test_restart_open_position_blocks_duplicate_entry_and_uses_restored_quantity
     recovered = AutonomousPaperExecutionBridge(second.trading_service, second.order_command_factory, order_book=second.order_book, position_quantity_source=lambda _symbol: Decimal("100"))
     assert recovered.reconcile() is AutonomousPaperReadiness.READY
     assert recovered.submit_entry(Signal(), 100, Decimal("50")) is False
-    assert recovered.management_readiness("PMI") is AutonomousManagementReadiness.RECOVERED_READY
-    assert recovered.submit_exit("PMI", 100, Decimal("10.50"), "STOP") is True
+    # Execution ownership survives restart, but there is no corroborating
+    # management context or working protective STOP. Recovery must not
+    # promote incomplete management to READY or dispatch an unguarded STOP.
+    assert recovered.management_readiness("PMI") is AutonomousManagementReadiness.RECONCILIATION_REQUIRED
+    assert recovered.submit_exit("PMI", 100, Decimal("10.50"), "STOP") is False
+    assert not any(
+        order.request.side.value == "SELL"
+        for order in second.order_book.history()
+    )
     second.close()
 
 
