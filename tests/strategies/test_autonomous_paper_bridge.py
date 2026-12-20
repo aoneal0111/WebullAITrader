@@ -1473,6 +1473,7 @@ def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
             composition.trading_service,
             composition.order_command_factory,
             order_book=composition.order_book,
+            durable_store=composition.durable_store,
             position_quantity_source=lambda symbol: position[symbol],
             management_context_source=lambda _symbol: "trade-a",
             protection_amender=composition.gateway.amend_protective_stop,
