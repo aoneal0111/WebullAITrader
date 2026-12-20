@@ -2953,3 +2953,31 @@ def test_active_paper_missing_stop_rejected_placement_is_not_reported_protected(
     trading.cancel_order.assert_not_called()
     commands.create_cancellation_request.assert_not_called()
     amender.assert_not_called()
+
+
+def test_repeated_missing_stop_rejection_exposes_unresolved_retry_risk():
+    """Characterize current behavior; a denied request is NOT a durable ACK.
+
+    An ambiguous provider acknowledgment may differ from this deterministic
+    rejection. This diagnostic proves repeated attempts are possible and does
+    not authorize real-account startup or claim duplicate-order safety.
+    """
+    from types import SimpleNamespace
+
+    bridge, trading, commands, amender, stops = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    assert stops == ()
+    commands.create_placement_request.return_value = object()
+    trading.place_order.return_value = SimpleNamespace(
+        success=False, decision="ISOLATED_ORDER_REJECTED",
+    )
+
+    assert bridge.reconcile_protection() == ()
+    assert bridge.reconcile_protection() == ()
+    assert trading.place_order.call_count == 2
+    assert commands.create_placement_request.call_count == 2
+    assert "SYNTH" in bridge._management_incomplete
+    assert "SYNTH" in bridge._active_by_symbol
+    trading.cancel_order.assert_not_called()
+    amender.assert_not_called()
