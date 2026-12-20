@@ -3012,3 +3012,95 @@ def test_repeated_missing_stop_gateway_failure_is_not_safe_to_retry_unverified()
     assert "SYNTH" in bridge._active_by_symbol
     trading.cancel_order.assert_not_called()
     amender.assert_not_called()
+
+
+def test_durable_protective_intent_claim_survives_store_restart(tmp_path):
+    """Claims are scoped to active PAPER campaign and survive a new store."""
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+
+    path = tmp_path / "isolated-paper-execution.sqlite3"
+    first = DurablePaperExecutionStore(path, account_id="synthetic-paper-only")
+    try:
+        assert first.claim_protective_stop_intent(
+            lifecycle_id="synthetic|A|one", symbol="SYNTH",
+        ) is True
+        assert first.claim_protective_stop_intent(
+            lifecycle_id="synthetic|A|one", symbol="SYNTH",
+        ) is False
+        assert first.claim_protective_stop_intent(
+            lifecycle_id="synthetic|B|two", symbol="SYNTH",
+        ) is True
+    finally:
+        first.close()
+    restarted = DurablePaperExecutionStore(
+        path, account_id="synthetic-paper-only",
+    )
+    try:
+        assert restarted.claim_protective_stop_intent(
+            lifecycle_id="synthetic|A|one", symbol="SYNTH",
+        ) is False
+        assert restarted.claim_protective_stop_intent(
+            lifecycle_id="synthetic|B|two", symbol="SYNTH",
+        ) is False
+    finally:
+        restarted.close()
+
+
+def test_recovered_missing_stop_durable_intent_prevents_repeat_dispatch(tmp_path):
+    """Retry after uncertain gateway ACK never invokes a second placement."""
+    from types import SimpleNamespace
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+    from app.order_placement import AcknowledgementState, OrderPlacementDecision
+
+    path = tmp_path / "paper-intent.sqlite3"
+    store = DurablePaperExecutionStore(path, account_id="synthetic-paper-only")
+    bridge, trading, commands, amender, stops = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    bridge.durable_store = store
+    commands.create_placement_request.return_value = object()
+    trading.place_order.return_value = SimpleNamespace(
+        success=False, decision=OrderPlacementDecision.GATEWAY_FAILURE,
+        acknowledgement_state=AcknowledgementState.FAILED,
+    )
+    try:
+        assert bridge.reconcile_protection() == ()
+        assert trading.place_order.call_count == 1
+        assert bridge.reconcile_protection() == ()
+        assert trading.place_order.call_count == 1
+        assert "SYNTH" in bridge._management_incomplete
+        assert bridge._active_by_symbol["SYNTH"].endswith("|campaign")
+        store.close()
+        restarted_store = DurablePaperExecutionStore(
+            path, account_id="synthetic-paper-only",
+        )
+        try:
+            restored, fresh_trading, fresh_commands, _, _ = (
+                _synthetic_active_paper_protection_fixture(missing_stop=True)
+            )
+            restored.durable_store = restarted_store
+            assert restored.reconcile_protection() == ()
+            fresh_trading.place_order.assert_not_called()
+            fresh_commands.create_placement_request.assert_not_called()
+            assert "SYNTH" in restored._management_incomplete
+        finally:
+            restarted_store.close()
+    finally:
+        store.close()
+
+
+def test_recovered_missing_stop_closed_store_fails_without_dispatch(tmp_path):
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+    store = DurablePaperExecutionStore(
+        tmp_path / "closed.sqlite3", account_id="synthetic-paper-only",
+    )
+    store.close()
+    bridge, trading, commands, amender, _ = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    bridge.durable_store = store
+    assert bridge.reconcile_protection() == ()
+    assert "SYNTH" in bridge._management_incomplete
+    trading.place_order.assert_not_called()
+    commands.create_placement_request.assert_not_called()
+    amender.assert_not_called()
