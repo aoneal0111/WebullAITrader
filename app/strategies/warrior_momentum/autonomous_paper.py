@@ -961,20 +961,22 @@ class AutonomousPaperExecutionBridge:
                     self._management_incomplete.discard(symbol)
                     reconciled.append(symbol)
                     continue
-                if self.durable_store is not None:
-                    # A lost acknowledgment can follow a durable accepted STOP.
-                    # Make the intent durable before touching the PAPER gateway.
-                    # A prior claim or storage failure is not permission to
-                    # submit a second order against a stale order-book view.
-                    try:
-                        newly_claimed = self.durable_store.claim_protective_stop_intent(
-                            lifecycle_id=identity, symbol=symbol,
-                        )
-                    except Exception:
-                        newly_claimed = False
-                    if not newly_claimed:
-                        self._management_incomplete.add(symbol)
-                        continue
+                # Recovery must never dispatch a new STOP without a durable
+                # pre-dispatch claim. An absent/closed store is NOT a safe
+                # in-memory fallback: the prior process may already have
+                # submitted this order and lost its acknowledgment.
+                if self.durable_store is None:
+                    self._management_incomplete.add(symbol)
+                    continue
+                try:
+                    newly_claimed = self.durable_store.claim_protective_stop_intent(
+                        lifecycle_id=identity, symbol=symbol,
+                    )
+                except Exception:
+                    newly_claimed = False
+                if not newly_claimed:
+                    self._management_incomplete.add(symbol)
+                    continue
                 result = self._place_exit(
                     symbol, desired_stop_quantity, stop, "STOP", identity,
                     contingent_target_order_id=(
