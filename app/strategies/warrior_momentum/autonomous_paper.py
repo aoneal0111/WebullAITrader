@@ -683,7 +683,27 @@ class AutonomousPaperExecutionBridge:
                     if self._authoritative_quantity(symbol) > 0 and (
                         recovered_identity is None or context_identity != recovered_identity
                     ):
-                        self._management_incomplete.add(symbol)
+                        # Missing analytical management context alone must
+                        # not block a recovered lifecycle that already has
+                        # one correctly sized, active durable protective STOP.
+                        # Other unresolved or ambiguous protection remains
+                        # fail-closed. Do not mutate the existing order.
+                        covered = (
+                            recovered_identity is not None
+                            and len(stops) == 1
+                            and stops[0].request.strategy_lifecycle_id
+                                == recovered_identity
+                            and not stops[0].is_terminal
+                            and int(stops[0].remaining_quantity)
+                                == int(self._authoritative_quantity(symbol))
+                            and all(
+                                item.request.strategy_lifecycle_id
+                                == recovered_identity
+                                for item in sells
+                            )
+                        )
+                        if not covered:
+                            self._management_incomplete.add(symbol)
                     for sell in sells:
                         sell_identity = sell.request.strategy_lifecycle_id
                         if (
