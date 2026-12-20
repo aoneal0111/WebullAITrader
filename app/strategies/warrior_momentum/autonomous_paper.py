@@ -118,6 +118,7 @@ class PaperExitSubmissionFailureReason(StrEnum):
     CANCELLATION_FAILED = "CANCELLATION_FAILED"
     DUPLICATE_OR_CONFLICTING_EXIT = "DUPLICATE_OR_CONFLICTING_EXIT"
     GATEWAY_REJECTED = "GATEWAY_REJECTED"
+    GATEWAY_ACK_UNCERTAIN = "GATEWAY_ACK_UNCERTAIN"
     CORRELATED_PROTECTION_FAILED = "CORRELATED_PROTECTION_FAILED"
 
 
@@ -2612,7 +2613,15 @@ class AutonomousPaperExecutionBridge:
                 )
             raise
         if not result.success:
+            # A gateway exception or lost provider ACK does not prove that
+            # the attempted protective order was rejected or absent.
+            # Do not expose uncertain placement as a confirmed rejection.
+            uncertain = (
+                getattr(result, "decision", None)
+                is OrderPlacementDecision.GATEWAY_FAILURE
+            )
             if protective:
+                self._management_incomplete.add(normalized)
                 performance_diagnostics.record_protection_event(
                     state="PROTECTION_SUBMIT_FAILED",
                     symbol=normalized,
@@ -2625,7 +2634,11 @@ class AutonomousPaperExecutionBridge:
             return self._exit_failure(
                 state=PaperExitSubmissionState.UNAVAILABLE,
                 symbol=normalized, lifecycle_id=identity, role=reason_key,
-                failure_reason=PaperExitSubmissionFailureReason.GATEWAY_REJECTED,
+                failure_reason=(
+                    PaperExitSubmissionFailureReason.GATEWAY_ACK_UNCERTAIN
+                    if uncertain else
+                    PaperExitSubmissionFailureReason.GATEWAY_REJECTED
+                ),
             )
         key = (identity, reason_key)
         self._remember(self._exit_keys, key)
