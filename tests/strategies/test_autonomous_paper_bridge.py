@@ -1499,7 +1499,12 @@ def test_durable_runner_without_atomic_bracket_port_preserves_working_stop(
         attempted = bridge.ensure_exit(
             "PMI", 100, Decimal("10.5"), "RUNNER_TARGET", "trade-a",
         )
-        assert not attempted.protection_active
+        # WORKING reports that the original STOP remains active; the new
+        # runner target was refused because atomic staging is unavailable.
+        assert attempted.protection_active
+        assert not attempted.requested_order_active
+        assert attempted.failure_reason is not None
+        assert attempted.order_id == original.order_id
         working = composition.order_book.open_orders_for_symbol("PMI")
         assert len(working) == 1
         assert working[0].order_id == original.order_id
