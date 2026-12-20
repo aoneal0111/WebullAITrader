@@ -117,13 +117,14 @@ def test_director_exit_is_warrior_owned_and_does_not_disable_stop_protection(set
     # Preserve the required MARKET-exit assertion, but report the precise
     # fail-closed decision rather than masking a rejected order as success.
     decisions=[]
-    original_ensure_exit=control.bridge.ensure_exit
-    def observed_ensure_exit(*args,**kwargs):
-        decision=original_ensure_exit(*args,**kwargs)
+    bridge_type=type(control.bridge)
+    original_ensure_exit=bridge_type.ensure_exit
+    def observed_ensure_exit(self,*args,**kwargs):
+        decision=original_ensure_exit(self,*args,**kwargs)
         decisions.append((str(decision.state),str(decision.failure_reason),
                           decision.requested_order_active))
         return decision
-    monkeypatch.setattr(control.bridge,'ensure_exit',observed_ensure_exit)
+    monkeypatch.setattr(bridge_type,'ensure_exit',observed_ensure_exit)
     apply(control,warrior,dict(action='EXIT',symbol='SPY',entry='0',stop='0',target='0',quantity=0,reason='Synthetic exit'),event='exit')
     orders=setup[0].order_book.history()
     assert any(o.request.execution_reason=='GROK_EXIT' and o.request.order_type.value=='MARKET' for o in orders), (
