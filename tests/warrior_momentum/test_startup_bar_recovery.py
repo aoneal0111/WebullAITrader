@@ -3050,6 +3050,71 @@ def test_recovered_missing_stop_durable_intent_prevents_repeat_dispatch(tmp_path
         store.close()
 
 
+
+def test_missing_stop_gateway_exception_retains_claim_and_continues(tmp_path):
+    """A lost gateway response must not crash recovery or cause a retry."""
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+
+    path = tmp_path / "uncertain-stop.sqlite3"
+    store = DurablePaperExecutionStore(path, account_id="synthetic-paper-only")
+    bridge, trading, commands, amender, _ = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    bridge.durable_store = store
+    commands.create_placement_request.return_value = object()
+    trading.place_order.side_effect = RuntimeError("SYNTHETIC_LOST_ACK")
+    try:
+        assert bridge.reconcile_protection() == ()
+        assert bridge.reconcile_protection() == ()
+        trading.place_order.assert_called_once()
+        assert "SYNTH" in bridge._management_incomplete
+        assert "SYNTH" in bridge._active_by_symbol
+        trading.cancel_order.assert_not_called()
+        amender.assert_not_called()
+    finally:
+        store.close()
+    reopened = DurablePaperExecutionStore(path, account_id="synthetic-paper-only")
+    fresh, fresh_trading, fresh_commands, _, _ = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    fresh.durable_store = reopened
+    try:
+        assert fresh.reconcile_protection() == ()
+        fresh_trading.place_order.assert_not_called()
+        fresh_commands.create_placement_request.assert_not_called()
+        assert "SYNTH" in fresh._management_incomplete
+    finally:
+        reopened.close()
+
+
+def test_concurrent_stop_intent_claim_allows_only_one_winner(tmp_path):
+    """Independent store connections serialize claims across recovery workers."""
+    from concurrent.futures import ThreadPoolExecutor
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+
+    path = tmp_path / "concurrent-stop.sqlite3"
+    first = DurablePaperExecutionStore(path, account_id="synthetic-paper-only")
+    second = DurablePaperExecutionStore(path, account_id="synthetic-paper-only")
+    try:
+        def claim(store):
+            return store.claim_protective_stop_intent(
+                lifecycle_id="WARRIOR_MOMENTUM_V1|SYNTH|campaign",
+                symbol="SYNTH",
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first_result = pool.submit(claim, first)
+            second_result = pool.submit(claim, second)
+            results = (first_result.result(), second_result.result())
+        assert sorted(results) == [False, True]
+        assert claim(first) is False
+        assert claim(second) is False
+    finally:
+        first.close()
+        second.close()
+
+
+
 def test_recovered_missing_stop_closed_store_fails_without_dispatch(tmp_path):
     from app.paper_gateway.durable_store import DurablePaperExecutionStore
     store = DurablePaperExecutionStore(
