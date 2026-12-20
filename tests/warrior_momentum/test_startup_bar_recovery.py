@@ -2970,6 +2970,82 @@ def test_recovered_management_incomplete_is_never_ready(context_matches):
 
 
 
+
+@pytest.mark.parametrize("gateway_outcome", ("uncertain", "rejected", "exception"))
+def test_direct_stop_dispatch_uses_durable_claim_across_restarts(
+    tmp_path, gateway_outcome,
+):
+    """Non-recovery STOP paths cannot retry an already dispatched intent."""
+    from types import SimpleNamespace
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+    from app.order_placement import OrderPlacementDecision
+
+    path = tmp_path / "direct-stop-intent.sqlite3"
+    store = DurablePaperExecutionStore(
+        path, account_id="synthetic-paper-only",
+    )
+    bridge, trading, commands, _, _ = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    bridge.durable_store = store
+    identity = bridge._active_by_symbol["SYNTH"]
+    commands.create_placement_request.return_value = object()
+    if gateway_outcome == "exception":
+        trading.place_order.side_effect = RuntimeError("SYNTHETIC_ACK_LOST")
+    else:
+        trading.place_order.return_value = SimpleNamespace(
+            success=False,
+            decision=(
+                OrderPlacementDecision.GATEWAY_FAILURE
+                if gateway_outcome == "uncertain"
+                else OrderPlacementDecision.ORDER_REJECTED
+            ),
+        )
+    try:
+        if gateway_outcome == "exception":
+            with pytest.raises(RuntimeError, match="SYNTHETIC_ACK_LOST"):
+                bridge._place_exit(
+                    "SYNTH", 100, Decimal("9"), "STOP", identity,
+                )
+        else:
+            outcome = bridge._place_exit(
+                "SYNTH", 100, Decimal("9"), "STOP", identity,
+            )
+            assert not outcome.protection_active
+        assert trading.place_order.call_count == 1
+        assert len(store.protective_stop_intents()) == 1
+
+        # Same-process retry cannot reach a gateway, including after
+        # definitive local rejection: local outcome is not broker truth.
+        retry = bridge._place_exit(
+            "SYNTH", 100, Decimal("9"), "STOP", identity,
+        )
+        assert not retry.protection_active
+        assert trading.place_order.call_count == 1
+
+        store.close()
+        reopened = DurablePaperExecutionStore(
+            path, account_id="synthetic-paper-only",
+        )
+        try:
+            another, fresh_trading, fresh_commands, _, _ = (
+                _synthetic_active_paper_protection_fixture(missing_stop=True)
+            )
+            another.durable_store = reopened
+            blocked = another._place_exit(
+                "SYNTH", 100, Decimal("9"), "STOP", identity,
+            )
+            assert not blocked.protection_active
+            fresh_trading.place_order.assert_not_called()
+            fresh_commands.create_placement_request.assert_not_called()
+            assert len(reopened.protective_stop_intents()) == 1
+        finally:
+            reopened.close()
+    finally:
+        store.close()
+
+
+
 def test_missing_durable_store_blocks_recovered_stop_dispatch():
     """No durable claim means no gateway call even with valid STOP geometry."""
     bridge, trading, commands, amender, stops = (
