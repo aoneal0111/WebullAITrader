@@ -309,6 +309,39 @@ class DurablePaperExecutionStore:
             finally:
                 connection.close()
 
+    def protective_stop_intents(self) -> tuple[dict[str, str], ...]:
+        """Inspect active-campaign STOP claims without settling or retrying.
+
+        A claim records *possible dispatch*, not confirmed protection.
+        In particular, an absent current order is never interpreted here as
+        evidence of a broker rejection. This accessor makes no mutations.
+        """
+        with self._lock:
+            self._require_open()
+            connection = self._open_connection()
+            try:
+                campaign = self._active_campaign_id(connection)
+                if campaign is None:
+                    return ()
+                rows = connection.execute(
+                    "SELECT campaign_id,lifecycle_id,symbol,role,claimed_at "
+                    "FROM protective_stop_intents WHERE campaign_id=? "
+                    "ORDER BY claimed_at,lifecycle_id,symbol,role",
+                    (campaign,),
+                ).fetchall()
+                return tuple(
+                    {
+                        "campaign_id": row[0],
+                        "lifecycle_id": row[1],
+                        "symbol": row[2],
+                        "role": row[3],
+                        "claimed_at": row[4],
+                    }
+                    for row in rows
+                )
+            finally:
+                connection.close()
+
     def reserve_event_sequences(self, count: int = 1) -> tuple[int, ...]:
         """Reserve globally unique event sequences in one durable transaction.
 
