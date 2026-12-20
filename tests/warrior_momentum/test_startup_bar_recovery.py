@@ -2927,90 +2927,21 @@ def test_active_paper_missing_stop_and_missing_geometry_stays_incomplete():
     amender.assert_not_called()
 
 
-def test_active_paper_missing_stop_rejected_placement_is_not_reported_protected():
-    """A real reconciliation attempt uses only reject-only synthetic dispatch."""
-    from types import SimpleNamespace
-
+def test_missing_durable_store_blocks_recovered_stop_dispatch():
+    """No durable claim means no gateway call even with valid STOP geometry."""
     bridge, trading, commands, amender, stops = (
         _synthetic_active_paper_protection_fixture(missing_stop=True)
     )
     assert stops == ()
-    commands.create_placement_request.return_value = object()
-    trading.place_order.return_value = SimpleNamespace(
-        success=False, decision="ISOLATED_ORDER_REJECTED",
-    )
+    assert bridge.durable_store is None
+    assert bridge.reconcile_protection() == ()
     assert bridge.reconcile_protection() == ()
     assert "SYNTH" in bridge._management_incomplete
     assert "SYNTH" in bridge._active_by_symbol
-    trading.place_order.assert_called_once()
-    commands.create_placement_request.assert_called_once()
-    created = commands.create_placement_request.call_args.args[0]
-    assert created.symbol == "SYNTH"
-    assert created.side == "SELL"
-    assert created.order_type == "STOP"
-    assert created.quantity == Decimal("100")
-    assert created.stop_price == Decimal("9")
+    trading.place_order.assert_not_called()
     trading.cancel_order.assert_not_called()
+    commands.create_placement_request.assert_not_called()
     commands.create_cancellation_request.assert_not_called()
-    amender.assert_not_called()
-
-
-def test_repeated_missing_stop_rejection_exposes_unresolved_retry_risk():
-    """Characterize current behavior; a denied request is NOT a durable ACK.
-
-    An ambiguous provider acknowledgment may differ from this deterministic
-    rejection. This diagnostic proves repeated attempts are possible and does
-    not authorize real-account startup or claim duplicate-order safety.
-    """
-    from types import SimpleNamespace
-
-    bridge, trading, commands, amender, stops = (
-        _synthetic_active_paper_protection_fixture(missing_stop=True)
-    )
-    assert stops == ()
-    commands.create_placement_request.return_value = object()
-    trading.place_order.return_value = SimpleNamespace(
-        success=False, decision="ISOLATED_ORDER_REJECTED",
-    )
-
-    assert bridge.reconcile_protection() == ()
-    assert bridge.reconcile_protection() == ()
-    assert trading.place_order.call_count == 2
-    assert commands.create_placement_request.call_count == 2
-    assert "SYNTH" in bridge._management_incomplete
-    assert "SYNTH" in bridge._active_by_symbol
-    trading.cancel_order.assert_not_called()
-    amender.assert_not_called()
-
-
-def test_repeated_missing_stop_gateway_failure_is_not_safe_to_retry_unverified():
-    """Document current ambiguous-ack behavior; this is an OPEN safety blocker.
-
-    GATEWAY_FAILURE means a durable acceptance *might* already exist. An
-    unchanged fake book demonstrates the retry; no broker/gateway is invoked.
-    Do not change this expected count to one without fixing implementation.
-    """
-    from types import SimpleNamespace
-    from app.order_placement import (
-        AcknowledgementState, OrderPlacementDecision,
-    )
-
-    bridge, trading, commands, amender, stops = (
-        _synthetic_active_paper_protection_fixture(missing_stop=True)
-    )
-    assert stops == ()
-    commands.create_placement_request.return_value = object()
-    trading.place_order.return_value = SimpleNamespace(
-        success=False,
-        decision=OrderPlacementDecision.GATEWAY_FAILURE,
-        acknowledgement_state=AcknowledgementState.FAILED,
-    )
-    assert bridge.reconcile_protection() == ()
-    assert bridge.reconcile_protection() == ()
-    assert trading.place_order.call_count == 2
-    assert "SYNTH" in bridge._management_incomplete
-    assert "SYNTH" in bridge._active_by_symbol
-    trading.cancel_order.assert_not_called()
     amender.assert_not_called()
 
 
