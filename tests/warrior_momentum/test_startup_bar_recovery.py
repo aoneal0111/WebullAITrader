@@ -2945,6 +2945,36 @@ def test_missing_durable_store_blocks_recovered_stop_dispatch():
     amender.assert_not_called()
 
 
+
+def test_recovered_missing_stop_explicit_rejection_remains_unresolved(tmp_path):
+    """Even a rejected fake dispatch cannot bypass its previously claimed intent."""
+    from types import SimpleNamespace
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+    from app.order_placement import OrderPlacementDecision
+
+    store = DurablePaperExecutionStore(
+        tmp_path / "explicit-rejection.sqlite3",
+        account_id="synthetic-paper-only",
+    )
+    bridge, trading, commands, amender, _ = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    bridge.durable_store = store
+    commands.create_placement_request.return_value = object()
+    trading.place_order.return_value = SimpleNamespace(
+        success=False, decision=OrderPlacementDecision.ORDER_REJECTED,
+    )
+    try:
+        assert bridge.reconcile_protection() == ()
+        assert bridge.reconcile_protection() == ()
+        trading.place_order.assert_called_once()
+        assert "SYNTH" in bridge._management_incomplete
+        trading.cancel_order.assert_not_called()
+        amender.assert_not_called()
+    finally:
+        store.close()
+
+
 def test_durable_protective_intent_claim_survives_store_restart(tmp_path):
     """Claims are scoped to active PAPER campaign and survive a new store."""
     from app.paper_gateway.durable_store import DurablePaperExecutionStore
