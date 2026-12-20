@@ -2933,7 +2933,7 @@ def test_recovered_management_incomplete_is_never_ready(context_matches):
     """Valid lifecycle evidence cannot mask an unresolved recovered STOP."""
     from unittest.mock import patch
     from app.strategies.warrior_momentum.autonomous_paper import (
-        AutonomousManagementReadiness,
+        AutonomousManagementReadiness, AutonomousPaperExecutionBridge,
     )
 
     bridge, trading, commands, amender, _ = (
@@ -2944,10 +2944,14 @@ def test_recovered_management_incomplete_is_never_ready(context_matches):
     bridge.management_context_source = (
         (lambda _symbol: identity) if context_matches else None
     )
+    # The bridge is slotted, so patch the methods on its class rather than
+    # attempting to set read-only attributes on the instance.
     with patch.object(
-        bridge, "_execution_lifecycle", return_value=(identity, False),
+        AutonomousPaperExecutionBridge, "_execution_lifecycle",
+        return_value=(identity, False),
     ), patch.object(
-        bridge, "_authoritative_quantity", return_value=100,
+        AutonomousPaperExecutionBridge, "_authoritative_quantity",
+        return_value=100,
     ):
         initially = bridge.management_readiness("SYNTH")
         assert initially in (
