@@ -2921,9 +2921,21 @@ class AutonomousPaperExecutionBridge:
                 normalized, identity, reason_key,
                 target_id, target_order.created_at,
             )
-        # Legacy standalone research bridges without a gateway atomic port
-        # retain their previous behavior. The desktop explicitly injects
-        # the atomic port and never enters this cancel-first fallback.
+        # Never remove a working STOP to enter the legacy cancel-first
+        # replacement path when durable intent tracking is active. The
+        # lifetime claim cannot safely authorize a second STOP dispatch;
+        # require an atomic correlated-bracket port instead.
+        if self.durable_store is not None:
+            self._management_incomplete.add(normalized)
+            return self._exit_failure(
+                state=PaperExitSubmissionState.WORKING,
+                symbol=normalized, lifecycle_id=identity, role=reason_key,
+                failure_reason=PaperExitSubmissionFailureReason.CORRELATED_PROTECTION_FAILED,
+                order_id=protective_order.order_id,
+                activation_timestamp=protective_order.created_at,
+            )
+        # Legacy standalone research bridges without a durable store retain
+        # their previous behavior. Production must inject the atomic port.
         if not self._cancel_working_order(protective_order):
             return self._exit_failure(
                 state=PaperExitSubmissionState.WORKING,
