@@ -2927,6 +2927,45 @@ def test_active_paper_missing_stop_and_missing_geometry_stays_incomplete():
     amender.assert_not_called()
 
 
+
+@pytest.mark.parametrize("context_matches", (False, True))
+def test_recovered_management_incomplete_is_never_ready(context_matches):
+    """Valid lifecycle evidence cannot mask an unresolved recovered STOP."""
+    from unittest.mock import patch
+    from app.strategies.warrior_momentum.autonomous_paper import (
+        AutonomousManagementReadiness,
+    )
+
+    bridge, trading, commands, amender, _ = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    bridge._recovered_symbols.add("SYNTH")
+    identity = bridge._active_by_symbol["SYNTH"]
+    bridge.management_context_source = (
+        (lambda _symbol: identity) if context_matches else None
+    )
+    with patch.object(
+        bridge, "_execution_lifecycle", return_value=(identity, False),
+    ), patch.object(
+        bridge, "_authoritative_quantity", return_value=100,
+    ):
+        initially = bridge.management_readiness("SYNTH")
+        assert initially in (
+            AutonomousManagementReadiness.READY,
+            AutonomousManagementReadiness.RECOVERED_READY,
+        )
+        bridge._management_incomplete.add("SYNTH")
+        assert (
+            bridge.management_readiness("SYNTH")
+            is AutonomousManagementReadiness.RECONCILIATION_REQUIRED
+        )
+        trading.place_order.assert_not_called()
+        trading.cancel_order.assert_not_called()
+        commands.create_placement_request.assert_not_called()
+        amender.assert_not_called()
+
+
+
 def test_missing_durable_store_blocks_recovered_stop_dispatch():
     """No durable claim means no gateway call even with valid STOP geometry."""
     bridge, trading, commands, amender, stops = (
