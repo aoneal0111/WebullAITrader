@@ -342,6 +342,21 @@ class DurablePaperExecutionStore:
             finally:
                 connection.close()
 
+    def protective_stop_intent_evidence(self) -> tuple[dict[str, object], ...]:
+        """Read-only local ledger evidence; never settle/retry a STOP claim.
+
+        The two snapshots are diagnostic, not an atomic gateway handshake.
+        Even a matching locally working STOP cannot prove which invocation
+        generated a claim or whether an uncertain prior dispatch settled.
+        """
+        from app.paper_gateway.protective_stop_evidence import (
+            classify_protective_stop_intents,
+        )
+
+        return classify_protective_stop_intents(
+            self.protective_stop_intents(), self.orders(),
+        )
+
     def reserve_event_sequences(self, count: int = 1) -> tuple[int, ...]:
         """Reserve globally unique event sequences in one durable transaction.
 
