@@ -413,6 +413,12 @@ class AutonomousPaperExecutionBridge:
                             lifecycle_id=active_identity,
                         )
                         return AutonomousManagementReadiness.CONFLICT
+            # A recovered lifecycle can have valid ownership and context
+            # while its protective STOP is still missing, rejected, or
+            # unacknowledged. Ownership evidence alone must never override
+            # an unresolved protection-reconciliation failure.
+            if normalized in self._management_incomplete:
+                return AutonomousManagementReadiness.RECONCILIATION_REQUIRED
             if context_identity == active_identity:
                 return AutonomousManagementReadiness.READY
             if self.order_book is not None:
