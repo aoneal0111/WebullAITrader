@@ -1010,6 +1010,7 @@ class AutonomousPaperExecutionBridge:
                         contingent_target_order_id=(
                             None if target is None else target.order_id
                         ),
+                        protective_intent_preclaimed=True,
                     )
                 except Exception:
                     # The gateway may have accepted the order before an
@@ -2578,9 +2579,33 @@ class AutonomousPaperExecutionBridge:
         reason_key: str, identity: str, *,
         contingent_target_order_id: str | None = None,
         strategy_owner: str | None = None,
+        protective_intent_preclaimed: bool = False,
     ) -> PaperExitSubmissionDecision:
         protective = reason_key in {"STOP", "STOP_LOSS"}
         immediate = reason_key in _MARKET_EXIT_REASONS
+        # All STOP placement routes that carry a durable PAPER store use
+        # the same one-way pre-dispatch claim. Recovery has already claimed
+        # under the bridge lock; it must not attempt a second claim here.
+        # Never infer definitive rejection from a failed gateway response.
+        if protective and self.durable_store is not None:
+            if not protective_intent_preclaimed:
+                try:
+                    claimed = self.durable_store.claim_protective_stop_intent(
+                        lifecycle_id=identity, symbol=normalized,
+                    )
+                except Exception:
+                    claimed = False
+                if not claimed:
+                    self._management_incomplete.add(normalized)
+                    return self._exit_failure(
+                        state=PaperExitSubmissionState.UNAVAILABLE,
+                        symbol=normalized, lifecycle_id=identity,
+                        role=reason_key,
+                        failure_reason=(
+                            PaperExitSubmissionFailureReason
+                            .DUPLICATE_OR_CONFLICTING_EXIT
+                        ),
+                    )
         if protective:
             performance_diagnostics.record_protection_event(
                 state="PROTECTION_SUBMIT_ATTEMPT",
