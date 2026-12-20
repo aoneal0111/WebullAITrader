@@ -91,7 +91,7 @@ class WorkerProcessTree:
 
     def snapshot(self) -> tuple[int, int]:
         """Return total RSS for live isolated descendants; fail if unreadable."""
-        if os.name != "nt":
+        if not running_on_windows():
             rss = process_rss_bytes(self.root_pid)
             if rss is None:
                 raise RuntimeError("WORKER_RSS_UNAVAILABLE")
