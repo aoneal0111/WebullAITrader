@@ -108,15 +108,28 @@ def test_shared_request_cap_preserves_eight_director_calls_after_twelve_native_r
     with pytest.raises(GrokUnavailable,match='WARRIOR_ONLY'):direct.request('QUICK_SCALPER','fixture',{}, {})
 
 
-def test_director_exit_is_warrior_owned_and_does_not_disable_stop_protection(setup,warrior,control):
+def test_director_exit_is_warrior_owned_and_does_not_disable_stop_protection(setup,warrior,control,monkeypatch):
     apply(control,warrior);fill(setup[0]);warrior.reconcile_authoritative_protection('SPY',NOW)
     state=warrior._paper['SPY']
     from app.strategies.warrior_momentum.autonomous_paper import lifecycle_identity
     identity=lifecycle_identity(state.signal)
     control._positions={'SPY':{'quantity':10,'lifecycle_id':identity}}
+    # Preserve the required MARKET-exit assertion, but report the precise
+    # fail-closed decision rather than masking a rejected order as success.
+    decisions=[]
+    original_ensure_exit=control.bridge.ensure_exit
+    def observed_ensure_exit(*args,**kwargs):
+        decision=original_ensure_exit(*args,**kwargs)
+        decisions.append((str(decision.state),str(decision.failure_reason),
+                          decision.requested_order_active))
+        return decision
+    monkeypatch.setattr(control.bridge,'ensure_exit',observed_ensure_exit)
     apply(control,warrior,dict(action='EXIT',symbol='SPY',entry='0',stop='0',target='0',quantity=0,reason='Synthetic exit'),event='exit')
     orders=setup[0].order_book.history()
-    assert any(o.request.execution_reason=='GROK_EXIT' and o.request.order_type.value=='MARKET' for o in orders)
+    assert any(o.request.execution_reason=='GROK_EXIT' and o.request.order_type.value=='MARKET' for o in orders), (
+        f"GROK_EXIT_NOT_PLACED decisions={decisions} "
+        f"open_exits={[(o.request.execution_reason,o.request.order_type.value) for o in setup[0].order_book.open_orders_for_symbol('SPY')]}"
+    )
 
 
 def test_director_sees_completed_market_data_without_legacy_pattern_and_logs_once(control):
