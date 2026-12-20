@@ -1467,6 +1467,50 @@ def test_full_runner_target_retains_contingent_stop_through_partial_fill_and_res
         composition.close()
 
 
+
+def test_durable_runner_without_atomic_bracket_port_preserves_working_stop(
+    tmp_path,
+) -> None:
+    """A missing atomic stage port cannot cause cancel-first loss of STOP."""
+    position = {"PMI": Decimal("0")}
+    composition = create_paper_trading_command_composition(
+        persistence_path=str(tmp_path / "no-atomic-bracket.sqlite3"),
+        position_quantity_source=lambda symbol: position[symbol],
+    )
+    try:
+        bridge = AutonomousPaperExecutionBridge(
+            composition.trading_service,
+            composition.order_command_factory,
+            order_book=composition.order_book,
+            durable_store=composition.durable_store,
+            position_quantity_source=lambda symbol: position[symbol],
+            management_context_source=lambda _symbol: "trade-a",
+            protection_amender=composition.gateway.amend_protective_stop,
+            # No correlated bracket stager: fail closed, never cancel-first.
+        )
+        assert bridge.submit_entry(Signal(), 100, Decimal("50"))
+        _paper_quote(composition, 1, "9.99", "10")
+        position["PMI"] = Decimal("100")
+        placed = bridge.ensure_exit(
+            "PMI", 100, Decimal("9.5"), "STOP", "trade-a",
+        )
+        assert placed.protection_active
+        original = composition.order_book.get(placed.order_id)
+        attempted = bridge.ensure_exit(
+            "PMI", 100, Decimal("10.5"), "RUNNER_TARGET", "trade-a",
+        )
+        assert not attempted.protection_active
+        working = composition.order_book.open_orders_for_symbol("PMI")
+        assert len(working) == 1
+        assert working[0].order_id == original.order_id
+        assert working[0].request.order_type is OrderType.STOP
+        assert not working[0].is_terminal
+        assert len(composition.durable_store.protective_stop_intents()) == 1
+    finally:
+        composition.close()
+
+
+
 def test_durable_runner_target_only_restart_does_not_retry_claimed_stop(
     tmp_path,
 ):
