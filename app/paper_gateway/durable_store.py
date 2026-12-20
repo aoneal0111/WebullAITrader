@@ -96,6 +96,14 @@ class DurablePaperExecutionStore:
                         starting_cash TEXT NOT NULL,
                         buying_power_multiplier TEXT NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS protective_stop_intents(
+                        campaign_id TEXT NOT NULL,
+                        lifecycle_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        claimed_at TEXT NOT NULL,
+                        PRIMARY KEY(campaign_id,lifecycle_id,symbol,role)
+                    );
                     CREATE TABLE IF NOT EXISTS consumed_opportunities(
                         opportunity_id TEXT NOT NULL,
                         lifecycle_id TEXT NOT NULL,
@@ -251,6 +259,47 @@ class DurablePaperExecutionStore:
                     max(event.sequence for event in event_values),
                 )
                 connection.commit()
+            except Exception:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                connection.close()
+
+    def claim_protective_stop_intent(
+        self, *, lifecycle_id: str, symbol: str, role: str = "STOP",
+    ) -> bool:
+        """Persist a one-way STOP intent before dispatch; never auto-release.
+
+        False means a previous attempt may have reached the gateway, even if
+        its acknowledgment was lost. Claim persists across restart. Operator
+        or authoritative reconciliation must explicitly settle its outcome;
+        this method NEVER treats a missing order-book row as proof of absence.
+        """
+        if not all(isinstance(v, str) and v.strip() and v == v.strip()
+                   for v in (lifecycle_id, symbol, role)):
+            raise ValueError("protective intent identity required")
+        if role != "STOP":
+            raise ValueError("only STOP intent supported")
+        with self._lock:
+            self._require_open()
+            connection = self._open_connection()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                campaign = self._active_campaign_id(connection)
+                if campaign is None:
+                    raise RuntimeError("active PAPER campaign required")
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO protective_stop_intents "
+                    "(campaign_id,lifecycle_id,symbol,role,claimed_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (campaign, lifecycle_id, symbol, role,
+                     datetime.now().astimezone().isoformat()),
+                )
+                connection.commit()
+                return cursor.rowcount == 1
             except Exception:
                 try:
                     connection.rollback()
