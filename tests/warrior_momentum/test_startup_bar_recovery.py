@@ -2981,3 +2981,34 @@ def test_repeated_missing_stop_rejection_exposes_unresolved_retry_risk():
     assert "SYNTH" in bridge._active_by_symbol
     trading.cancel_order.assert_not_called()
     amender.assert_not_called()
+
+
+def test_repeated_missing_stop_gateway_failure_is_not_safe_to_retry_unverified():
+    """Document current ambiguous-ack behavior; this is an OPEN safety blocker.
+
+    GATEWAY_FAILURE means a durable acceptance *might* already exist. An
+    unchanged fake book demonstrates the retry; no broker/gateway is invoked.
+    Do not change this expected count to one without fixing implementation.
+    """
+    from types import SimpleNamespace
+    from app.order_placement import (
+        AcknowledgementState, OrderPlacementDecision,
+    )
+
+    bridge, trading, commands, amender, stops = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    assert stops == ()
+    commands.create_placement_request.return_value = object()
+    trading.place_order.return_value = SimpleNamespace(
+        success=False,
+        decision=OrderPlacementDecision.GATEWAY_FAILURE,
+        acknowledgement_state=AcknowledgementState.FAILED,
+    )
+    assert bridge.reconcile_protection() == ()
+    assert bridge.reconcile_protection() == ()
+    assert trading.place_order.call_count == 2
+    assert "SYNTH" in bridge._management_incomplete
+    assert "SYNTH" in bridge._active_by_symbol
+    trading.cancel_order.assert_not_called()
+    amender.assert_not_called()
