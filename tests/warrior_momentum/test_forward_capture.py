@@ -1300,6 +1300,7 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
         composition.order_command_factory,
         order_book=composition.order_book,
         protection_amender=composition.gateway.amend_protective_stop,
+        correlated_bracket_stager=composition.gateway.stage_correlated_target_with_stop,
         position_quantity_source=lambda symbol: position.get(symbol, Decimal("0")),
         management_context_source=lambda symbol: (
             context["identity"] if symbol == "XYZ" else None
@@ -1344,6 +1345,7 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
             composition.order_command_factory,
             order_book=composition.order_book,
             protection_amender=composition.gateway.amend_protective_stop,
+        correlated_bracket_stager=composition.gateway.stage_correlated_target_with_stop,
             position_quantity_source=lambda symbol: position.get(
                 symbol, Decimal("0"),
             ),
@@ -1393,7 +1395,7 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
             "XYZ", target_quantity, signal.target_levels[0],
             "FIRST_TARGET", identity,
         )
-        assert target.protection_active is True
+        assert target.requested_order_active is True
         sells = tuple(
             order for order in composition.order_book.open_orders_for_symbol("XYZ")
             if order.request.side.value == "SELL"
