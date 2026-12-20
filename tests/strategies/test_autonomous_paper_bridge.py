@@ -1467,7 +1467,7 @@ def test_full_runner_target_retains_contingent_stop_through_partial_fill_and_res
         composition.close()
 
 
-def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
+def test_durable_runner_target_only_restart_does_not_retry_claimed_stop(
     tmp_path,
 ):
     position = {"PMI": Decimal("0")}
@@ -1486,6 +1486,7 @@ def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
             position_quantity_source=lambda symbol: position[symbol],
             management_context_source=lambda _symbol: "trade-a",
             protection_amender=composition.gateway.amend_protective_stop,
+            correlated_bracket_stager=composition.gateway.stage_correlated_target_with_stop,
         )
         return composition, bridge
 
@@ -1494,11 +1495,16 @@ def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
         assert bridge.submit_entry(Signal(), 100, Decimal("50"))
         _paper_quote(first, 1, "9.99", "10")
         position["PMI"] = Decimal("100")
-        bridge.ensure_exit("PMI", 100, Decimal("9.5"), "STOP", "trade-a")
+        stop_result = bridge.ensure_exit(
+            "PMI", 100, Decimal("9.5"), "STOP", "trade-a",
+        )
+        assert stop_result.protection_active is True
         runner = bridge.ensure_exit(
             "PMI", 100, Decimal("10.5"), "RUNNER_TARGET", "trade-a",
         )
+        assert runner.protection_active is True
         sells = first.order_book.open_orders_for_symbol("PMI")
+        assert len(sells) == 2
         stop_before_restart = next(
             order for order in sells if order.request.order_type is OrderType.STOP
         )
@@ -1519,45 +1525,25 @@ def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
     second, recovered = build()
     try:
         assert recovered.reconcile() is AutonomousPaperReadiness.READY
-        assert recovered.reconcile_protection() == ("PMI",)
+        # The missing STOP is not evidence of a gateway rejection. The
+        # original durable dispatch claim survives the restart, so recovery
+        # must not create a second STOP.
+        before = tuple(second.order_book.history())
+        claims = second.durable_store.protective_stop_intents()
+        assert len(claims) == 1
+        assert recovered.reconcile_protection() == ()
+        assert recovered.reconcile_protection() == ()
+        assert "PMI" in recovered._management_incomplete
+        assert second.durable_store.protective_stop_intents() == claims
+        assert tuple(second.order_book.history()) == before
         sells = second.order_book.open_orders_for_symbol("PMI")
-        assert {order.request.order_type for order in sells} == {
-            OrderType.LIMIT, OrderType.STOP,
-        }
-        stop = next(order for order in sells if order.request.order_type is OrderType.STOP)
-        target = next(order for order in sells if order.request.order_type is OrderType.LIMIT)
-        assert stop.request.metadata["correlated_target_order_id"] == target.order_id
-        assert stop.order_id != stop_before_restart.order_id
-
-        cancellation = second.gateway.cancel_order(OrderCancellationRequest(
-            request_id="cancel-runner-target",
-            session_id=second.session_id,
-            account_id=second.account_id,
-            broker_order_id=target.order_id,
-            client_order_id=target.request.client_order_id,
-        ))
-        assert cancellation.accepted is True
-        replacement = recovered.ensure_exit(
-            "PMI", 100, Decimal("10.6"), "RUNNER_TARGET", "trade-a",
+        assert len(sells) == 1
+        assert sells[0].order_id == runner.order_id
+        assert sells[0].request.order_type is OrderType.LIMIT
+        assert not any(
+            order.request.order_type is OrderType.STOP
+            for order in sells
         )
-        assert replacement.protection_active is True
-        replaced_sells = second.order_book.open_orders_for_symbol("PMI")
-        assert len(replaced_sells) == 2
-        replacement_target = next(
-            order for order in replaced_sells
-            if order.request.order_type is OrderType.LIMIT
-        )
-        replacement_stop = next(
-            order for order in replaced_sells
-            if order.request.order_type is OrderType.STOP
-        )
-        assert replacement_target.request.limit_price == Decimal("10.6")
-        assert replacement_stop.order_id != stop.order_id
-        assert second.order_book.get(stop.order_id).status.value == "CANCELLED"
-        assert sum(
-            order.remaining_quantity for order in replaced_sells
-            if order.request.metadata.get("reservation_mode") != "CONTINGENT_OCO"
-        ) == position["PMI"]
     finally:
         second.close()
 
