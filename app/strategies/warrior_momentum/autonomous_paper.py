@@ -977,12 +977,20 @@ class AutonomousPaperExecutionBridge:
                 if not newly_claimed:
                     self._management_incomplete.add(symbol)
                     continue
-                result = self._place_exit(
-                    symbol, desired_stop_quantity, stop, "STOP", identity,
-                    contingent_target_order_id=(
-                        None if target is None else target.order_id
-                    ),
-                )
+                try:
+                    result = self._place_exit(
+                        symbol, desired_stop_quantity, stop, "STOP", identity,
+                        contingent_target_order_id=(
+                            None if target is None else target.order_id
+                        ),
+                    )
+                except Exception:
+                    # The gateway may have accepted the order before an
+                    # exception or lost acknowledgement. Retain the durable
+                    # claim and the unresolved management state; a subsequent
+                    # reconciliation must not dispatch a duplicate STOP.
+                    self._management_incomplete.add(symbol)
+                    continue
                 if result.protection_active:
                     self._management_incomplete.discard(symbol)
                     performance_diagnostics.record_protection_event(
