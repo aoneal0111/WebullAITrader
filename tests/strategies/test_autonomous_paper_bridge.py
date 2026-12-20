@@ -942,7 +942,9 @@ def test_recovered_position_management_uses_durable_lifecycle_without_context(tm
     )
     recovered = AutonomousPaperExecutionBridge(second.trading_service, second.order_command_factory, order_book=second.order_book, position_quantity_source=lambda _symbol: Decimal("100"))
     assert recovered.reconcile() is AutonomousPaperReadiness.READY
-    assert recovered.management_readiness("PMI") is AutonomousManagementReadiness.RECOVERED_READY
+    # Ownership survives, but absent management context and missing STOP
+    # must not be represented as verified recovery readiness.
+    assert recovered.management_readiness("PMI") is AutonomousManagementReadiness.RECONCILIATION_REQUIRED
     second.close()
 
 
