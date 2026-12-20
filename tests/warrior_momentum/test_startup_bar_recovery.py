@@ -2946,6 +2946,57 @@ def test_missing_durable_store_blocks_recovered_stop_dispatch():
 
 
 
+
+def test_protective_gateway_failure_is_not_classified_as_rejection():
+    """The bridge preserves the uncertainty of a failed gateway ACK."""
+    from types import SimpleNamespace
+    from app.order_placement import OrderPlacementDecision
+    from app.strategies.warrior_momentum.autonomous_paper import (
+        PaperExitSubmissionFailureReason,
+    )
+
+    bridge, trading, commands, _, _ = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    commands.create_placement_request.return_value = object()
+    trading.place_order.return_value = SimpleNamespace(
+        success=False, decision=OrderPlacementDecision.GATEWAY_FAILURE,
+    )
+    decision = bridge._place_exit(
+        "SYNTH", 100, Decimal("9"), "STOP",
+        "WARRIOR_MOMENTUM_V1|SYNTH|campaign",
+    )
+    assert decision.failure_reason is PaperExitSubmissionFailureReason.GATEWAY_ACK_UNCERTAIN
+    assert decision.protection_active is False
+    assert "SYNTH" in bridge._management_incomplete
+    trading.place_order.assert_called_once()
+
+
+def test_protective_explicit_rejection_is_distinct_from_uncertain_ack():
+    from types import SimpleNamespace
+    from app.order_placement import OrderPlacementDecision
+    from app.strategies.warrior_momentum.autonomous_paper import (
+        PaperExitSubmissionFailureReason,
+    )
+
+    bridge, trading, commands, _, _ = (
+        _synthetic_active_paper_protection_fixture(missing_stop=True)
+    )
+    commands.create_placement_request.return_value = object()
+    trading.place_order.return_value = SimpleNamespace(
+        success=False, decision=OrderPlacementDecision.ORDER_REJECTED,
+    )
+    decision = bridge._place_exit(
+        "SYNTH", 100, Decimal("9"), "STOP",
+        "WARRIOR_MOMENTUM_V1|SYNTH|campaign",
+    )
+    assert decision.failure_reason is PaperExitSubmissionFailureReason.GATEWAY_REJECTED
+    assert decision.protection_active is False
+    assert "SYNTH" in bridge._management_incomplete
+    trading.place_order.assert_called_once()
+
+
+
 def test_recovered_missing_stop_explicit_rejection_remains_unresolved(tmp_path):
     """Even a rejected fake dispatch cannot bypass its previously claimed intent."""
     from types import SimpleNamespace
