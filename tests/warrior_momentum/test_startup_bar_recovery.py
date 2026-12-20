@@ -3058,6 +3058,54 @@ def test_durable_protective_intent_claim_survives_store_restart(tmp_path):
         restarted.close()
 
 
+
+def test_protective_stop_intent_inventory_is_read_only_and_restart_stable(tmp_path):
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+
+    path = tmp_path / "inventory.sqlite3"
+    first = DurablePaperExecutionStore(path, account_id="synthetic-paper-only")
+    try:
+        assert first.protective_stop_intents() == ()
+        assert first.claim_protective_stop_intent(
+            lifecycle_id="synthetic|A|one", symbol="SYNTH",
+        )
+        before = first.protective_stop_intents()
+        assert len(before) == 1
+        assert before[0]["lifecycle_id"] == "synthetic|A|one"
+        assert before[0]["symbol"] == "SYNTH"
+        assert before[0]["role"] == "STOP"
+        assert before[0]["campaign_id"] == first.active_campaign_id
+        assert before[0]["claimed_at"]
+        assert first.protective_stop_intents() == before
+        assert not first.claim_protective_stop_intent(
+            lifecycle_id="synthetic|A|one", symbol="SYNTH",
+        )
+    finally:
+        first.close()
+    restarted = DurablePaperExecutionStore(path, account_id="synthetic-paper-only")
+    try:
+        assert restarted.protective_stop_intents() == before
+        assert not restarted.claim_protective_stop_intent(
+            lifecycle_id="synthetic|A|one", symbol="SYNTH",
+        )
+    finally:
+        restarted.close()
+
+
+def test_closed_store_refuses_protective_intent_inventory(tmp_path):
+    import pytest
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+
+    store = DurablePaperExecutionStore(
+        tmp_path / "closed-inventory.sqlite3",
+        account_id="synthetic-paper-only",
+    )
+    store.close()
+    with pytest.raises(RuntimeError):
+        store.protective_stop_intents()
+
+
+
 def test_recovered_missing_stop_durable_intent_prevents_repeat_dispatch(tmp_path):
     """Retry after uncertain gateway ACK never invokes a second placement."""
     from types import SimpleNamespace
