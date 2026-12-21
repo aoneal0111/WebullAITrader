@@ -10,17 +10,15 @@ from app.market_data.models import MarketEvent, MarketEventType, QuotePayload
 pytestmark = pytest.mark.usefixtures("historical_intelligence_artifact")
 
 
-def test_explicit_paper_warrior_and_controller_share_subscribed_quote_confirmation(
+def test_native_paper_warrior_and_controller_share_subscribed_quote_confirmation(
     monkeypatch, tmp_path,
 ):
-    from app.equity_overhaul.paper_experiment import create, load, PaperExperiment, ACCOUNT_SIZING_PROFILE
+    from app.equity_overhaul.paper_experiment import create, load, PaperExperiment
     from app.strategies.warrior_momentum.paper_stream_quote import PaperStreamQuoteSource
-    import app.asset_modules.grok_warrior_control as control
     from app.market_data.models import TradePayload
     now = datetime(2026, 11, 16, 18, tzinfo=UTC)
     root = tmp_path/'operation'
-    create(root, clock=lambda:now, profile=ACCOUNT_SIZING_PROFILE,
-           continuous=True, extended_sessions=True, clock_tolerance=True)
+    create(root, clock=lambda:now, profile='CENT_EXECUTABLE_V3')
     path, spec = load(root/'experiment.json', clock=lambda:now)
     operation = PaperExperiment(path, spec, clock=lambda:now)
     configuration = load_configuration({
@@ -35,7 +33,6 @@ def test_explicit_paper_warrior_and_controller_share_subscribed_quote_confirmati
     monkeypatch.setattr(desktop_module, 'load_configuration', lambda:configuration)
     import app.equity_overhaul.paper_experiment as experiments
     monkeypatch.setattr(experiments, 'configured', lambda *a:operation)
-    monkeypatch.setattr(control, 'bind', lambda *a, **k:None)
     captured = {}
     original_factory = desktop_module.create_desktop_runtime_service
     def runtime_factory(*args, **kwargs):
