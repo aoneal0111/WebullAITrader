@@ -43,3 +43,15 @@ Grok may read **bounded, sanitized, immutable** session evidence after trades; i
 - Current prototype covers one long round-trip and does not yet aggregate partials, multiple fills, reopened campaigns, short sales, or crypto-specific microstructure.
 - Evidence ingestion, schedule, model prompt execution, GUI research dashboard, automatic report generation, proposal storage, walk-forward evaluator and guarded promotion are **not yet implemented**.
 - PR #161 startup/cancellation and durable protective STOP gates remain independent blockers. Operational Atlas startup stays NOT AUTHORIZED; LIVE remains disabled.
+
+## Missed opportunity module — December 21, 2026
+
+`app.asset_modules.grok_missed_opportunity_research` adds deterministic, research-only attribution for **non-entered** native Atlas opportunities, using externally provided as-of signals, decision reasons, timestamps and bounded quote evidence. It does not open scanner, broker, journal or news databases.
+
+- A candidate is qualified *as of the decision* only when the signal, quote observation and visible ask-side size existed before that decision.
+- The later high bid is an explicitly labeled **hindsight** observation, not a hypothetical fill or strategy win.
+- Unqualified, thin-depth, stale, late-observed and post-decision catalyst evidence cannot justify an earlier entry.
+- Session counts include all missed setups, including losing moves; the analyzer does not cherry-pick positive outcomes.
+- Results remain research-only. No model call, order route, strategy setting or self-modifying workflow is added.
+
+**Remaining integration gates:** prove journal coverage and terminal trade attribution, implement bounded sanitized read-only report export, ensure Grok has no trading authority in desktop production wiring, and test shadow/walk-forward improvements before any PAPER promotion. The new module has no runtime import path and CI is needed before claiming validation.
