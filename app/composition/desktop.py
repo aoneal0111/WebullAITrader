@@ -597,7 +597,7 @@ def create_desktop_composition(
     _composition_startup_phase(_startup_started, "warrior_sidecar_constructed")
     # No Grok native-review producer, director or provider can attach to an
     # execution bridge. Post-session research consumes immutable exports only.
-    _composition_startup_phase(_startup_started, "warrior_control_bound")
+    _composition_startup_phase(_startup_started, "native_only_execution_bound")
     if paper_trading_commands is not None:
         _composition_startup_phase(_startup_started, "warrior_lifecycle_restore_started")
         warrior_forward_sidecar.restore_execution_lifecycles(
