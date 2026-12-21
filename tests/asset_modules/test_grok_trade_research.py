@@ -68,6 +68,14 @@ def test_future_news_not_attributed_to_earlier_trade():
     assert review_completed_trade(trade(), [q]).available_catalysts == ()
 
 
+def test_pre_entry_news_is_attributed_even_when_entry_could_not_be_qualified():
+    q = quote(1, "9.9", "10.0", eligible=False,
+              catalyst="SEC-123", published=T, seen=T + timedelta(seconds=30))
+    result = review_completed_trade(trade(), [q])
+    assert result.available_catalysts == ("SEC-123",)
+    assert result.entry_timing == "UNVERIFIED"
+
+
 def test_cannot_observe_quote_or_news_before_publication():
     with pytest.raises(ValueError, match="before its event"):
         EvidenceQuote(T, T - timedelta(seconds=1), D("9"), D("10"), D("100"), D("100"))
