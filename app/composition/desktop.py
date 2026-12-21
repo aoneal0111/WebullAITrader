@@ -193,6 +193,10 @@ def create_desktop_composition(
     # Reject legacy model-directed entries before constructing any provider,
     # account controller or background order-review worker.
     require_native_trading_with_research_only_grok(operational_configuration)
+    if os.environ.get("ATLAS_GROK_EXECUTION_TRIAL", "").strip():
+        raise ValueError(
+            "GROK_EXECUTION_TRIAL_RETIRED: Grok is post-trade research only"
+        )
     # Inspect the experiment manifest before constructing its mutable
     # attempt ledger or starting a journal/provider worker. Legacy Grok
     # execution profiles must be rejected without touching their database.
