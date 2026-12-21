@@ -34,10 +34,12 @@ def test_eod_report_separates_actual_and_illustrative_and_is_deterministic():
     trade, missed = prepared()
     first = build_session_research_report(date(2026, 12, 17), [trade], [missed],
                                           evidence_manifest_sha256=HASH,
-                                          journal_verified=True)
+                                          journal_verified=True,
+                                          missed_opportunity_inventory_complete=True)
     second = build_session_research_report(date(2026, 12, 17), [trade], [missed],
                                            evidence_manifest_sha256=HASH,
-                                           journal_verified=True)
+                                           journal_verified=True,
+                                           missed_opportunity_inventory_complete=True)
     assert first == second
     assert first["actual"]["realized_pnl"] == "5.0"
     assert first["missed_opportunities"]["reviewed"] == 1
