@@ -2,7 +2,6 @@ from __future__ import annotations
 from app.asset_modules.paper_profiles import GROK_CONTROL_PROFILES
 
 import logging
-import os
 from types import SimpleNamespace
 from time import monotonic
 from collections.abc import Callable, Sequence
@@ -189,22 +188,23 @@ def create_desktop_composition(
         )
 
     operational_configuration = load_configuration()
-    from .grok_research_boundary import require_native_trading_with_research_only_grok
+    from .grok_research_boundary import (
+        require_native_trading_with_research_only_grok,
+        legacy_grok_execution_trial_requested,
+        configured_equity_experiment_path,
+    )
     # Reject legacy model-directed entries before constructing any provider,
     # account controller or background order-review worker.
     require_native_trading_with_research_only_grok(operational_configuration)
-    if os.environ.get("ATLAS_GROK_EXECUTION_TRIAL", "").strip():
+    if legacy_grok_execution_trial_requested():
         raise ValueError(
             "GROK_EXECUTION_TRIAL_RETIRED: Grok is post-trade research only"
         )
     # Inspect the experiment manifest before constructing its mutable
     # attempt ledger or starting a journal/provider worker. Legacy Grok
     # execution profiles must be rejected without touching their database.
-    from app.equity_overhaul.paper_experiment import (
-        ENV as EQUITY_EXPERIMENT_ENV,
-        load as load_equity_experiment_manifest,
-    )
-    experiment_path = os.environ.get(EQUITY_EXPERIMENT_ENV, "").strip()
+    from app.equity_overhaul.paper_experiment import load as load_equity_experiment_manifest
+    experiment_path = configured_equity_experiment_path()
     if experiment_path:
         _, experiment_spec = load_equity_experiment_manifest(
             experiment_path, allow_expired=True,
@@ -597,7 +597,7 @@ def create_desktop_composition(
     _composition_startup_phase(_startup_started, "warrior_sidecar_constructed")
     # No Grok native-review producer, director or provider can attach to an
     # execution bridge. Post-session research consumes immutable exports only.
-    _composition_startup_phase(_startup_started, "native_only_execution_bound")
+    _composition_startup_phase(_startup_started, "warrior_control_bound")
     if paper_trading_commands is not None:
         _composition_startup_phase(_startup_started, "warrior_lifecycle_restore_started")
         warrior_forward_sidecar.restore_execution_lifecycles(
