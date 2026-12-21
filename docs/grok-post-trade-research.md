@@ -88,3 +88,14 @@ Grok is strictly **optional**. Atlas's native trading, STOP protection, executio
 `grok_research_session.assemble_post_session_research` now guarantees the deterministic native Atlas post-session report is assembled **before** any optional Grok enrichment is considered. Missing provider verification, a disabled analyst, provider exceptions and malformed answers leave the same base report and hash. When the journal or scanner opportunity inventory is incomplete, even a verified Grok callback is skipped. Tests explicitly compare output across disabled, unverified, throwing and successful model paths.
 
 This is pure offline composition, **not** a daemon, scheduler, or trading-thread callback. The integration layer must run Grok as a separate externally time-bounded post-session worker, leaving Atlas's trading process independent. A model request that hangs cannot be allowed to block Atlas shutdown; no such worker has been activated yet.
+
+## Independent bounded Grok subprocess — December 21, 2026
+
+`app.asset_modules.grok_isolated_research.run_isolated_grok_research` is an **explicit, opt-in, offline-only** launcher for `python -m app.asset_modules.grok_offline_worker`. It does not run in the normal Atlas desktop. The caller must first freeze and verify the session report independently.
+
+- The subprocess receives only Grok-specific credential/model variables and a minimal OS environment, never Webull/broker variables, trading flags, Python injection variables or the main process's full environment.
+- The launcher enforces a 1–30 second wall timeout (25 seconds by default), bounded JSON input/output, and always produces research-only `UNAVAILABLE` if the worker fails, times out, cannot verify credentials, or returns invalid content. No fallback to native execution occurs.
+- The child uses the existing Grok API client in the `LEARNING` role with a strict structured research schema and sends **only allowlisted retrospective report fields**. Any extra top-level fields are excluded from the model context.
+- The model can propose at most 12 text hypotheses and a bounded narrative; any order instructions, strategy changes, risk overrides or permission fields are discarded.
+- The adapter is not attached to Atlas startup, shutdown, trading threads or EOD automation. A separate operator-invoked post-session process may call it after frozen evidence is available. No actual network calls or account/order access were made in development.
+- No operational startup is authorized, and PR #161's STOP safety remains blocked until independently proven.
