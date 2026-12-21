@@ -215,7 +215,7 @@ class ForwardCaptureStore:
                 if cancelled is not None and cancelled():
                     raise RuntimeError("Warrior bar recovery cancelled")
                 try:
-                    rows = cursor.fetchmany(256)
+                    rows = cursor.fetchmany(32)
                 except sqlite3.OperationalError:
                     if cancelled is not None and cancelled():
                         raise RuntimeError("Warrior bar recovery cancelled") from None
