@@ -187,6 +187,10 @@ def create_desktop_composition(
         )
 
     operational_configuration = load_configuration()
+    from .grok_research_boundary import require_native_trading_with_research_only_grok
+    # Reject legacy model-directed entries before constructing any provider,
+    # account controller or background order-review worker.
+    require_native_trading_with_research_only_grok(operational_configuration)
     from app.asset_modules.daily_research import configured_research
     daily_research = configured_research(operational_configuration, configuration.runtime_mode, observer_context_tap)
     if daily_research is not None:
@@ -203,8 +207,8 @@ def create_desktop_composition(
     from app.composition.learning_collection import create_learning_collector
     learning_collector = create_learning_collector(operational_configuration,
         configuration.runtime_mode, paper_persistence_path=paper_persistence_path)
-    from .grok_paper import create_grok_paper_suite, bind_grok_paper_entries
-    grok_suite = create_grok_paper_suite(operational_configuration, configuration.runtime_mode, clock=paper_clock)
+    # Grok has no PAPER execution suite in the post-trade research architecture.
+    grok_suite = None
     intelligence_composition = create_desktop_intelligence_composition(
         operational_configuration=operational_configuration,
     )
@@ -213,6 +217,7 @@ def create_desktop_composition(
     warrior_strategy_config = intelligence_composition.warrior_strategy_config
     from app.equity_overhaul.paper_experiment import configured as configured_equity_experiment
     equity_experiment = configured_equity_experiment(operational_configuration, configuration.runtime_mode.value)
+    require_native_trading_with_research_only_grok(operational_configuration, equity_experiment)
     if equity_experiment is not None:
         if daily_research is None:raise ValueError('EXPERIMENT_RECORDING_NOT_AVAILABLE')
         def capture_ready():
@@ -569,13 +574,9 @@ def create_desktop_composition(
         observability=warrior_observability,
     )
     _composition_startup_phase(_startup_started, "warrior_sidecar_constructed")
-    from app.asset_modules.grok_warrior_control import bind as bind_warrior_control
-    bind_warrior_control(warrior_forward_sidecar,autonomous_paper_bridge,paper_controller_service,
-        equity_experiment,shared_strategy_ownership,operational_configuration,clock=paper_clock or utc_now)
-    _composition_startup_phase(_startup_started, "warrior_control_bound")
-    if grok_suite is not None:
-        bind_grok_paper_entries(warrior_forward_sidecar, grok_suite, paper_controller_service,
-            autonomous_paper_bridge, clock=paper_clock or utc_now)
+    # No Grok native-review producer, director or provider can attach to an
+    # execution bridge. Post-session research consumes immutable exports only.
+    _composition_startup_phase(_startup_started, "native_only_execution_bound")
     if paper_trading_commands is not None:
         _composition_startup_phase(_startup_started, "warrior_lifecycle_restore_started")
         warrior_forward_sidecar.restore_execution_lifecycles(
