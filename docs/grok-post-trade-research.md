@@ -63,3 +63,11 @@ Grok may read **bounded, sanitized, immutable** session evidence after trades; i
 Evidence completeness is **fail-closed**: both the source journal verification and a separately proven complete scanner opportunity inventory must be explicitly true. Reviewing one missed setup does not establish full-market coverage. This interface performs no file I/O and does not itself verify the manifest or schedule an end-of-day run.
 
 The existing live Grok-native-review and director execution paths are **not** disabled in this prototype branch. Future activation must explicitly cut their desktop execution bindings, preserve native Atlas entry/exit authority, test that Grok cannot submit/cancel orders, and separately validate PR #161 startup and protective STOP safeguards.
+
+## Desktop responsibility boundary — implementation checkpoint (December 21, 2026)
+
+The desktop composition now binds **native Warrior and Quick Scalper only**. It does not construct or attach a Grok order-approval suite, a Grok director, or a Grok native-review producer. `app.composition.grok_research_boundary.require_native_trading_with_research_only_grok` rejects old `grok_paper_entries_enabled` mode and `GROK_WARRIOR_V5` / `GROK_WARRIOR_ACCOUNT_V6` experiment profiles rather than converting those profiles silently to native risk settings. These historical modules remain in the repository solely for source history and isolated legacy tests; the new desktop has no order-control import or invocation of them.
+
+**Migration requirement:** remove the legacy Grok trading mode/profile from an **isolated** PAPER configuration and validate the native strategy/STOP recovery before starting any account-connected Atlas. Do not repurpose an existing experiment path or mutate its database. Never assume a native configuration is safe solely because Grok execution is unbound. PR #161's operational startup and order-reconciliation barriers remain in force.
+
+Grok research activation itself is not yet a live desktop feature: journal materialization, a separate sanitized provider batch, nightly scheduling and review-only report delivery remain outstanding. Neither Grok text nor counterfactual quotes may update native strategies automatically.
