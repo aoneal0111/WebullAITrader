@@ -142,10 +142,12 @@ def review_completed_trade(
     realized = (trade.exit_price - trade.entry_price) * trade.quantity
     capture = (max(Decimal(0), realized) / observed_profit * Decimal(100)
                if observed_profit is not None and observed_profit > 0 else None)
-    catalysts = tuple(sorted({q.catalyst_id for q in earlier
+    # News may precede the trade even when no earlier executable entry was
+    # qualified. Never attribute a catalyst first seen after the actual BUY.
+    catalysts = tuple(sorted({q.catalyst_id for q in evidence
         if q.catalyst_id is not None
-        and q.catalyst_published_at <= q.catalyst_observed_at
-        and q.catalyst_observed_at <= trade.entry_at}))
+        and q.at <= q.observed_at <= trade.entry_at
+        and q.catalyst_published_at <= q.catalyst_observed_at <= trade.entry_at}))
     signals = tuple(sorted({code for q in earlier for code in q.signal_codes}))
     return ReviewResult(
         trade_id=trade.trade_id,
