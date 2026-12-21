@@ -1,0 +1,45 @@
+# Grok as Atlas's post-trade research analyst
+
+Status: DESIGN + OFFLINE ANALYZER PROTOTYPE. This branch does **not** change desktop runtime wiring or operational account settings.
+
+## Responsibility boundary
+
+Atlas native Warrior and Quick Scalper alone decide entry, position size, protective STOP, profit targets, emergency exits, and whether to trade. Grok must not be a pre-order approval gate, signal originator, order-router, account-risk override, STOP manager, or source of LIVE authorization. Historical Grok-directed execution remains only as legacy evidence until explicitly removed and migration tests pass.
+
+Grok may read **bounded, sanitized, immutable** session evidence after trades; it generates hypotheses, confidence grades, and review narratives, not executable commands. The analyst process must have no broker credentials, portfolio mutation capability, or access to secrets.
+
+## Minimum event record per trade and missed opportunity
+
+- Stable trade/campaign/lifecycle ID, symbol, native strategy, setup, exact order and fill timestamps, intended vs filled quantity, bid/ask/depth and quote age, spread, slippage, entry authorization/decision lineage, and cancellation/replacement reasons.
+- Native scanner candidate snapshots (including non-traded opportunities) with time first qualified, setup geometry, VWAP/volume/RVOL/catalyst observations, whether an entry was executable, and the reason it was not taken.
+- Event-time and **observed-at** timestamps for every quote, news story, halt state, SEC event, and catalyst; provenance and availability must be verifiable. News first seen after a fill must not explain the original entry.
+- Actual stop/target order ID, subsequent amendments, partial fills, realized P&L, maximum favorable/adverse quote excursion, potential profit given back, exit reason, execution acknowledgment uncertainty, data gaps, and disabled or degraded subsystems.
+- Evidence quality (observed, inferred, stale, missing), strategy and configuration hashes, sample window, and explicit timezone.
+
+## Timing and profitability reviews
+
+1. Entry: classify earliest qualifying **as-of** setup, elapsed time to actual BUY, quote/depth eligibility, spread-adjusted alternative ask, and blockers such as stale data or risk gate. Never use future bars to mark a past signal eligible.
+2. Position: compare maximum observed quote move, drawdown, partial profit retention, duration, unrealized-to-realized giveback, and whether the stop was confirmed for the authoritative share count.
+3. Exit: compare SELL fill with executable-side bids observed while the position was open, plus post-exit moves in an **explicit hindsight-only** section. Separate premature exits from correctly disciplined stops.
+4. Attribution: group by strategy, session, symbol liquidity, catalyst category, entry delay, and exit rule across many trades. Single-trade counterfactual improvements must not be treated as proven profits.
+5. Misses: apply the same as-of signals to qualified, rejected, canceled, late and never-entered opportunities, including those that would have lost.
+
+## Daily pipeline (future integration)
+
+- At session close, freeze the completed PAPER ledger, scanner decision lineage, quote stream and source timestamps in an immutable evidence manifest; hash source artifacts and retain evidence. Never query the operational SQLite/WAL/SHM files as test inputs.
+- Deterministic offline analyzer first produces review features and auditability status. It must remain useful when Grok is OFF, unavailable, rate-limited or out of budget.
+- A **separate, explicitly enabled** bounded Grok batch job reads only sanitized summaries, cites evidence IDs, rejects unsupported claims, and proposes one narrow change per hypothesis.
+- Queue proposals for replay on untouched out-of-sample data: win rate, expectancy, MFE/MAE capture, entry delay, slippage, holding time, drawdown and stop coverage. Include losses, rejected setups, costs and competing selection biases.
+- Stage winning proposals to SHADOW, then controlled PAPER A/B with fixed rollout and rollback criteria. Never automatically edit source, thresholds, risk rules or LIVE behavior based on model text. Each promotion requires passing regression/STOP safety gates and explicit operator approval.
+
+## Prototype API
+
+`app.asset_modules.grok_trade_research.review_completed_trade` accepts explicit completed-fill data and chronologically sorted quote/signal/catalyst evidence. Its return values are **research-only**. Alternative entry prices are quoted asks; exit prices are quoted bids with sufficient visible size, not hypothetical fills. No LLM, external API, broker or database dependency. Tests cover stale and thin quotes, future catalyst leakage, absent evidence, and chronology.
+
+## Guardrails / known limitations
+
+- Historical best price is subject to hindsight/selection bias. Improvement figures are illustrations, not realized P&L or promises.
+- Bid/ask quote size does not guarantee queue priority, venue routing, partial fills or actual fillability; use actual spread, latency and historical executable replay before promotion.
+- Current prototype covers one long round-trip and does not yet aggregate partials, multiple fills, reopened campaigns, short sales, or crypto-specific microstructure.
+- Evidence ingestion, schedule, model prompt execution, GUI research dashboard, automatic report generation, proposal storage, walk-forward evaluator and guarded promotion are **not yet implemented**.
+- PR #161 startup/cancellation and durable protective STOP gates remain independent blockers. Operational Atlas startup stays NOT AUTHORIZED; LIVE remains disabled.
