@@ -82,3 +82,9 @@ Grok is strictly **optional**. Atlas's native trading, STOP protection, executio
 - Actual network timeouts must be enforced by the eventual **separate offline batch process**. The synchronous helper is not to be called on any trading thread. No scheduled provider job or automated batch runner has been wired yet.
 - A **legacy Grok-trading configuration** (`grok_paper_entries_enabled`, old model-director experiment profiles or `ATLAS_GROK_EXECUTION_TRIAL`) is intentionally refused as an incompatible/safety-sensitive configuration; this is **not** ordinary missing Grok verification. Migrate these settings explicitly to native-only PAPER before operator-authorized startup.
 - Missing STOP protection, live trading flags, invalid broker state or failed PAPER safety gates must still block unsafe trading; *only* Grok research failures are non-blocking.
+
+## Offline session coordination — December 21, 2026
+
+`grok_research_session.assemble_post_session_research` now guarantees the deterministic native Atlas post-session report is assembled **before** any optional Grok enrichment is considered. Missing provider verification, a disabled analyst, provider exceptions and malformed answers leave the same base report and hash. When the journal or scanner opportunity inventory is incomplete, even a verified Grok callback is skipped. Tests explicitly compare output across disabled, unverified, throwing and successful model paths.
+
+This is pure offline composition, **not** a daemon, scheduler, or trading-thread callback. The integration layer must run Grok as a separate externally time-bounded post-session worker, leaving Atlas's trading process independent. A model request that hangs cannot be allowed to block Atlas shutdown; no such worker has been activated yet.
