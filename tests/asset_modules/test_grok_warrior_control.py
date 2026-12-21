@@ -156,40 +156,30 @@ def test_explicit_native_scalper_freshness_does_not_inherit_grok_warrior_deadlin
     assert not rejected.success and service.last_reason=='PROVIDER_QUOTE_NOT_CURRENT'
 
 
-@pytest.mark.parametrize('profile,continuous',[('GROK_WARRIOR_V5',False),('GROK_WARRIOR_ACCOUNT_V6',False),('GROK_WARRIOR_ACCOUNT_V6',True)])
+@pytest.mark.parametrize('profile,continuous',[('GROK_WARRIOR_V5',False),
+    ('GROK_WARRIOR_ACCOUNT_V6',False),('GROK_WARRIOR_ACCOUNT_V6',True)])
 @pytest.mark.parametrize('extended',[False,True])
-def test_real_desktop_profile_binds_only_warrior_and_starts_no_model_before_operator_start(tmp_path,monkeypatch,historical_intelligence_artifact,extended,profile,continuous):
+def test_real_desktop_rejects_legacy_grok_director_without_order_mutation(
+        tmp_path,monkeypatch,historical_intelligence_artifact,extended,profile,continuous):
     from app.configuration import load_configuration
     import app.composition.desktop as desktop_module
-    import app.asset_modules.grok_warrior_control as control_module
-    from tests.test_support.session_clock import create_session_paper_composition
     from app.equity_overhaul.paper_experiment import ENV
-    root=tmp_path/'desktop-trial';create(root,profile=profile,extended_sessions=extended,continuous=continuous)
+    root=tmp_path/'desktop-trial'
+    create(root,profile=profile,extended_sessions=extended,continuous=continuous)
     monkeypatch.setenv(ENV,str(root/'experiment.json'))
-    config=load_configuration({'WEBULL_TRADING_ENVIRONMENT':'PAPER','LIVE_TRADING_ENABLED':'false',
-        'ATLAS_DAILY_RESEARCH_ENABLED':'true','WARRIOR_FORWARD_PAPER_ENABLED':'true','QUICK_SCALPER_ENABLED':'true',
-        'ATLAS_PAPER_CONTROLLER_ENABLED':'true','ATLAS_GROK_PAPER_ENTRIES_ENABLED':'false',
+    config=load_configuration({'WEBULL_TRADING_ENVIRONMENT':'PAPER',
+        'LIVE_TRADING_ENABLED':'false','ATLAS_DAILY_RESEARCH_ENABLED':'true',
+        'WARRIOR_FORWARD_PAPER_ENABLED':'true','QUICK_SCALPER_ENABLED':'true',
+        'ATLAS_PAPER_CONTROLLER_ENABLED':'true',
+        'ATLAS_GROK_PAPER_ENTRIES_ENABLED':'false',
         'WARRIOR_FORWARD_CAPTURE_PATH':str(tmp_path/'capture.sqlite3')})
     monkeypatch.setattr(desktop_module,'load_configuration',lambda:config)
-    client=Mock();client.model='grok-4.7'
-    monkeypatch.setattr(control_module,'configured_client',lambda *a,**kw:client)
-    graph=desktop_module.create_desktop_composition(paper_persistence_path=tmp_path/'paper.sqlite3')
-    try:
-        c=graph.warrior_forward_sidecar._grok_warrior_control
-        assert c is not None and not c.active()
-        assert c.continuous==continuous
-        assert c.account_sizing==(profile=='GROK_WARRIOR_ACCOUNT_V6')
-        assert graph.quick_scalper_runtime.risk_config==graph.warrior_forward_sidecar.strategy_config.risk
-        assert (graph.quick_scalper_runtime.risk_config.maximum_quantity>10)==c.account_sizing
-        assert ('AFTER_HOURS' in graph.warrior_forward_sidecar.strategy_config.entry.allowed_sessions)==extended
-        assert ('AFTER_HOURS' in graph.quick_scalper_runtime.config.allowed_sessions)==extended
-        assert ('AFTER_HOURS' in c.entry_sessions)==extended
-        assert graph.quick_scalper_runtime._paper_entry_reviewer is None
-        assert graph.paper_controller_service.native_scalper_quote_age_seconds==5
-        assert not graph.equity_paper_experiment.grok_execution
-        client.request.assert_not_called()
-        assert not c._thread
-    finally:graph.close(timeout_seconds=1)
+    with pytest.raises(ValueError,match='GROK_CONTROL_PROFILE_RETIRED'):
+        desktop_module.create_desktop_composition(
+            paper_persistence_path=tmp_path/'paper.sqlite3')
+    assert not (tmp_path/'paper.sqlite3').exists()
+    assert not (tmp_path/'capture.sqlite3').exists()
+
 
 
 def test_manual_control_launcher_is_explicit_and_has_no_duplicate_observer_launcher(tmp_path,monkeypatch):
