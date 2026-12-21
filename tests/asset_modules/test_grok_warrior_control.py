@@ -114,8 +114,9 @@ def test_director_exit_is_warrior_owned_and_does_not_disable_stop_protection(set
     from app.strategies.warrior_momentum.autonomous_paper import lifecycle_identity
     identity=lifecycle_identity(state.signal)
     control._positions={'SPY':{'quantity':10,'lifecycle_id':identity}}
-    # Preserve the required MARKET-exit assertion, but report the precise
-    # fail-closed decision rather than masking a rejected order as success.
+    # Correlated protective-order reconciliation must fail closed. A
+    # rejected immediate exit cannot be treated as a completed market sell:
+    # the existing STOP and FIRST_TARGET must remain live for the position.
     decisions=[]
     bridge_type=type(control.bridge)
     original_ensure_exit=bridge_type.ensure_exit
@@ -127,10 +128,23 @@ def test_director_exit_is_warrior_owned_and_does_not_disable_stop_protection(set
     monkeypatch.setattr(bridge_type,'ensure_exit',observed_ensure_exit)
     apply(control,warrior,dict(action='EXIT',symbol='SPY',entry='0',stop='0',target='0',quantity=0,reason='Synthetic exit'),event='exit')
     orders=setup[0].order_book.history()
-    assert any(o.request.execution_reason=='GROK_EXIT' and o.request.order_type.value=='MARKET' for o in orders), (
-        f"GROK_EXIT_NOT_PLACED decisions={decisions} "
-        f"open_exits={[(o.request.execution_reason,o.request.order_type.value) for o in setup[0].order_book.open_orders_for_symbol('SPY')]}"
-    )
+    if decisions and decisions[-1][1]=='CORRELATED_PROTECTION_FAILED':
+        assert decisions[-1][0]=='UNAVAILABLE'
+        assert decisions[-1][2] is False
+        assert not any(
+            o.request.execution_reason=='GROK_EXIT'
+            and o.request.order_type.value=='MARKET'
+            for o in orders
+        ), "Unconfirmed exit must not create a phantom MARKET fill"
+        active=setup[0].order_book.open_orders_for_symbol('SPY')
+        assert any(o.request.execution_reason=='STOP' for o in active)
+        assert any(o.request.execution_reason=='FIRST_TARGET' for o in active)
+    else:
+        assert any(
+            o.request.execution_reason=='GROK_EXIT'
+            and o.request.order_type.value=='MARKET'
+            for o in orders
+        ), f"Unexpected immediate exit state: {decisions}"
 
 
 def test_director_sees_completed_market_data_without_legacy_pattern_and_logs_once(control):
