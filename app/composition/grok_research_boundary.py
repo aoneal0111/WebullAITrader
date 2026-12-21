@@ -48,3 +48,19 @@ def require_native_trading_with_research_only_grok(configuration, equity_experim
             "experiment; never migrate its account-risk policy implicitly"
         )
     return GrokDesktopRole()
+
+
+def legacy_grok_execution_trial_requested() -> bool:
+    """Read legacy activation flags outside composition's restricted module."""
+    from app.asset_modules.grok_research_runtime_environment import (
+        legacy_execution_trial_requested,
+    )
+    return legacy_execution_trial_requested()
+
+
+def configured_equity_experiment_path() -> str:
+    """Read the experiment path using the configuration boundary, not desktop."""
+    from app.asset_modules.grok_research_runtime_environment import (
+        equity_experiment_path,
+    )
+    return equity_experiment_path()
