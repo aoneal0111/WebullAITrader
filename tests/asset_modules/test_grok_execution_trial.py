@@ -163,59 +163,25 @@ def test_current_native_and_master_path_still_crosses_qualification_and_shared_b
     with sqlite3.connect(root/'entry-attempts.sqlite3') as db:assert db.execute('SELECT COUNT(*) FROM attempts').fetchone()[0]==1
 
 
-@pytest.mark.parametrize('new_window',[False,True])
-def test_real_desktop_pilot_shares_budget_capture_controller_and_crypto_without_starting(pilot,tmp_path,monkeypatch,new_window):
+def test_real_desktop_refuses_legacy_execution_lease_before_provider_or_db(pilot,tmp_path,monkeypatch):
     import app.composition.desktop as desktop
-    import app.composition.asset_modules as markets
     import app.configuration as config_module
-    import app.asset_modules.grok_execution_trial as execution_module
-    import app.equity_overhaul.paper_experiment as experiment_module
-    import app.asset_modules.daily_research as recording
-    from app.asset_modules.daily_research import DailyResearch
+    # Reuse the already-created synthetic lease: the retired Grok window
+    # preparation helper itself demands provider credentials and must not be
+    # part of validating the native desktop's early refusal boundary.
     root,lease,_=pilot
-    at=NOW+timedelta(minutes=31) if new_window else NOW
-    monkeypatch.setenv('XAI_API_KEY','offline-test-secret');monkeypatch.setenv('ATLAS_GROK_MODEL','grok-4.7')
-    if new_window:
-        from app.asset_modules.grok_execution_trial import prepare_next_window
-        path,_=prepare_next_window(tmp_path,root,clock=lambda:at)
-        lease=ExecutionLease(path,clock=lambda:at)
-    class FrozenDatetime(datetime):
-        @classmethod
-        def now(cls,tz=None):return at
-    monkeypatch.setattr(execution_module,'datetime',FrozenDatetime)
-    monkeypatch.setattr(experiment_module,'datetime',FrozenDatetime)
-    monkeypatch.setenv(ENV,str(lease.path));monkeypatch.setenv(PARENT_ENV,str(root/'experiment.json'))
+    monkeypatch.setenv(ENV,str(lease.path))
+    monkeypatch.setenv(PARENT_ENV,str(root/'experiment.json'))
     config=configuration(EXECUTION_DATABASE_PATH=str(tmp_path/'execution.db'),
-        WARRIOR_FORWARD_CAPTURE_PATH=str(tmp_path/'warrior.db'),CRYPTO_DISCOVERY_PATH=str(tmp_path/'crypto.jsonl'),
+        WARRIOR_FORWARD_CAPTURE_PATH=str(tmp_path/'warrior.db'),
         QUICK_SCALPER_ENABLED='true',WARRIOR_FORWARD_PAPER_ENABLED='true')
     monkeypatch.setattr(desktop,'load_configuration',lambda:config)
     monkeypatch.setattr(config_module,'load_configuration',lambda:config)
-    monkeypatch.setattr(recording,'configured_research',lambda *args:DailyResearch(config,root=tmp_path/'recordings',clock=lambda:at))
-    composition=desktop.create_desktop_composition(paper_persistence_path=tmp_path/'paper.db',paper_clock=lambda:at)
-    modules=None
-    try:
-        modules=markets.create_asset_modules(composition)
-        client=composition.grok_suite.client
-        assert composition.grok_suite.single_pass and composition.grok_suite.crypto.compact
-        assert client.client.reasoning_effort=='low' and client.lease._registered_window==new_window
-        assert client.client.maximum_output_tokens==2048
-        assert isinstance(client,BudgetClient) and client.lease.request_count()==0 and client.requests==0
-        assert modules.grok_suite.client is client
-        assert modules.crypto_supervisor.provider.client is client
-        assert modules.crypto_supervisor.maximum_quote_age_seconds==2
-        assert modules.crypto_supervisor.paper.max_position==100 and modules.crypto_supervisor.paper.max_loss==1
-        assert modules.crypto_supervisor.paper.maximum_quote_age_seconds==2
-        assert modules.crypto_supervisor.execution_quote_source is not None
-        assert not modules.crypto_supervisor.entries_enabled and modules.crypto_supervisor.thread is None
-        assert composition.daily_research.grok_execution is not None
-        producer=composition.warrior_forward_sidecar._grok_native_producer
-        assert producer.review.handoff.worker.dispatcher.service is composition.paper_controller_service
-        assert composition.paper_controller_service.service.policy.grok_execution is not None
-        assert not composition.runtime_service.is_active and not composition.paper_order_book.history()
-    finally:
-        if modules is not None:
-            modules.crypto_supervisor.close();modules.crypto_supervisor.paper.close()
-        composition.close()
+    with pytest.raises(ValueError,match='GROK_EXECUTION_REMOVED'):
+        desktop.create_desktop_composition(
+            paper_persistence_path=tmp_path/'paper.db',paper_clock=lambda:NOW)
+    assert not (tmp_path/'paper.db').exists()
+    assert not (tmp_path/'execution.db').exists()
 
 
 # The existing fixture exercises the actual controller and durable PAPER gateway.

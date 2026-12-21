@@ -1,4 +1,4 @@
-"""Offline composition proof for Warrior subscribed quote confirmation."""
+"""Offline proof native Warrior and PAPER controller share their quote source."""
 from datetime import UTC, datetime
 from decimal import Decimal as D
 import pytest
@@ -10,17 +10,14 @@ from app.market_data.models import MarketEvent, MarketEventType, QuotePayload
 pytestmark = pytest.mark.usefixtures("historical_intelligence_artifact")
 
 
-def test_explicit_paper_warrior_and_controller_share_subscribed_quote_confirmation(
+def test_native_paper_warrior_and_controller_share_subscribed_quote_confirmation(
     monkeypatch, tmp_path,
 ):
-    from app.equity_overhaul.paper_experiment import create, load, PaperExperiment, ACCOUNT_SIZING_PROFILE
-    from app.strategies.warrior_momentum.paper_stream_quote import PaperStreamQuoteSource
-    import app.asset_modules.grok_warrior_control as control
-    from app.market_data.models import TradePayload
+    from app.equity_overhaul.paper_experiment import create, load, PaperExperiment
+    from app.strategies.warrior_momentum.execution_quote import WebullExecutionQuoteSource
     now = datetime(2026, 11, 16, 18, tzinfo=UTC)
     root = tmp_path/'operation'
-    create(root, clock=lambda:now, profile=ACCOUNT_SIZING_PROFILE,
-           continuous=True, extended_sessions=True, clock_tolerance=True)
+    create(root, clock=lambda:now, profile='CENT_EXECUTABLE_V3')
     path, spec = load(root/'experiment.json', clock=lambda:now)
     operation = PaperExperiment(path, spec, clock=lambda:now)
     configuration = load_configuration({
@@ -35,7 +32,6 @@ def test_explicit_paper_warrior_and_controller_share_subscribed_quote_confirmati
     monkeypatch.setattr(desktop_module, 'load_configuration', lambda:configuration)
     import app.equity_overhaul.paper_experiment as experiments
     monkeypatch.setattr(experiments, 'configured', lambda *a:operation)
-    monkeypatch.setattr(control, 'bind', lambda *a, **k:None)
     captured = {}
     original_factory = desktop_module.create_desktop_runtime_service
     def runtime_factory(*args, **kwargs):
@@ -47,21 +43,16 @@ def test_explicit_paper_warrior_and_controller_share_subscribed_quote_confirmati
     try:
         sidecar = composition.warrior_forward_sidecar
         source = sidecar._execution_quote_source
-        assert isinstance(source, PaperStreamQuoteSource)
+        # Native PAPER does not inherit the Grok account profile's special
+        # stream-only clock policy. Its standard execution quote source is
+        # intentionally shared with the controller and native scalper.
+        assert isinstance(source, WebullExecutionQuoteSource)
         assert composition.paper_controller_service.quote_source is source
-        assert composition.paper_controller_service.scalper_quote_source is not source
-        assert source.maximum_entry_age_seconds == D(2)
-        # Evidence reaches the source through desktop's actual event observer.
-        observer = captured['observer']
-        trade = MarketEvent(1, now, 'XYZ', 'webull', MarketEventType.TRADE,
-                            TradePayload(D('10'), D('100'), 'fixture'))
-        quote = MarketEvent(2, now, 'XYZ', 'webull', MarketEventType.QUOTE,
-                            QuotePayload(D('9.99'), D('10.01'), D('100'), D('100')))
-        observer(trade)
-        observer(quote)
-        source.rest = lambda symbol: (_ for _ in ()).throw(AssertionError('REST not needed'))
-        confirmed = source('XYZ')
-        assert confirmed.bid_timestamp == now
-        assert confirmed.bid == D('9.99')
+        assert composition.paper_controller_service.scalper_quote_source is source
+        assert sidecar._grok_warrior_control is None
+        assert sidecar._grok_native_producer is None
+        assert composition.grok_suite is None
+        # Construction is offline; no broker quote request is made here.
+        assert not composition.paper_order_book.history()
     finally:
         composition.close(timeout_seconds=1.0)
