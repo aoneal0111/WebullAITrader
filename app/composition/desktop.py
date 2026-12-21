@@ -2,6 +2,8 @@ from __future__ import annotations
 from app.asset_modules.paper_profiles import GROK_CONTROL_PROFILES
 
 import logging
+import os
+from types import SimpleNamespace
 from time import monotonic
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -191,6 +193,21 @@ def create_desktop_composition(
     # Reject legacy model-directed entries before constructing any provider,
     # account controller or background order-review worker.
     require_native_trading_with_research_only_grok(operational_configuration)
+    # Inspect the experiment manifest before constructing its mutable
+    # attempt ledger or starting a journal/provider worker. Legacy Grok
+    # execution profiles must be rejected without touching their database.
+    from app.equity_overhaul.paper_experiment import (
+        ENV as EQUITY_EXPERIMENT_ENV,
+        load as load_equity_experiment_manifest,
+    )
+    experiment_path = os.environ.get(EQUITY_EXPERIMENT_ENV, "").strip()
+    if experiment_path:
+        _, experiment_spec = load_equity_experiment_manifest(
+            experiment_path, allow_expired=True,
+        )
+        require_native_trading_with_research_only_grok(
+            operational_configuration, SimpleNamespace(spec=experiment_spec),
+        )
     from app.asset_modules.daily_research import configured_research
     daily_research = configured_research(operational_configuration, configuration.runtime_mode, observer_context_tap)
     if daily_research is not None:
