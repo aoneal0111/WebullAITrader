@@ -163,15 +163,13 @@ def test_current_native_and_master_path_still_crosses_qualification_and_shared_b
     with sqlite3.connect(root/'entry-attempts.sqlite3') as db:assert db.execute('SELECT COUNT(*) FROM attempts').fetchone()[0]==1
 
 
-@pytest.mark.parametrize('new_window',[False,True])
-def test_real_desktop_refuses_legacy_execution_lease_before_provider_or_db(pilot,tmp_path,monkeypatch,new_window):
+def test_real_desktop_refuses_legacy_execution_lease_before_provider_or_db(pilot,tmp_path,monkeypatch):
     import app.composition.desktop as desktop
     import app.configuration as config_module
-    from app.asset_modules.grok_execution_trial import prepare_next_window
+    # Reuse the already-created synthetic lease: the retired Grok window
+    # preparation helper itself demands provider credentials and must not be
+    # part of validating the native desktop's early refusal boundary.
     root,lease,_=pilot
-    if new_window:
-        path,_=prepare_next_window(tmp_path,root,clock=lambda:NOW+timedelta(minutes=31))
-        lease=ExecutionLease(path,clock=lambda:NOW+timedelta(minutes=31))
     monkeypatch.setenv(ENV,str(lease.path))
     monkeypatch.setenv(PARENT_ENV,str(root/'experiment.json'))
     config=configuration(EXECUTION_DATABASE_PATH=str(tmp_path/'execution.db'),
