@@ -55,3 +55,11 @@ Grok may read **bounded, sanitized, immutable** session evidence after trades; i
 - Results remain research-only. No model call, order route, strategy setting or self-modifying workflow is added.
 
 **Remaining integration gates:** prove journal coverage and terminal trade attribution, implement bounded sanitized read-only report export, ensure Grok has no trading authority in desktop production wiring, and test shadow/walk-forward improvements before any PAPER promotion. The new module has no runtime import path and CI is needed before claiming validation.
+
+## Deterministic research-session report — December 21, 2026
+
+`app.asset_modules.grok_session_research_report.build_session_research_report` assembles reviewed completed trades and missed opportunities into a canonical, content-hashed research report. It contains actual realized P&L, entry-delay classifications, retrospective price illustrations, missed setup counts and evidence manifest reference. It exposes no trading instructions or provider calls.
+
+Evidence completeness is **fail-closed**: both the source journal verification and a separately proven complete scanner opportunity inventory must be explicitly true. Reviewing one missed setup does not establish full-market coverage. This interface performs no file I/O and does not itself verify the manifest or schedule an end-of-day run.
+
+The existing live Grok-native-review and director execution paths are **not** disabled in this prototype branch. Future activation must explicitly cut their desktop execution bindings, preserve native Atlas entry/exit authority, test that Grok cannot submit/cancel orders, and separately validate PR #161 startup and protective STOP safeguards.
