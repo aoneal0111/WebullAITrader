@@ -71,3 +71,14 @@ The desktop composition now binds **native Warrior and Quick Scalper only**. It 
 **Migration requirement:** remove the legacy Grok trading mode/profile from an **isolated** PAPER configuration and validate the native strategy/STOP recovery before starting any account-connected Atlas. Do not repurpose an existing experiment path or mutate its database. Never assume a native configuration is safe solely because Grok execution is unbound. PR #161's operational startup and order-reconciliation barriers remain in force.
 
 Grok research activation itself is not yet a live desktop feature: journal materialization, a separate sanitized provider batch, nightly scheduling and review-only report delivery remain outstanding. Neither Grok text nor counterfactual quotes may update native strategies automatically.
+
+## Research availability must not affect Atlas — December 21, 2026
+
+Grok is strictly **optional**. Atlas's native trading, STOP protection, execution cancellation, startup and shutdown must not wait for an API key, model authentication, provider verification, network health, billing, rate limits, model responses or research analysis. Research availability is not an entry, exit, risk or runtime-readiness gate.
+
+- Desktop source no longer constructs the Grok native-review suite/director. The daily capture constructor no longer constructs or verifies a Grok execution lease.
+- `app.asset_modules.grok_optional_research.optional_grok_research` is a **post-session-only** pure research enrichment boundary. DISABLED or UNAVAILABLE returns without invoking an unverified analyst. A throwing model callback produces an unavailable research outcome rather than a trading exception. Arbitrary provider output cannot generate orders, alter risk settings or authorize strategy promotion.
+- The deterministic journal/report pipeline remains independently useful if Grok is unavailable.
+- Actual network timeouts must be enforced by the eventual **separate offline batch process**. The synchronous helper is not to be called on any trading thread. No scheduled provider job or automated batch runner has been wired yet.
+- A **legacy Grok-trading configuration** (`grok_paper_entries_enabled`, old model-director experiment profiles or `ATLAS_GROK_EXECUTION_TRIAL`) is intentionally refused as an incompatible/safety-sensitive configuration; this is **not** ordinary missing Grok verification. Migrate these settings explicitly to native-only PAPER before operator-authorized startup.
+- Missing STOP protection, live trading flags, invalid broker state or failed PAPER safety gates must still block unsafe trading; *only* Grok research failures are non-blocking.
