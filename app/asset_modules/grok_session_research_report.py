@@ -30,6 +30,7 @@ def build_session_research_report(
     *,
     evidence_manifest_sha256: str,
     journal_verified: bool,
+    missed_opportunity_inventory_complete: bool = False,
 ) -> dict[str, object]:
     """Produce one bounded evidence-linked, non-executable report.
 
@@ -42,8 +43,8 @@ def build_session_research_report(
             or len(evidence_manifest_sha256) != 64
             or any(ch not in "0123456789abcdef" for ch in evidence_manifest_sha256)):
         raise ValueError("evidence manifest SHA-256 required")
-    if type(journal_verified) is not bool:
-        raise ValueError("explicit journal verification required")
+    if type(journal_verified) is not bool or type(missed_opportunity_inventory_complete) is not bool:
+        raise ValueError("explicit evidence verification required")
     trades = tuple(completed)
     misses = tuple(missed)
     if len(trades) > 10000 or len(misses) > 10000:
@@ -89,7 +90,8 @@ def build_session_research_report(
         session_date=session_date.isoformat(),
         evidence_manifest_sha256=evidence_manifest_sha256,
         journal_verified=journal_verified,
-        evidence_complete=bool(journal_verified and misses),
+        missed_opportunity_inventory_complete=missed_opportunity_inventory_complete,
+        evidence_complete=journal_verified and missed_opportunity_inventory_complete,
         actual=dict(completed_trades=summary.completed_trades,
                     winners=summary.winners, losers=summary.losers, flat=summary.flat,
                     realized_pnl=_decimal(summary.realized_pnl)),
