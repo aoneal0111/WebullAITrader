@@ -99,3 +99,13 @@ This is pure offline composition, **not** a daemon, scheduler, or trading-thread
 - The model can propose at most 12 text hypotheses and a bounded narrative; any order instructions, strategy changes, risk overrides or permission fields are discarded.
 - The adapter is not attached to Atlas startup, shutdown, trading threads or EOD automation. A separate operator-invoked post-session process may call it after frozen evidence is available. No actual network calls or account/order access were made in development.
 - No operational startup is authorized, and PR #161's STOP safety remains blocked until independently proven.
+
+## Frozen report batch — December 21, 2026
+
+`python -m app.asset_modules.grok_research_batch --report <frozen-report.json> --output <new-research-result.json> --grok off|on` is an **explicit offline-only** research batch entry point. It must be run from an operator-selected export directory after source-journal and missed-opportunity-inventory verification, never from Atlas's desktop startup/shutdown or an operational database.
+
+- Validates the deterministic report SHA-256, research-only/non-executing schema and explicit evidence completeness before allowing model analysis. The report is read-only, bounded to 64 KiB, and symlink inputs are refused.
+- Refuses overwriting any existing output, including its own input. Results are written separately and declare zero orders, strategy changes or trading authority.
+- With Grok OFF or unavailable, a deterministic report still exists and an `UNAVAILABLE` or `DISABLED` research artifact can be recorded. No provider verification is an Atlas trading prerequisite.
+- An external future scheduler can invoke this command after freezing daily evidence; it must never attach to Atlas's runtime process, GUI, order gateway or STOP/exit shutdown.
+- This step **does not** yet provide an automatic scheduler or evidence-materialization job. It has no access to historical/operational SQLite files and no permission to mutate live or PAPER orders.
