@@ -59,3 +59,5 @@ def test_desktop_source_has_no_grok_execution_binding():
     assert "bind_grok_paper_entries(" not in text
     assert "create_grok_paper_suite(" not in text
     assert "require_native_trading_with_research_only_grok(operational_configuration)" in text
+    assert "GROK_EXECUTION_TRIAL_RETIRED" in text
+    assert "load_equity_experiment_manifest(" in text
