@@ -4,7 +4,7 @@ from decimal import Decimal as D
 import pytest
 
 from app.asset_modules.grok_trade_research import (
-    CompletedTrade, EvidenceQuote, review_completed_trade,
+    CompletedTrade, EvidenceQuote, review_completed_trade, summarize_session,
 )
 
 
@@ -100,3 +100,23 @@ def test_unsorted_evidence_and_invalid_fills_rejected():
     with pytest.raises(ValueError, match="valid filled"):
         CompletedTrade("bad", "XYZ", T, T + timedelta(minutes=1),
                        D("NaN"), D("10"), D("100"))
+
+
+def test_end_of_session_rollup_uses_actual_pnl_and_requires_missed_coverage():
+    winner = review_completed_trade(trade(), [
+        quote(1, "9.9", "10", eligible=True, signals=("VOLUME",)),
+    ])
+    loser_trade = CompletedTrade("paper-2", "XYZ", T + timedelta(minutes=3),
+                                T + timedelta(minutes=12), D("10.50"),
+                                D("10.25"), D("100"))
+    loser = review_completed_trade(loser_trade, ())
+    summary = summarize_session((winner, loser))
+    assert summary.completed_trades == 2
+    assert (summary.winners, summary.losers, summary.flat) == (1, 1, 0)
+    assert summary.realized_pnl == D("25")
+    assert summary.late_entry_candidates == 1
+    assert summary.unverifiable_entry_timing == 1
+    assert summary.missed_opportunity_coverage == "MISSING_MISSED_OPPORTUNITY_EVIDENCE"
+    assert not summary.promotion_authorized
+    with pytest.raises(ValueError, match="duplicate"):
+        summarize_session((winner, winner))
