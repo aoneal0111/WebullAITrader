@@ -63,10 +63,18 @@ def analyze_report(report: dict) -> dict:
         raise ValueError("PROVIDER_NOT_CONFIGURED")
     client.maximum_requests = 1
     client.role_cooldown_seconds = 0
+    # Strictly select research fields. Unknown top-level keys, order payloads,
+    # credentials and opaque source metadata cannot enter the provider prompt.
     context = {
         "mode": "PAPER",
         "purpose": "POST_TRADE_RESEARCH_ONLY",
-        "research": report,
+        "research": {
+            key: report[key] for key in (
+                "session_date", "actual", "entry_diagnostics",
+                "missed_opportunities", "trades", "missed_setups",
+                "limitations",
+            ) if key in report
+        },
     }
     return client.request("LEARNING", INSTRUCTION, context, SCHEMA)
 
