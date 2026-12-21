@@ -88,3 +88,19 @@ def test_unverified_or_executable_report_is_not_accepted():
         optional_grok_research(
             {"research_only": True, "promotion_authorized": True},
             enabled=True, provider_verified=True)
+
+
+def test_daily_recording_and_desktop_do_not_verify_grok_before_native_trading():
+    # Independent source-boundary regression: no model credential or provider
+    # request is constructed by desktop startup or the capture constructor.
+    from pathlib import Path
+    from app.composition import desktop
+    from app.asset_modules import daily_research
+
+    desktop_text = Path(desktop.__file__).read_text(encoding="utf-8")
+    research_text = Path(daily_research.__file__).read_text(encoding="utf-8")
+    assert "create_grok_paper_suite(" not in desktop_text
+    assert "bind_grok_paper_entries(" not in desktop_text
+    assert "bind_warrior_control(" not in desktop_text
+    assert "configured_execution(configuration" not in research_text
+    assert "self.grok_execution=None" in research_text
