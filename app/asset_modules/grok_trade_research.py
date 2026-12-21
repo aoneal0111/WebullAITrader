@@ -171,3 +171,57 @@ def review_completed_trade(
             "No direct strategy changes, trade decisions, broker calls or live authorization.",
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionResearchSummary:
+    """Deterministic end-of-session rollup; no model or order execution."""
+
+    completed_trades: int
+    winners: int
+    losers: int
+    flat: int
+    realized_pnl: Decimal
+    late_entry_candidates: int
+    unverifiable_entry_timing: int
+    catalysts_observed: tuple[str, ...]
+    missed_opportunity_coverage: str
+    promotion_authorized: bool = False
+
+
+def summarize_session(
+    reviews: Iterable[ReviewResult],
+    *,
+    missed_opportunities_reviewed: bool = False,
+) -> SessionResearchSummary:
+    """Aggregate actual fills, not hindsight counterfactual profits.
+
+    'Missed opportunities reviewed' is a provenance declaration, not a
+    substitute for the missing-opportunity scanner evidence itself.
+    """
+    items = tuple(reviews)
+    if any(not item.research_only or item.promotion_authorized for item in items):
+        raise ValueError("session reviews must remain research-only")
+    keys = [(item.trade_id, item.symbol) for item in items]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate trade identity in session review")
+    return SessionResearchSummary(
+        completed_trades=len(items),
+        winners=sum(item.realized_pnl > 0 for item in items),
+        losers=sum(item.realized_pnl < 0 for item in items),
+        flat=sum(item.realized_pnl == 0 for item in items),
+        realized_pnl=sum((item.realized_pnl for item in items), Decimal(0)),
+        late_entry_candidates=sum(
+            item.entry_timing == "LATER_THAN_OBSERVED_SIGNAL" for item in items
+        ),
+        unverifiable_entry_timing=sum(
+            item.entry_timing == "UNVERIFIED" for item in items
+        ),
+        catalysts_observed=tuple(sorted({
+            catalyst for item in items for catalyst in item.available_catalysts
+        })),
+        missed_opportunity_coverage=(
+            "REVIEWED_SEPARATELY" if missed_opportunities_reviewed else
+            "MISSING_MISSED_OPPORTUNITY_EVIDENCE"
+        ),
+    )
