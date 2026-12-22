@@ -477,13 +477,16 @@ def create_desktop_composition(
         quarantine_ok = qualified_equity_service.quarantine_working_buys(
             paper_trading_commands.order_book, paper_trading_commands.order_command_factory)
         _composition_startup_phase(_startup_started, "working_buy_quarantine_completed")
-        # A failed or uncertain BUY cancellation must stop startup before any
-        # subsequent protective-order placement, amendment, or cancellation.
-        # Recovery must never proceed past an unconfirmed quarantine result.
-        if not quarantine_ok:
-            paper_trading_commands.close()
-            raise RuntimeError("Unqualified working BUY cancellation is unconfirmed; desktop startup stopped")
-        autonomous_paper_bridge.reconcile_protection()
+        # This is the last startup gate before potentially order-mutating
+        # STOP recovery. Failed/uncertain BUY quarantine forbids that dispatch.
+        from .paper_startup_quarantine_gate import (
+            reconcile_protection_after_confirmed_quarantine,
+        )
+        reconcile_protection_after_confirmed_quarantine(
+            quarantine_ok=quarantine_ok,
+            close_commands=paper_trading_commands.close,
+            reconcile_protection=autonomous_paper_bridge.reconcile_protection,
+        )
         _composition_startup_phase(_startup_started, "protection_reconciliation_completed")
         scalper_execution_quote_source=execution_quote_source
         if equity_experiment is not None and equity_experiment.spec.get('scalper_clock_policy'):
