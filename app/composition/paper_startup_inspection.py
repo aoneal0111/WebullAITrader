@@ -63,6 +63,10 @@ def inspect_disposable_paper_startup(
         persistence_path=str(candidate), order_mutations_enabled=False,
     )
     try:
+        # Do not trust the factory argument alone: verify the actual gateway
+        # dispatch policy before reading restored orders or claiming isolation.
+        if commands.gateway.order_mutations_enabled is not False:
+            raise RuntimeError("INSPECTION_GATEWAY_MUTATION_FIREWALL_NOT_ACTIVE")
         report = inspect_paper_order_book(
             commands.order_book,
             position_quantity_source=lambda _symbol: 0,
