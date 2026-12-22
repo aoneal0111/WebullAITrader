@@ -75,7 +75,7 @@ def test_valid_suite_constructs_zero_network_requests(tmp_path, monkeypatch):
     assert ai.master.client is ai.client
 
 
-def test_real_desktop_composition_shares_suite_with_crypto_without_activation(tmp_path, monkeypatch):
+def test_real_desktop_rejects_legacy_grok_execution_without_provider_or_orders(tmp_path, monkeypatch):
     import app.composition.desktop as module
     import app.composition.asset_modules as markets
     import app.configuration as configuration_module
@@ -83,23 +83,13 @@ def test_real_desktop_composition_shares_suite_with_crypto_without_activation(tm
     credentials(monkeypatch)
     monkeypatch.setattr(module, 'load_configuration', lambda: c)
     monkeypatch.setattr(configuration_module, 'load_configuration', lambda: c)
-    monkeypatch.setattr(markets, 'configured_suite', lambda: pytest.fail('Second provider constructed'))
-    composition = module.create_desktop_composition(paper_persistence_path=tmp_path / 'paper.db', paper_clock=lambda: NOW)
-    modules = markets.create_asset_modules(composition)
-    try:
-        assert composition.grok_suite is modules.grok_suite
-        assert modules.crypto_supervisor.provider is composition.grok_suite.crypto
-        assert composition.grok_suite.client.requests == 0
-        sidecar = composition.warrior_forward_sidecar
-        assert sidecar._grok_native_producer.review.handoff.worker.dispatcher.service is composition.paper_controller_service
-        assert not sidecar.grok_native_execution_permitted()
-        assert not composition.runtime_service.is_active
-        assert modules.crypto_supervisor.thread is None
-        assert not composition.paper_order_book.history()
-    finally:
-        modules.crypto_supervisor.close()
-        modules.crypto_supervisor.paper.close()
-        composition.close()
+    monkeypatch.setattr(markets, 'configured_suite',
+                        lambda: pytest.fail('Second provider constructed'))
+    with pytest.raises(ValueError, match='GROK_EXECUTION_REMOVED'):
+        module.create_desktop_composition(
+            paper_persistence_path=tmp_path / 'paper.db', paper_clock=lambda: NOW)
+    assert not (tmp_path / 'paper.db').exists()
+
 
 
 def test_factory_restarts_fresh_native_review_and_retains_shared_provider(setup, tmp_path):

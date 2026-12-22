@@ -134,7 +134,9 @@ def test_composition_rejects_unsafe_capture_before_provider_construction(monkeyp
     config=SimpleNamespace(environment=SimpleNamespace(value='PAPER'),
         live_trading_enabled=flag=='live_trading_enabled',grok_paper_entries_enabled=flag=='grok_paper_entries_enabled')
     monkeypatch.setattr(desktop,'load_configuration',lambda:config)
-    with pytest.raises(ValueError,match='safe PAPER flags'):
+    expected = ('GROK_EXECUTION_REMOVED' if flag=='grok_paper_entries_enabled'
+                else 'safe PAPER flags')
+    with pytest.raises(ValueError,match=expected):
         desktop.create_desktop_composition(observer_context_tap=SpyTap())
 
 
