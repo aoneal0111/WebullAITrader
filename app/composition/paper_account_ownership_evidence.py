@@ -44,9 +44,17 @@ def compare_offline_paper_ownership(
         if age < 0 or age > maximum_age_seconds:
             problems.append("ACCOUNT_SNAPSHOT_NOT_FRESH")
     # A missing symbol in an account export is not automatically proof of zero.
-    local_symbols = set(local_positions) | set(local_stops)
-    account_symbols = set(account_positions) | set(account_stops)
-    if local_symbols != account_symbols:
+    local_position_symbols = set(local_positions)
+    account_position_symbols = set(account_positions)
+    local_stop_symbols = set(local_stops)
+    account_stop_symbols = set(account_stops)
+    local_symbols = local_position_symbols | local_stop_symbols
+    account_symbols = account_position_symbols | account_stop_symbols
+    # A STOP record cannot substitute for a missing position inventory row.
+    # Compare each source independently so overlapping order symbols cannot
+    # mask incomplete account position or working-order exports.
+    if (local_position_symbols != account_position_symbols
+        or local_stop_symbols != account_stop_symbols):
         problems.append("ACCOUNT_LOCAL_SYMBOL_SCOPE_MISMATCH")
     for symbol in sorted(local_symbols | account_symbols):
         lq = _quantity(local_positions.get(symbol))
