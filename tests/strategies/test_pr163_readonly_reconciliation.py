@@ -79,7 +79,7 @@ def test_active_synthetic_position_requires_authoritative_stop_evidence(tmp_path
     path = tmp_path / "position.sqlite3"
     first = create_session_paper_composition(
         persistence_path=path,
-        position_quantity_source=lambda _symbol: Decimal("25"),
+        position_quantity_source=lambda _symbol: Decimal("0"),
     )
     try:
         bridge = AutonomousPaperExecutionBridge(
