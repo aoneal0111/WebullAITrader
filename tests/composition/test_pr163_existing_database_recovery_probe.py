@@ -93,10 +93,22 @@ def test_recovery_probe_rejects_unsafe_configuration(tmp_path, monkeypatch, flag
     database = root / "recovery.sqlite3"
     _seed_existing_order(database)
     monkeypatch.setattr(desktop, "load_configuration", lambda: _configuration(flags))
-    with pytest.raises(ValueError, match="RECOVERY_PROBE_SAFE_PAPER_CONFIGURATION_REQUIRED"):
+    monkeypatch.setattr(desktop, "create_desktop_intelligence_composition", _deny)
+    monkeypatch.setattr(desktop, "create_desktop_market_services", _deny)
+    # The configuration loader itself refuses LIVE without mandatory LIVE
+    # settings. That earlier rejection is the correct fail-closed boundary;
+    # do not supply LIVE credentials merely to reach the probe's own guard.
+    expected = (
+        "missing required live settings"
+        if flags.get("WEBULL_TRADING_ENVIRONMENT") == "LIVE"
+        else "RECOVERY_PROBE_SAFE_PAPER_CONFIGURATION_REQUIRED"
+    )
+    original_bytes = database.read_bytes()
+    with pytest.raises(ValueError, match=expected):
         desktop.create_desktop_composition(
             startup_recovery_probe_only=True, paper_persistence_path=database,
         )
+    assert database.read_bytes() == original_bytes
 
 
 def test_recovery_probe_rejects_injected_broker(tmp_path, monkeypatch):
