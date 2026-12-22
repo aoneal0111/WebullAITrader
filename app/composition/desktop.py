@@ -171,6 +171,7 @@ def create_desktop_composition(
     paper_persistence_path: str | Path | None = None,
     paper_clock: Callable[[], datetime] | None = None,
     startup_inspection_only: bool = False,
+    startup_recovery_probe_only: bool = False,
     catalyst_providers: Sequence[object] = (),
     shadow_runtime_factory: Callable[..., SecShadowRuntimeComposition] = create_sec_shadow_runtime,
     observer_context_tap: object | None = None,
@@ -189,6 +190,25 @@ def create_desktop_composition(
         )
 
     operational_configuration = load_configuration()
+    if startup_recovery_probe_only and startup_inspection_only:
+        raise ValueError("ONLY_ONE_STARTUP_PROBE_ALLOWED")
+    if startup_recovery_probe_only:
+        from .paper_recovery_probe import probe_disposable_paper_recovery
+        # Exercise restored synthetic orders through the actual desktop
+        # entrypoint, but never reach broker construction or normal recovery.
+        probe_disposable_paper_recovery(
+            paper_persistence_path,
+            runtime_mode=configuration.runtime_mode.value,
+            environment=operational_configuration.environment.value,
+            live_trading_enabled=operational_configuration.live_trading_enabled,
+            warrior_enabled=operational_configuration.warrior_forward_paper_enabled,
+            scalper_enabled=operational_configuration.quick_scalper_enabled,
+            driver_factory=driver_factory,
+            placement_runtime=placement_runtime,
+            cancellation_runtime=cancellation_runtime,
+            order_book=paper_order_book,
+        )
+        raise AssertionError("RECOVERY_PROBE_MUST_NOT_RETURN_TO_OPERATIONAL_STARTUP")
     if startup_inspection_only:
         from .paper_startup_inspection import inspect_disposable_paper_startup
         # Aborts *before* building the desktop broker driver, PAPER recovery,
