@@ -13,7 +13,7 @@ from decimal import Decimal
 _TERMINAL = frozenset({"FILLED", "CANCELLED", "REJECTED", "EXPIRED"})
 
 
-def inspect_paper_order_book(order_book, *, position_quantity_source) -> dict[str, object]:
+def inspect_paper_order_book(\n    order_book, *, position_quantity_source, inventory_symbols=(),\n) -> dict[str, object]:
     """Return category/count evidence; never call execution or mutation ports.
 
     A nonzero position remains blocked even if a STOP appears in the local
@@ -55,7 +55,7 @@ def inspect_paper_order_book(order_book, *, position_quantity_source) -> dict[st
         "working_buy_orders": outstanding_buys,
         "working_stop_orders": working_stops,
         "working_first_target_orders": working_targets,
-        "broker_connected": False,
+        "inventory_scope": "LOCAL_ORDERS_PLUS_EXPLICIT_SYNTHETIC_SYMBOLS",\n        "authoritative_account_inventory_verified": False,\n        "broker_connected": False,
         "order_mutations_attempted": False,
         "order_ownership_verified": False,
         "exact_protection_reconciled": False,
