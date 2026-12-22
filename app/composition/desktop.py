@@ -172,6 +172,7 @@ def create_desktop_composition(
     paper_clock: Callable[[], datetime] | None = None,
     startup_inspection_only: bool = False,
     startup_recovery_probe_only: bool = False,
+    operational_launcher: bool = False,
     catalyst_providers: Sequence[object] = (),
     shadow_runtime_factory: Callable[..., SecShadowRuntimeComposition] = create_sec_shadow_runtime,
     observer_context_tap: object | None = None,
@@ -187,6 +188,16 @@ def create_desktop_composition(
     if (placement_runtime is None) != (cancellation_runtime is None):
         raise ValueError(
             "placement_runtime and cancellation_runtime must be provided together"
+        )
+
+    # The configured GUI launcher has no approved account-authoritative
+    # mutation/reconciliation lease. Refuse it before building a gateway,
+    # opening a broker driver, or beginning order quarantine/protection.
+    # Synthetic test compositions do not set operational_launcher.
+    if operational_launcher:
+        raise RuntimeError(
+            "OPERATIONAL_ATLAS_START_NOT_AUTHORIZED: "
+            "account order ownership and startup mutation lease unverified"
         )
 
     operational_configuration = load_configuration()
