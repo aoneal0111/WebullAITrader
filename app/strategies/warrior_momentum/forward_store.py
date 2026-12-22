@@ -194,9 +194,11 @@ class ForwardCaptureStore:
         the generator if recovery is interrupted so its read connection is freed.
         """
         connection = self._connect()
-        # A sequence scan streams without materializing an ORDER BY temp B-tree.
-        # In particular, a type/time index plus ORDER BY sequence can sort an
-        # entire large capture history before yielding its first row.
+        # Filter unrelated diagnostics in SQLite by the narrow capture type
+        # index before Python row allocation. ORDER BY sequence sorts only the
+        # matching MINUTE_BAR / session rows and keeps legacy fingerprint
+        # inheritance in original record order. Cancellation remains active
+        # during both the indexed lookup and the bounded ordered output.
         if cancelled is not None:
             connection.set_progress_handler(
                 lambda: 1 if cancelled() else 0, 1000,
@@ -206,7 +208,7 @@ class ForwardCaptureStore:
                 raise RuntimeError("Warrior bar recovery cancelled")
             cursor = connection.execute(
                 "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
-                "FROM capture_records NOT INDEXED "
+                "FROM capture_records INDEXED BY capture_type_time "
                 "WHERE record_type IN (?,?) ORDER BY sequence",
                 (CaptureRecordType.MINUTE_BAR.value,
                  CaptureRecordType.OBSERVATION_SESSION.value),
