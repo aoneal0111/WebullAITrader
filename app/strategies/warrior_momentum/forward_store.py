@@ -55,6 +55,12 @@ class ForwardCaptureStore:
                     ON capture_records(record_type, timestamp, sequence);
                 CREATE INDEX IF NOT EXISTS capture_symbol_type_sequence
                     ON capture_records(symbol, record_type, sequence);
+                -- Recovery needs chronological session boundaries and bars,
+                -- never diagnostic payloads. A partial index in sequence
+                -- order avoids both historical full scans and temp sorting.
+                CREATE INDEX IF NOT EXISTS capture_bar_recovery_sequence
+                    ON capture_records(sequence)
+                    WHERE record_type IN ('MINUTE_BAR', 'OBSERVATION_SESSION');
             """)
             row = connection.execute(
                 "SELECT schema_version FROM capture_metadata WHERE singleton=1"
@@ -194,11 +200,10 @@ class ForwardCaptureStore:
         the generator if recovery is interrupted so its read connection is freed.
         """
         connection = self._connect()
-        # Filter unrelated diagnostics in SQLite by the narrow capture type
-        # index before Python row allocation. ORDER BY sequence sorts only the
-        # matching MINUTE_BAR / session rows and keeps legacy fingerprint
-        # inheritance in original record order. Cancellation remains active
-        # during both the indexed lookup and the bounded ordered output.
+        # The partial recovery index contains only bar/session records and is
+        # already ordered by sequence. Unlike the type/time index, it needs
+        # no temporary B-tree and never visits unrelated diagnostic payloads.
+        # Session boundaries retain chronological fingerprint inheritance.
         if cancelled is not None:
             connection.set_progress_handler(
                 lambda: 1 if cancelled() else 0, 1000,
@@ -208,10 +213,9 @@ class ForwardCaptureStore:
                 raise RuntimeError("Warrior bar recovery cancelled")
             cursor = connection.execute(
                 "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
-                "FROM capture_records INDEXED BY capture_type_time "
-                "WHERE record_type IN (?,?) ORDER BY sequence",
-                (CaptureRecordType.MINUTE_BAR.value,
-                 CaptureRecordType.OBSERVATION_SESSION.value),
+                "FROM capture_records INDEXED BY capture_bar_recovery_sequence "
+                "WHERE record_type IN ('MINUTE_BAR','OBSERVATION_SESSION') "
+                "ORDER BY sequence",
             )
             while True:
                 if cancelled is not None and cancelled():
