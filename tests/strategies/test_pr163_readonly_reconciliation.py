@@ -130,3 +130,50 @@ def test_position_without_local_order_history_cannot_appear_safe(tmp_path):
         assert result["operational_start_authorized"] is False
     finally:
         commands.close()
+
+
+def test_recovered_synthetic_stop_is_observed_but_not_ownership_verified(tmp_path, monkeypatch):
+    from app.market_data.models import MarketEvent, MarketEventType, QuotePayload
+    from tests.test_support.session_clock import session_timestamp
+
+    path = tmp_path / "protected-position.sqlite3"
+    first = create_session_paper_composition(
+        persistence_path=path,
+        position_quantity_source=lambda _symbol: Decimal("25"),
+    )
+    try:
+        bridge = AutonomousPaperExecutionBridge(
+            first.trading_service, first.order_command_factory,
+            order_book=first.order_book,
+        )
+        assert bridge.submit_entry(Signal(), 25, Decimal("12.50"))
+        first.gateway.process_market_event(MarketEvent(
+            1, session_timestamp(1), "PMI", "test", MarketEventType.QUOTE,
+            QuotePayload(Decimal("9.99"), Decimal("10"), Decimal("100"), Decimal("100")),
+        ))
+        assert bridge.submit_exit("PMI", 25, Decimal("9.50"), "STOP")
+    finally:
+        first.close()
+
+    recovered = create_session_paper_composition(
+        persistence_path=path,
+        position_quantity_source=lambda _symbol: Decimal("25"),
+    )
+    try:
+        monkeypatch.setattr(recovered.trading_service, "place_order", _deny)
+        monkeypatch.setattr(recovered.trading_service, "cancel_order", _deny)
+        monkeypatch.setattr(recovered.gateway, "amend_protective_stop", _deny)
+        before = recovered.order_book.history()
+        inspection = inspect_paper_order_book(
+            recovered.order_book,
+            position_quantity_source=lambda _symbol: Decimal("25"),
+            inventory_symbols=("PMI",),
+        )
+        assert recovered.order_book.history() == before
+        assert inspection["working_stop_orders"] == 1
+        assert inspection["active_position_symbols"] == 1
+        assert inspection["order_ownership_verified"] is False
+        assert inspection["exact_protection_reconciled"] is False
+        assert inspection["operational_start_authorized"] is False
+    finally:
+        recovered.close()
