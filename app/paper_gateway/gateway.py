@@ -183,6 +183,11 @@ class PaperOrderGateway:
                 self.reconcile_temporal_validity()
 
     @property
+    def order_mutations_enabled(self) -> bool:
+        """Expose the immutable dispatch policy for fail-closed inspection gates."""
+        return self._order_mutations_enabled
+
+    @property
     def order_book(self) -> PaperOrderBook:
         return self._order_book
 
