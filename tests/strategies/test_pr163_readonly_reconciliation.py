@@ -101,6 +101,7 @@ def test_active_synthetic_position_requires_authoritative_stop_evidence(tmp_path
         result = inspect_paper_order_book(
             recovered.order_book,
             position_quantity_source=lambda _symbol: Decimal("25"),
+            inventory_symbols=("PMI",),
         )
         assert recovered.order_book.history() == before
         assert result["active_position_symbols"] == 1
@@ -109,3 +110,23 @@ def test_active_synthetic_position_requires_authoritative_stop_evidence(tmp_path
         assert result["paper_entries_authorized"] is False
     finally:
         recovered.close()
+
+
+def test_position_without_local_order_history_cannot_appear_safe(tmp_path):
+    commands = create_session_paper_composition(
+        persistence_path=tmp_path / "untracked-position.sqlite3",
+    )
+    try:
+        result = inspect_paper_order_book(
+            commands.order_book,
+            position_quantity_source=lambda symbol: Decimal("25") if symbol == "PMI" else Decimal("0"),
+            inventory_symbols=("PMI",),
+        )
+        assert result["orders_seen"] == 0
+        assert result["active_position_symbols"] == 1
+        assert result["working_stop_orders"] == 0
+        assert result["authoritative_account_inventory_verified"] is False
+        assert result["next_gate"] == "ACTIVE_POSITION_REQUIRES_AUTHORITATIVE_PROTECTION_AUDIT"
+        assert result["operational_start_authorized"] is False
+    finally:
+        commands.close()
