@@ -25,7 +25,7 @@ class _Signal:
     lifecycle_id: str = "inspection-flat-stop-001"
 
 
-def test_flat_position_cleanup_cannot_cancel_restored_stop_in_inspection(tmp_path):
+def test_flat_position_cleanup_cannot_cancel_restored_stop_in_inspection(tmp_path, monkeypatch):
     path = tmp_path / "synthetic-flat-stop.sqlite3"
     seed = create_session_paper_composition(
         persistence_path=path,
@@ -59,6 +59,11 @@ def test_flat_position_cleanup_cannot_cancel_restored_stop_in_inspection(tmp_pat
             order_book=inspected.order_book,
             position_quantity_source=lambda _symbol: Decimal("0"),
         )
+        # The bridge computes canonical quantity from durable fills, not the
+        # injected position source. Override only that reducer for this focused
+        # synthetic flat-inventory branch test: the persisted BUY remains filled
+        # and we make no claim about real account reconciliation behavior.
+        monkeypatch.setattr(recovered, "_authoritative_quantity", lambda _symbol: Decimal("0"))
         recovered.begin_reconciliation()
         outcome = recovered.reconcile()
         # Flat inventory plus a restored working SELL invokes cleanup;
