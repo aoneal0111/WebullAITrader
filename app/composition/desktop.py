@@ -170,6 +170,7 @@ def create_desktop_composition(
     paper_order_book: PaperOrderBook | None = None,
     paper_persistence_path: str | Path | None = None,
     paper_clock: Callable[[], datetime] | None = None,
+    startup_inspection_only: bool = False,
     catalyst_providers: Sequence[object] = (),
     shadow_runtime_factory: Callable[..., SecShadowRuntimeComposition] = create_sec_shadow_runtime,
     observer_context_tap: object | None = None,
@@ -188,6 +189,23 @@ def create_desktop_composition(
         )
 
     operational_configuration = load_configuration()
+    if startup_inspection_only:
+        from .paper_startup_inspection import inspect_disposable_paper_startup
+        # Aborts *before* building the desktop broker driver, PAPER recovery,
+        # working-BUY quarantine, protection reconciliation or workers.
+        inspect_disposable_paper_startup(
+            paper_persistence_path,
+            runtime_mode=configuration.runtime_mode.value,
+            environment=operational_configuration.environment.value,
+            live_trading_enabled=operational_configuration.live_trading_enabled,
+            warrior_enabled=operational_configuration.warrior_forward_paper_enabled,
+            scalper_enabled=operational_configuration.quick_scalper_enabled,
+            driver_factory=driver_factory,
+            placement_runtime=placement_runtime,
+            cancellation_runtime=cancellation_runtime,
+            order_book=paper_order_book,
+        )
+        raise AssertionError("INSPECTION_MUST_NOT_RETURN_TO_OPERATIONAL_STARTUP")
     from .grok_research_boundary import (
         require_native_trading_with_research_only_grok,
         legacy_grok_execution_trial_requested,
