@@ -59,7 +59,7 @@ def inspect_disposable_paper_startup(
     )
     from tools.atlas_pr163_readonly_reconciliation import inspect_paper_order_book
 
-    commands = create_paper_trading_command_composition(persistence_path=str(candidate))
+    commands = create_paper_trading_command_composition(\n        persistence_path=str(candidate), order_mutations_enabled=False,\n    )
     try:
         report = inspect_paper_order_book(
             commands.order_book,

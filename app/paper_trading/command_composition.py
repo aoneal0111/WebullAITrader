@@ -112,6 +112,7 @@ def create_paper_trading_command_composition(
     position_quantity_source: Callable[[str], Decimal] | None = None,
     clock: Callable[[], datetime] | None = None,
     persistence_path: str | None = None,
+    order_mutations_enabled: bool = True,
 ) -> PaperTradingCommandComposition:
     """Build an authenticated, active, paper-only trading command graph."""
 
@@ -155,6 +156,7 @@ def create_paper_trading_command_composition(
         "position_average_cost_source": position_average_cost_source,
         "position_quantity_source": position_quantity_source,
         "durable_store": durable_store,
+        "order_mutations_enabled": order_mutations_enabled,
     }
     if clock is not None:
         gateway_arguments["clock"] = clock

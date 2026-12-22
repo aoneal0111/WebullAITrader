@@ -103,6 +103,7 @@ class PaperOrderGateway:
         clock: Clock = utc_now,
         source: str = "desktop-paper-execution",
         durable_store: DurablePaperExecutionStore | None = None,
+        order_mutations_enabled: bool = True,
         maximum_processing_age_seconds: Decimal = (
             DEFAULT_MAXIMUM_PROCESSING_AGE_SECONDS
         ),
@@ -151,6 +152,9 @@ class PaperOrderGateway:
         self._position_quantity_source = position_quantity_source
         self._clock = clock
         self._source = source.strip()
+        if not isinstance(order_mutations_enabled, bool):
+            raise TypeError("order_mutations_enabled must be bool")
+        self._order_mutations_enabled = order_mutations_enabled
         self._durable_store = durable_store
         self._maximum_processing_age_seconds = Decimal(
             maximum_processing_age_seconds
@@ -175,7 +179,8 @@ class PaperOrderGateway:
                     self._event_sink(event)
             # Startup validity reconciliation is part of gateway construction,
             # before the command graph can expose matching or autonomous entry.
-            self.reconcile_temporal_validity()
+            if self._order_mutations_enabled:
+                self.reconcile_temporal_validity()
 
     @property
     def order_book(self) -> PaperOrderBook:
@@ -1586,7 +1591,14 @@ class PaperOrderGateway:
 
     @contextmanager
     def _mutation(self):
-        """Commit state under the lock; invoke external observers after release."""
+        """Commit only when this gateway explicitly permits order mutations.
+
+        Inspection-only gateways load orders but categorically reject all
+        mutation transactions, including automatic startup expiration, order
+        dispatch, stop amendment, and market-event matching.
+        """
+        if not self._order_mutations_enabled:
+            raise RuntimeError("PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED")
         try:
             with self._lock:
                 self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
