@@ -40,7 +40,7 @@ def probe_disposable_paper_recovery(
     # A random existing file is never opened as SQLite. This is an explicitly
     # local test-copy boundary; it must never target an account database.
     with candidate.open("rb") as source:
-        if source.read(16) != b"SQLite format 3\\x00":
+        if source.read(16) != b"SQLite format 3\x00":
             raise ValueError("RECOVERY_PROBE_SQLITE_DATABASE_REQUIRED")
 
     from app.paper_trading.command_composition import (
