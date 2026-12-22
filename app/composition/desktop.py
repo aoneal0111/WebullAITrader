@@ -477,11 +477,14 @@ def create_desktop_composition(
         quarantine_ok = qualified_equity_service.quarantine_working_buys(
             paper_trading_commands.order_book, paper_trading_commands.order_command_factory)
         _composition_startup_phase(_startup_started, "working_buy_quarantine_completed")
-        autonomous_paper_bridge.reconcile_protection()
-        _composition_startup_phase(_startup_started, "protection_reconciliation_completed")
+        # A failed or uncertain BUY cancellation must stop startup before any
+        # subsequent protective-order placement, amendment, or cancellation.
+        # Recovery must never proceed past an unconfirmed quarantine result.
         if not quarantine_ok:
             paper_trading_commands.close()
             raise RuntimeError("Unqualified working BUY cancellation is unconfirmed; desktop startup stopped")
+        autonomous_paper_bridge.reconcile_protection()
+        _composition_startup_phase(_startup_started, "protection_reconciliation_completed")
         scalper_execution_quote_source=execution_quote_source
         if equity_experiment is not None and equity_experiment.spec.get('scalper_clock_policy'):
             from app.strategies.warrior_momentum.paper_stream_quote import PaperStreamQuoteSource, WarriorPaperStreamQuoteSource
