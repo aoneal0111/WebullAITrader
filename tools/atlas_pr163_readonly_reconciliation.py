@@ -23,7 +23,12 @@ def inspect_paper_order_book(
     The supplied position source must be a closed, offline/synthetic read model.
     """
     orders = tuple(order_book.history())
-    symbols = sorted({str(order.symbol) for order in orders})
+    # A local order book cannot enumerate untracked account positions.
+    # Combine explicit synthetic inventory symbols with local order symbols.
+    symbols = sorted(
+        {str(order.symbol) for order in orders}
+        | {str(symbol) for symbol in inventory_symbols}
+    )
     outstanding_buys = 0
     working_stops = 0
     working_targets = 0
