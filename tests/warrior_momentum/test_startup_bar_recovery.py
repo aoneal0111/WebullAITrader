@@ -396,12 +396,21 @@ def test_actual_startup_sql_plans_do_not_sort_historical_payloads(tmp_path, monk
 
     assert len(captured) == 3
     with sqlite3.connect(store.path) as connection:
-        for statement in captured:
+        for position, statement in enumerate(captured):
             plan = connection.execute('EXPLAIN QUERY PLAN ' + statement).fetchall()
             details = ' '.join(str(row[3]).upper() for row in plan)
             assert 'TEMP B-TREE' not in details
             assert 'SCAN CAPTURE_RECORDS' in details
-            assert 'USING INDEX' not in details
+            if position == 0:
+                # Bars/session boundaries must be scanned in sequence order
+                # through the selective PARTIAL index. Neither a full scan
+                # of diagnostic payloads nor a temp sorting B-tree is allowed.
+                assert 'CAPTURE_BAR_RECOVERY_SEQUENCE' in details
+                assert 'CAPTURE_TYPE_TIME' not in details
+            else:
+                # Runtime recovery still uses sequence scans so PAPER fills
+                # and protection events are not skipped on restart.
+                assert 'USING INDEX' not in details
 
 
 def test_runtime_reader_preserves_paper_lifecycle_evidence_and_sql_order(tmp_path):
