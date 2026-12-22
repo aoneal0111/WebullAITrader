@@ -33,7 +33,8 @@ def setup(tmp_path):
     quote = [ExecutionQuoteSnapshot("SPY", D(6), D("5.99"), D(6), NOW, NOW, NOW)]
     bridge = AutonomousPaperExecutionBridge(commands.trading_service, commands.order_command_factory,
         order_book=commands.order_book, durable_store=commands.durable_store,
-        position_quantity_source=quantity, protection_amender=commands.gateway.amend_protective_stop)
+        position_quantity_source=quantity, protection_amender=commands.gateway.amend_protective_stop,
+        correlated_bracket_stager=commands.gateway.stage_correlated_target_with_stop)
     service = attach_paper_controller(commands, bridge, account_source=lambda: account[0],
         quote_source=lambda s: replace(quote[0], symbol=s) if quote[0] else None,
         risk_config=RiskConfig(), clock=lambda: clock[0])

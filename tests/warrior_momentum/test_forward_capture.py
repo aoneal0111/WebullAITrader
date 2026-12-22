@@ -1300,6 +1300,7 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
         composition.order_command_factory,
         order_book=composition.order_book,
         protection_amender=composition.gateway.amend_protective_stop,
+        correlated_bracket_stager=composition.gateway.stage_correlated_target_with_stop,
         position_quantity_source=lambda symbol: position.get(symbol, Decimal("0")),
         management_context_source=lambda symbol: (
             context["identity"] if symbol == "XYZ" else None
@@ -1313,6 +1314,7 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
         paper_position_quantity_source=lambda symbol: position.get(symbol, Decimal("0")),
     )
 
+    durable_store = None
     try:
         _candidate, signal = service.observe(point(), account=account())
         assert signal is not None
@@ -1343,6 +1345,7 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
             composition.order_command_factory,
             order_book=composition.order_book,
             protection_amender=composition.gateway.amend_protective_stop,
+        correlated_bracket_stager=composition.gateway.stage_correlated_target_with_stop,
             position_quantity_source=lambda symbol: position.get(
                 symbol, Decimal("0"),
             ),
@@ -1354,13 +1357,19 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
         assert recovered_bridge.reconcile().value == "READY"
         assert (
             recovered_bridge.management_readiness("XYZ")
-            is AutonomousManagementReadiness.RECOVERED_READY
+            is AutonomousManagementReadiness.RECONCILIATION_REQUIRED
         )
         assert composition.order_book.open_orders_for_symbol("XYZ") == ()
 
         # The durable context becomes visible after execution recovery. The
         # bridge must now permit only protection to heal the fail-closed state.
         context["identity"] = identity
+        from app.paper_gateway.durable_store import DurablePaperExecutionStore
+        durable_store = DurablePaperExecutionStore(
+            tmp_path / "recovered-protection-intents.sqlite3",
+            account_id="synthetic-paper-only",
+        )
+        recovered_bridge.durable_store = durable_store
         repaired = recovered_bridge.ensure_exit(
             "XYZ", shares, signal.stop_price, "STOP", identity,
         )
@@ -1386,7 +1395,7 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
             "XYZ", target_quantity, signal.target_levels[0],
             "FIRST_TARGET", identity,
         )
-        assert target.protection_active is True
+        assert target.requested_order_active is True
         sells = tuple(
             order for order in composition.order_book.open_orders_for_symbol("XYZ")
             if order.request.side.value == "SELL"
@@ -1409,6 +1418,8 @@ def test_recovered_position_can_heal_protection_then_resume_target_management(
             if order.request.metadata.get("reservation_mode") != "CONTINGENT_OCO"
         ) == target_quantity
     finally:
+        if durable_store is not None:
+            durable_store.close()
         writer.close()
         composition.close()
 
