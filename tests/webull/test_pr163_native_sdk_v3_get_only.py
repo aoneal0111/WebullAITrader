@@ -138,3 +138,27 @@ def test_valid_v3_envelope_reports_shape_but_not_authority():
     assert report["response_shape_category"] == "V3_CURSOR_ENVELOPE"
     assert report["cursor_chain_complete"] is True
     assert report["source_authenticated"] is False
+
+
+def test_nested_data_shape_is_categorical_only():
+    sensitive = "private-client-order-id"
+    report = run(Client([{"data": {
+        "pagination_key": None,
+        "orders": [{"client_order_id": sensitive}],
+    }}]))
+    assert report["issues"] == ("OFFLINE_V3_PAGE_RECORDS_INVALID",) or report["issues"] == ("OFFLINE_V3_RESPONSE_ENVELOPE_INVALID",)
+    assert report["data_value_category"] == "MAPPING"
+    assert report["nested_cursor_field_present"] is True
+    assert sensitive not in repr(report)
+
+
+def test_data_list_without_cursor_reports_list_category():
+    report = run(Client([{"data": []}]))
+    assert report["data_value_category"] == "LIST"
+    assert report["nested_cursor_field_present"] is False
+
+
+def test_data_null_without_cursor_reports_null_category():
+    report = run(Client([{"data": None}]))
+    assert report["data_value_category"] == "NULL"
+    assert report["nested_cursor_field_present"] is False
