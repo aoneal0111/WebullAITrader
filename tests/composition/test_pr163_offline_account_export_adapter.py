@@ -78,7 +78,7 @@ def test_structurally_complete_export_remains_unverified():
     ((_page(1, 1, None, (SnapshotPosition("PMI", "25"),),
             environment="LIVE"),), None, "POSITION_PAGE_IDENTITY_MISMATCH"),
     ((_page(1, 1, None, (SnapshotPosition("PMI", "25"),),
-            snapshot_id="another-snapshot"),), None, "POSITION_PAGE_IDENTITY_MISMATCH"),
+            snapshot_id="another-snapshot"),), None, "EXPORT_STREAM_IDENTITY_MISMATCH"),
     (None, (_page(1, 2, None, ()),), "ORDER_PAGE_COUNT_MISMATCH"),
     (None, (_page(1, 1, None, (SnapshotPosition("wrong-record-type", "5"),)),),
      "ORDER_RECORD_TYPE_INVALID"),
@@ -123,4 +123,21 @@ def test_duplicate_records_across_pages_are_not_silently_deduplicated():
     )
     assert report["page_chains_complete"] is True
     assert "DUPLICATE_WORKING_ORDER_ID" in report["issues"]
+    assert report["order_mutations_authorized"] is False
+
+
+def test_order_stream_identity_mismatch_is_symmetric():
+    report = _adapt(
+        working_order_pages=(_page(
+            1, 1, None,
+            (SnapshotWorkingOrder(
+                "stop-01", "PMI", "SELL", "STOP", "25", "life-01",
+            ),),
+            snapshot_id="different-order-snapshot",
+        ),),
+    )
+    assert report["snapshot"] is None
+    assert report["page_chains_complete"] is False
+    assert "EXPORT_STREAM_IDENTITY_MISMATCH" in report["issues"]
+    assert report["operational_start_authorized"] is False
     assert report["order_mutations_authorized"] is False
