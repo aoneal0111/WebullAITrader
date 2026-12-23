@@ -158,3 +158,75 @@ def inspect_historical_sell_details_readonly(
         detail_records_identity_bound=identity_bound,
         detail_status_categories=statuses,
     )
+
+
+def main(argv=None) -> int:
+    """Explicit operator opt-in, category-only output, no trading composition."""
+    import argparse
+    import os
+    parser = argparse.ArgumentParser(description="Bounded historical PAPER detail GET")
+    parser.add_argument("--paper-db", required=True)
+    parser.add_argument("--connect-readonly", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.connect_readonly:
+        report = _report("NETWORK_NOT_REQUESTED")
+    else:
+        env = os.environ
+        def setting(primary: str, legacy: str) -> str:
+            return env.get(primary, "").strip() or env.get(legacy, "").strip()
+        scoped = [env.get(k, "").strip() for k in (
+            "WEBULL_TRADING_ACCOUNT_ID", "WEBULL_TRADING_APP_KEY",
+            "WEBULL_TRADING_APP_SECRET",
+        )]
+        account = setting("WEBULL_TRADING_ACCOUNT_ID", "WEBULL_ACCOUNT_ID")
+        endpoint = setting("WEBULL_TRADING_API_BASE_URL", "WEBULL_API_BASE_URL")
+        environment = setting("WEBULL_TRADING_ENVIRONMENT", "TRADING_ENVIRONMENT")
+        live = env.get("LIVE_TRADING_ENABLED", "").strip().lower()
+        if any(scoped) and not all(scoped):
+            report = _report("PARTIAL_SCOPED_IDENTITY")
+        elif (endpoint != SANDBOX or environment != "PAPER"
+              or live not in ("", "false", "0")):
+            report = _report("PAPER_SANDBOX_SCOPE_UNVERIFIED")
+        else:
+            key = setting("WEBULL_TRADING_APP_KEY", "WEBULL_API_KEY")
+            secret = setting("WEBULL_TRADING_APP_SECRET", "WEBULL_API_SECRET")
+            if not all((account, key, secret)):
+                report = _report("BROKER_IDENTITY_INCOMPLETE")
+            else:
+                # Verify local PAPER store account binding before SDK creation,
+                # so a synthetic local account can never be queried as another.
+                from contextlib import closing
+                try:
+                    uri = "file:" + quote(str(Path(args.paper_db).resolve()), safe="/:") + "?mode=ro"
+                    with closing(sqlite3.connect(uri, uri=True)) as db:
+                        db.execute("PRAGMA query_only=ON")
+                        row = db.execute(
+                            "SELECT value FROM metadata WHERE key='account_id'"
+                        ).fetchone()
+                    matches = row is not None and row[0] == account
+                except (sqlite3.Error, OSError, ValueError):
+                    matches = False
+                if not matches:
+                    report = _report("PAPER_STORE_ACCOUNT_BINDING_UNVERIFIED")
+                else:
+                    try:
+                        from decimal import Decimal
+                        from app.webull.http_client import create_official_trade_client
+                        client = create_official_trade_client(
+                            app_key=key, app_secret=secret,
+                            endpoint=endpoint, timeout_seconds=Decimal("10"),
+                        )
+                        report = inspect_historical_sell_details_readonly(
+                            database_path=args.paper_db, endpoint=endpoint,
+                            environment=environment, account_id=account,
+                            trade_client=client,
+                        )
+                    except Exception:
+                        report = _report("SDK_GET_INITIALIZATION_FAILED")
+    print(json.dumps(report, sort_keys=True, indent=2))
+    # Evidence may be present without ever granting authorization.
+    return 0 if report.get("detail_requests_attempted") == 2 else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
