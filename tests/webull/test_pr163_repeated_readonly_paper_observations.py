@@ -116,3 +116,38 @@ def test_non_numeric_position_quantity_blocks_order_inventory_query():
     report = audit(client)
     assert report["issues"] == ["POSITIONS_RECORDS_UNVERIFIED"]
     assert client.order_v3.calls == []
+
+
+def test_same_order_count_with_different_order_identity_is_inconsistent():
+    client = Client([0, 0], [
+        [{"client_order_id": "first"}],
+        [{"client_order_id": "different"}],
+    ])
+    report = audit(client)
+    assert report["issues"] == ["REPEATED_ACCOUNT_OBSERVATIONS_INCONSISTENT"]
+    assert report["repeat_count_consistency"] is False
+    assert report["open_order_count"] == 1
+    assert "first" not in repr(report)
+    assert "different" not in repr(report)
+
+
+def test_same_position_count_with_changed_quantity_is_inconsistent():
+    client = Client([1, 1], [[], []])
+    quantities = iter(("4", "6"))
+    client.account_v2.get_account_position = lambda account_id: [
+        {"symbol": "ABC", "quantity": next(quantities)},
+    ]
+    report = audit(client)
+    assert report["issues"] == ["REPEATED_ACCOUNT_OBSERVATIONS_INCONSISTENT"]
+    assert report["repeat_count_consistency"] is False
+    assert report["position_count"] == 1
+
+
+def test_same_order_identity_with_changed_stop_geometry_is_inconsistent():
+    client = Client([0, 0], [
+        [{"client_order_id": "same", "stop_price": "3.5"}],
+        [{"client_order_id": "same", "stop_price": "3.6"}],
+    ])
+    report = audit(client)
+    assert report["issues"] == ["REPEATED_ACCOUNT_OBSERVATIONS_INCONSISTENT"]
+    assert report["repeat_count_consistency"] is False
