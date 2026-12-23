@@ -116,7 +116,7 @@ def test_sanitized_mapping_error_category_never_leaks_broker_response():
 
 def test_data_without_cursor_is_diagnostic_only():
     report = run(Client([{"data": []}]))
-    assert report["issues"] == ("OFFLINE_V3_RESPONSE_ENVELOPE_INVALID",)
+    assert report["issues"] == ("OFFLINE_V3_EMPTY_CURSORLESS_TERMINAL_UNATTESTED",)
     assert report["response_shape_category"] == "MAPPING_DATA_WITHOUT_CURSOR"
     assert report["cursor_chain_complete"] is False
 
@@ -167,7 +167,7 @@ def test_data_null_without_cursor_reports_null_category():
 def test_cursorless_empty_data_list_remains_unverified():
     report = run(Client([{"data": []}]))
     assert report["data_list_category"] == "EMPTY"
-    assert report["issues"] == ("OFFLINE_V3_RESPONSE_ENVELOPE_INVALID",)
+    assert report["issues"] == ("OFFLINE_V3_EMPTY_CURSORLESS_TERMINAL_UNATTESTED",)
     assert report["cursor_chain_complete"] is False
     assert report["account_inventory_authoritative"] is False
 
