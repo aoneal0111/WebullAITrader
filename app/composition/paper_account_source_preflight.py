@@ -2,7 +2,7 @@
 
 Inspect adapter *interfaces*, not broker state. An account positions API
 without complete working orders and pagination evidence can never establish
-safe startup. No connection, credentials, execution, or filesystem reads.
+safe startup. No connection, secrets, execution, or filesystem reads.
 """
 from __future__ import annotations
 
