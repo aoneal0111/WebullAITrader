@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import operational_main
-from tests.test_operational_main import install_fakes
+from test_operational_main import install_fakes
 
 
 @pytest.mark.parametrize("entry", ("check", "observation"))
