@@ -40,7 +40,8 @@ def audit_native_working_order_pages(
         return _report(("NATIVE_ORDER_PAGE_BOUNDARIES_INVALID",))
     if len(pages) != first.total_pages:
         issues.append("NATIVE_ORDER_PAGES_INCOMPLETE")
-    if [p.page_number for p in pages] != list(range(1, len(pages) + 1)):
+    if (any(type(p.page_number) is not int for p in pages)
+        or [p.page_number for p in pages] != list(range(1, len(pages) + 1))):
         issues.append("NATIVE_ORDER_PAGE_SEQUENCE_INVALID")
     ids: list[str] = []
     for i, page in enumerate(pages):
