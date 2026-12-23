@@ -134,9 +134,9 @@ def inspect_historical_paper_ledger_readonly(
             historical_values = [v for (c, _), v in balances.items() if c != active]
             return _result(
                 "PAPER_LEDGER_INVALID_ORDERS_REQUIRE_REVIEW" if invalid
-                else "HISTORICAL_PAPER_BALANCES_REQUIRE_BROKER_RECONCILIATION"
+                else "HISTORICAL_SIMULATOR_ACCOUNTING_REQUIRES_LOCAL_DISPOSITION"
                 if historical_nonterminal or any(v != 0 for v in historical_values)
-                else "LOCAL_LEDGER_FLAT_NOT_BROKER_ATTESTATION",
+                else "LOCAL_SIMULATOR_LEDGER_FLAT_NOT_RECOVERY_AUTHORIZATION",
                 active_order_count=active_orders,
                 active_nonterminal_count=active_nonterminal,
                 active_positive_balance_count=sum(v > 0 for v in active_values),
