@@ -42,7 +42,7 @@ def safe(report):
     assert report["order_mutations_authorized"] is False
     assert report["merge_authorized"] is False
     assert report["missing_claim_history_backfilled"] is False
-    assert report["historical_records_quarantined_from_recovery"] is True
+    assert report["historical_records_require_quarantine"] is True
     assert "SECRET" not in repr(report)
     return report
 
