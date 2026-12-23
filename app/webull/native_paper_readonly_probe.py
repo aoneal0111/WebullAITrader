@@ -130,34 +130,48 @@ def main(argv=None) -> int:
     if not args.connect_readonly:
         report = _blocked("NETWORK_NOT_REQUESTED")
     else:
-        from app.configuration.loader import load_configuration
-        from app.webull.http_client import create_official_trade_client
+        # Classify setup failures without exposing exception text, paths,
+        # account IDs, API keys or secrets.
         try:
+            from app.configuration.loader import load_configuration
             configuration = load_configuration()
-            trading = configuration.trading
-            endpoint = (trading.api_base_url if trading else configuration.api_base_url)
-            account_id = (trading.account_id if trading else configuration.account_id)
-            environment = (trading.environment if trading else configuration.environment)
-            if hasattr(environment, "value"):
-                environment = environment.value
-            # Refuse before SDK creation; credentials are never included in reports.
-            if str(environment) not in ("PAPER", "SANDBOX") or endpoint != SANDBOX:
-                report = _blocked("SANDBOX_SCOPE_INVALID")
-            elif configuration.live_trading_enabled:
-                report = _blocked("LIVE_TRADING_FLAG_ENABLED")
-            else:
-                key = trading.api_key if trading else configuration.api_key
-                secret = trading.api_secret if trading else configuration.api_secret
-                client = create_official_trade_client(
-                    app_key=key, app_secret=secret,
-                    endpoint=endpoint, timeout_seconds=Decimal("10"),
-                )
-                report = inspect_native_readonly(
-                    environment=str(environment), endpoint=endpoint,
-                    account_id=account_id, client=client,
-                )
         except Exception:
-            report = _blocked("READ_ONLY_PROBE_SETUP_FAILED")
+            report = _blocked("CONFIGURATION_LOAD_FAILED")
+        else:
+            from app.webull.client_factories import trading_configuration
+            try:
+                trading = trading_configuration(configuration)
+                endpoint = trading.api_base_url.rstrip("/")
+                account_id = trading.account_id
+                environment = trading.environment
+                if hasattr(environment, "value"):
+                    environment = environment.value
+                if str(environment) not in ("PAPER", "SANDBOX") or endpoint != SANDBOX:
+                    report = _blocked("SANDBOX_SCOPE_INVALID")
+                elif configuration.live_trading_enabled:
+                    report = _blocked("LIVE_TRADING_FLAG_ENABLED")
+                elif not account_id or not trading.api_key or not trading.api_secret:
+                    report = _blocked("TRADING_CREDENTIALS_OR_ACCOUNT_MISSING")
+                else:
+                    try:
+                        from app.webull.http_client import create_official_trade_client
+                    except Exception:
+                        report = _blocked("WEBULL_SDK_IMPORT_FAILED")
+                    else:
+                        try:
+                            client = create_official_trade_client(
+                                app_key=trading.api_key, app_secret=trading.api_secret,
+                                endpoint=endpoint, timeout_seconds=Decimal("10"),
+                            )
+                        except Exception:
+                            report = _blocked("WEBULL_SDK_INITIALIZATION_FAILED")
+                        else:
+                            report = inspect_native_readonly(
+                                environment=str(environment), endpoint=endpoint,
+                                account_id=account_id, client=client,
+                            )
+            except Exception:
+                report = _blocked("TRADING_CONFIGURATION_INVALID")
     print(json.dumps(report, sort_keys=True))
     return 2
 
