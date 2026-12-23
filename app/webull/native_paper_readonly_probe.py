@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 from collections.abc import Mapping
 from decimal import Decimal
 
@@ -130,48 +131,52 @@ def main(argv=None) -> int:
     if not args.connect_readonly:
         report = _blocked("NETWORK_NOT_REQUESTED")
     else:
-        # Classify setup failures without exposing exception text, paths,
-        # account IDs, API keys or secrets.
-        try:
-            from app.configuration.loader import load_configuration
-            configuration = load_configuration()
-        except Exception:
-            report = _blocked("CONFIGURATION_LOAD_FAILED")
+        # Scope the probe to explicit process environment values. Unlike the
+        # operational configuration loader, no unrelated runtime settings,
+        # trading databases, or .env parsing are needed here.
+        values = os.environ
+        scoped = (
+            "WEBULL_TRADING_ACCOUNT_ID",
+            "WEBULL_TRADING_APP_KEY",
+            "WEBULL_TRADING_APP_SECRET",
+        )
+        scoped_present = tuple(bool(values.get(name, "").strip()) for name in scoped)
+        if any(scoped_present) and not all(scoped_present):
+            report = _blocked("PARTIAL_SCOPED_TRADING_IDENTITY")
         else:
-            from app.webull.client_factories import trading_configuration
-            try:
-                trading = trading_configuration(configuration)
-                endpoint = trading.api_base_url.rstrip("/")
-                account_id = trading.account_id
-                environment = trading.environment
-                if hasattr(environment, "value"):
-                    environment = environment.value
-                if str(environment) not in ("PAPER", "SANDBOX") or endpoint != SANDBOX:
-                    report = _blocked("SANDBOX_SCOPE_INVALID")
-                elif configuration.live_trading_enabled:
-                    report = _blocked("LIVE_TRADING_FLAG_ENABLED")
-                elif not account_id or not trading.api_key or not trading.api_secret:
-                    report = _blocked("TRADING_CREDENTIALS_OR_ACCOUNT_MISSING")
+            def setting(primary, legacy):
+                return values.get(primary, "").strip() or values.get(legacy, "").strip()
+
+            account_id = setting("WEBULL_TRADING_ACCOUNT_ID", "WEBULL_ACCOUNT_ID")
+            key = setting("WEBULL_TRADING_APP_KEY", "WEBULL_API_KEY")
+            secret = setting("WEBULL_TRADING_APP_SECRET", "WEBULL_API_SECRET")
+            endpoint = setting("WEBULL_TRADING_API_BASE_URL", "WEBULL_API_BASE_URL")
+            environment = setting("WEBULL_TRADING_ENVIRONMENT", "TRADING_ENVIRONMENT")
+            live = values.get("LIVE_TRADING_ENABLED", "").strip().lower()
+            if live not in ("", "false", "0"):
+                report = _blocked("LIVE_TRADING_FLAG_ENABLED_OR_INVALID")
+            elif environment != "PAPER" or endpoint != SANDBOX:
+                report = _blocked("SANDBOX_SCOPE_INVALID")
+            elif not account_id or not key or not secret:
+                report = _blocked("TRADING_CREDENTIALS_OR_ACCOUNT_MISSING")
+            else:
+                try:
+                    from app.webull.http_client import create_official_trade_client
+                except Exception:
+                    report = _blocked("WEBULL_SDK_IMPORT_FAILED")
                 else:
                     try:
-                        from app.webull.http_client import create_official_trade_client
+                        client = create_official_trade_client(
+                            app_key=key, app_secret=secret,
+                            endpoint=endpoint, timeout_seconds=Decimal("10"),
+                        )
                     except Exception:
-                        report = _blocked("WEBULL_SDK_IMPORT_FAILED")
+                        report = _blocked("WEBULL_SDK_INITIALIZATION_FAILED")
                     else:
-                        try:
-                            client = create_official_trade_client(
-                                app_key=trading.api_key, app_secret=trading.api_secret,
-                                endpoint=endpoint, timeout_seconds=Decimal("10"),
-                            )
-                        except Exception:
-                            report = _blocked("WEBULL_SDK_INITIALIZATION_FAILED")
-                        else:
-                            report = inspect_native_readonly(
-                                environment=str(environment), endpoint=endpoint,
-                                account_id=account_id, client=client,
-                            )
-            except Exception:
-                report = _blocked("TRADING_CONFIGURATION_INVALID")
+                        report = inspect_native_readonly(
+                            environment=environment, endpoint=endpoint,
+                            account_id=account_id, client=client,
+                        )
     print(json.dumps(report, sort_keys=True))
     return 2
 
