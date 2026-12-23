@@ -91,6 +91,8 @@ def inspect_native_readonly(
         for item in position_list:
             if not isinstance(item, Mapping):
                 return _blocked("POSITIONS_RECORDS_UNVERIFIED")
+            if "account_id" in item and item["account_id"] != account_id:
+                return _blocked("POSITION_ACCOUNT_BINDING_MISMATCH")
             symbol = item.get("symbol")
             if not isinstance(symbol, str) or not symbol.strip():
                 return _blocked("POSITIONS_RECORDS_UNVERIFIED")
@@ -134,6 +136,9 @@ def inspect_native_readonly(
                     if not isinstance(item, Mapping):
                         return _blocked("ORDER_RECORD_INVALID",
                                         position_count=len(position_list))
+                    if "account_id" in item and item["account_id"] != account_id:
+                        return _blocked("ORDER_ACCOUNT_BINDING_MISMATCH",
+                                        position_count=len(position_list))
                     order_id = item.get("client_order_id")
                     if not isinstance(order_id, str) or not order_id.strip() or order_id in identities:
                         return _blocked("ORDER_IDENTITY_MISSING_OR_DUPLICATE",
@@ -175,6 +180,9 @@ def inspect_native_readonly(
             for item in response["data"]:
                 if not isinstance(item, Mapping):
                     return _blocked("ORDER_RECORD_INVALID", position_count=len(position_list))
+                if "account_id" in item and item["account_id"] != account_id:
+                    return _blocked("ORDER_ACCOUNT_BINDING_MISMATCH",
+                                    position_count=len(position_list))
                 key = item.get("client_order_id")
                 if not isinstance(key, str) or not key or key in order_ids:
                     return _blocked("ORDER_IDENTITY_MISSING_OR_DUPLICATE",
