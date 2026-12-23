@@ -137,6 +137,10 @@ def reconcile_startup(
     for record in journal.pending:
         known = broker_orders.get(record.client_order_id)
         if known is not None:
+            # A shared client ID alone is insufficient evidence that the
+            # intended order reached the correct broker order lifecycle.
+            if not _matching_broker_recovery_order(record, known):
+                raise ValueError("broker recovery order evidence mismatch")
             current = record
             if current.state is MutationState.PREPARED:
                 current = journal.transition(current.mutation_id, current.state, MutationState.AUTHORIZED, timestamp)
@@ -167,6 +171,32 @@ def reconcile_startup(
         results.append(record)
     return tuple(results)
 
+
+
+def _matching_broker_recovery_order(record, known):
+    """Require a broker identity and, for submissions, matching geometry.
+
+    A CANCEL/REPLACE may legitimately change status or price; those cases
+    still require independently validated lifecycle evidence before granting
+    broader operational authority.
+    """
+    if (not isinstance(getattr(known, "broker_order_id", None), str)
+        or not known.broker_order_id.strip()
+        or getattr(known, "client_order_id", None) != record.client_order_id):
+        return False
+    request = record.request
+    if record.operation == "SUBMIT" and request is not None:
+        return all((
+            known.symbol == request.symbol,
+            known.side == request.side,
+            known.order_type == request.order_type,
+            known.quantity == request.quantity,
+            known.limit_price == request.limit_price,
+            known.stop_price == request.stop_price,
+            known.time_in_force == request.time_in_force,
+        ))
+    # Matching only a client ID cannot attest to a cancel or replacement.
+    return False
 
 def _dispatch_recovery(broker, record):
     if record.operation == "SUBMIT" and record.request is not None:
