@@ -1,0 +1,167 @@
+"""Explicit, non-authorizing, read-only native Webull sandbox inventory probe.
+
+No desktop composition, recovery journal, order gateway, or mutation methods.
+Default execution performs no network calls. The operator must explicitly
+supply --connect-readonly. Reports contain only categories and counts.
+"""
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+from collections.abc import Mapping
+from decimal import Decimal
+from urllib.parse import urlsplit
+
+
+SANDBOX = "https://api.sandbox.webull.com"
+
+
+def _blocked(*issues, **counts):
+    return {
+        "mode": "NATIVE_PAPER_READ_ONLY_PROBE",
+        "issues": list(issues),
+        "position_count": counts.get("position_count", 0),
+        "open_order_count": counts.get("open_order_count", 0),
+        "page_count": counts.get("page_count", 0),
+        "position_coverage_verified": False,
+        "order_inventory_authoritative": False,
+        "startup_authorized": False,
+        "order_mutations_authorized": False,
+    }
+
+
+def inspect_native_readonly(
+    *,
+    environment: str,
+    endpoint: str,
+    account_id: str,
+    client: object,
+    maximum_pages: int = 16,
+) -> dict[str, object]:
+    """Call only account GET methods and cursor-paginated order GET methods."""
+    if (environment not in ("PAPER", "SANDBOX")
+        or endpoint != SANDBOX
+        or not isinstance(account_id, str) or not account_id.strip()
+        or not 1 <= maximum_pages <= 64):
+        return _blocked("SANDBOX_SCOPE_INVALID")
+
+    accounts = getattr(getattr(client, "account_v2", None), "get_account_list", None)
+    positions = getattr(getattr(client, "account_v2", None), "get_account_position", None)
+    orders = getattr(getattr(client, "order_v3", None), "get_order_open", None)
+    if not all(callable(fn) for fn in (accounts, positions, orders)):
+        return _blocked("READ_ONLY_SDK_METHODS_MISSING")
+    try:
+        signature = inspect.signature(orders)
+    except (TypeError, ValueError):
+        return _blocked("ORDER_PAGINATION_SIGNATURE_UNVERIFIED")
+    if "pagination_key" not in signature.parameters:
+        return _blocked("ORDER_PAGINATION_SDK_UPGRADE_REQUIRED")
+
+    def decode(value):
+        if isinstance(value, (dict, list)):
+            return value
+        if getattr(value, "status_code", 200) != 200:
+            raise ValueError("unexpected SDK status")
+        if not callable(getattr(value, "json", None)):
+            raise TypeError("unknown SDK response")
+        return value.json()
+
+    try:
+        account_data = decode(accounts())
+        account_list = account_data if isinstance(account_data, list) else (
+            account_data.get("data") if isinstance(account_data, Mapping) else None
+        )
+        if (not isinstance(account_list, list)
+            or sum(1 for a in account_list
+                   if isinstance(a, Mapping) and a.get("account_id") == account_id) != 1):
+            return _blocked("PAPER_ACCOUNT_BINDING_UNVERIFIED")
+        position_data = decode(positions(account_id))
+        position_list = position_data if isinstance(position_data, list) else (
+            position_data.get("data") if isinstance(position_data, Mapping) else None
+        )
+        if not isinstance(position_list, list):
+            return _blocked("POSITIONS_RESPONSE_UNVERIFIED")
+        if any(not isinstance(item, Mapping) or not item.get("symbol")
+               or item.get("quantity") is None for item in position_list):
+            return _blocked("POSITIONS_RECORDS_UNVERIFIED")
+        cursor = None
+        seen = set()
+        order_ids = set()
+        count = 0
+        for page in range(1, maximum_pages + 1):
+            response = decode(orders(account_id, pagination_key=cursor))
+            if not isinstance(response, Mapping) or not isinstance(response.get("data"), list):
+                return _blocked("ORDER_CURSOR_ENVELOPE_UNVERIFIED",
+                                position_count=len(position_list), page_count=page)
+            if "pagination_key" not in response:
+                return _blocked("ORDER_CURSOR_TERMINATION_UNVERIFIED",
+                                position_count=len(position_list), page_count=page)
+            for item in response["data"]:
+                if not isinstance(item, Mapping):
+                    return _blocked("ORDER_RECORD_INVALID", position_count=len(position_list))
+                key = item.get("client_order_id")
+                if not isinstance(key, str) or not key or key in order_ids:
+                    return _blocked("ORDER_IDENTITY_MISSING_OR_DUPLICATE",
+                                    position_count=len(position_list))
+                order_ids.add(key)
+                count += 1
+                if count > 10000:
+                    return _blocked("ORDER_RECORD_BOUND_EXCEEDED", position_count=len(position_list))
+            next_key = response["pagination_key"]
+            if next_key is None:
+                return _blocked("BROKER_STATUS_FRESHNESS_AND_STOP_COVERAGE_UNVERIFIED",
+                                position_count=len(position_list),
+                                open_order_count=count, page_count=page)
+            if not isinstance(next_key, str) or not next_key.strip() or next_key in seen:
+                return _blocked("ORDER_CURSOR_REPEATED_OR_INVALID",
+                                position_count=len(position_list), page_count=page)
+            seen.add(next_key)
+            cursor = next_key
+        return _blocked("ORDER_PAGE_BOUND_EXCEEDED",
+                        position_count=len(position_list), page_count=maximum_pages)
+    except Exception:
+        return _blocked("READ_ONLY_SDK_QUERY_FAILED")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Atlas read-only native PAPER evidence (no trades)")
+    parser.add_argument("--connect-readonly", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.connect_readonly:
+        report = _blocked("NETWORK_NOT_REQUESTED")
+    else:
+        from app.configuration.loader import load_configuration
+        from app.webull.http_client import create_official_trade_client
+        try:
+            configuration = load_configuration()
+            trading = configuration.trading
+            endpoint = (trading.api_endpoint if trading else configuration.api_base_url)
+            account_id = (trading.account_id if trading else configuration.account_id)
+            environment = (trading.environment if trading else configuration.environment)
+            if hasattr(environment, "value"):
+                environment = environment.value
+            # Refuse before SDK creation; credentials are never included in reports.
+            if str(environment) not in ("PAPER", "SANDBOX") or endpoint != SANDBOX:
+                report = _blocked("SANDBOX_SCOPE_INVALID")
+            elif configuration.live_trading_enabled:
+                report = _blocked("LIVE_TRADING_FLAG_ENABLED")
+            else:
+                key = trading.app_key if trading else configuration.api_key
+                secret = trading.app_secret if trading else configuration.api_secret
+                client = create_official_trade_client(
+                    app_key=key, app_secret=secret,
+                    endpoint=endpoint, timeout_seconds=Decimal("10"),
+                )
+                report = inspect_native_readonly(
+                    environment=str(environment), endpoint=endpoint,
+                    account_id=account_id, client=client,
+                )
+        except Exception:
+            report = _blocked("READ_ONLY_PROBE_SETUP_FAILED")
+    print(json.dumps(report, sort_keys=True))
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
