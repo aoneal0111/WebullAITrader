@@ -63,7 +63,7 @@ def inspect_simulator_recovery_preflight(
         "historical_positive_balances": ledger.get("historical_positive_balance_count"),
         "legacy_campaign_fallback_orders": ledger.get("legacy_campaign_fallback_count"),
         "stop_claim_schema_missing": stop_schema_missing,
-        "historical_records_quarantined_from_recovery": True,
+        "historical_records_require_quarantine": True,
         "historical_order_statuses_unchanged": True,
         "missing_claim_history_backfilled": False,
         "disposable_migration_required_for_validation": stop_schema_missing,
