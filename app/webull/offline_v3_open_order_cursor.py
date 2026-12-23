@@ -35,7 +35,20 @@ def collect_offline_v3_open_order_pages(
             return _blocked(("OFFLINE_V3_PAGE_READ_FAILED",))
         if not isinstance(response, Mapping):
             return _blocked(("OFFLINE_V3_RESPONSE_ENVELOPE_INVALID",))
-        if "data" not in response or "pagination_key" not in response:
+        if "data" not in response:
+            return _blocked(("OFFLINE_V3_RESPONSE_ENVELOPE_INVALID",))
+        if "pagination_key" not in response:
+            # Webull's history docs describe absent cursors on final pages,
+            # but the Open Orders endpoint's current response contract is not
+            # independently attested. An empty list is a terminal CANDIDATE,
+            # never proof of complete broker inventory or STOP protection.
+            if response["data"] == []:
+                return {
+                    **_blocked(("OFFLINE_V3_EMPTY_CURSORLESS_TERMINAL_UNATTESTED",)),
+                    "page_count": index + 1,
+                    "order_count": len(records),
+                    "terminal_page_candidate": True,
+                }
             return _blocked(("OFFLINE_V3_RESPONSE_ENVELOPE_INVALID",))
         page_data, next_key = response["data"], response["pagination_key"]
         if (not isinstance(page_data, list)
