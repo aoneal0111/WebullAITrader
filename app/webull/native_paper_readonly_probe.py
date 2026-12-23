@@ -252,7 +252,9 @@ def inspect_repeated_native_readonly(
         ))
         and first_evidence == second_evidence
     )
-    if consistent:
+    if consistent and (second["position_count"] or second["open_order_count"]):
+        issue = "REPEATED_NONEMPTY_INVENTORY_REQUIRES_STOP_RECONCILIATION"
+    elif consistent:
         issue = "REPEATED_COUNTS_CONSISTENT_NOT_AUTHORITATIVE"
     else:
         issue = "REPEATED_ACCOUNT_OBSERVATIONS_INCONSISTENT"
