@@ -64,7 +64,7 @@ def test_crash_before_dispatch_recovers_once(tmp_path):
     journal.prepare("SUBMIT:req-1", "SUBMIT", "req-1", validated.authorization.authorization_id, request, NOW)
     consume(registry, validated.intent, validated.authorization, NOW)
     broker = MockBroker()
-    recovered = reconcile_startup(DurableExecutionJournal(journal.database_path), broker, registry, NOW)
+    recovered = reconcile_startup(DurableExecutionJournal(journal.database_path), broker, registry, NOW, allow_recovery_dispatch=True)
     assert recovered[0].state is MutationState.ACKNOWLEDGED
     assert len(broker.submissions) == 1
     assert reconcile_startup(DurableExecutionJournal(journal.database_path), broker, registry, NOW) == ()
