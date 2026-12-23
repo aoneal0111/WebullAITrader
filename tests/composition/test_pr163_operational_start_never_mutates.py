@@ -23,6 +23,10 @@ def test_operational_launcher_refuses_before_driver_and_store(tmp_path, monkeypa
     monkeypatch.setattr(desktop, "create_paper_trading_command_composition",
                         forbidden_paper_composition)
     monkeypatch.setattr(desktop, "load_configuration", forbidden_load)
+    monkeypatch.setattr(desktop, "OperationsBus",
+                        lambda: (_ for _ in ()).throw(AssertionError("bus allocated")))
+    monkeypatch.setattr(desktop.performance_diagnostics, "start_run",
+                        lambda: (_ for _ in ()).throw(AssertionError("diagnostics started")))
     with pytest.raises(RuntimeError, match="OPERATIONAL_ATLAS_START_NOT_AUTHORIZED"):
         desktop.create_desktop_composition(
             driver_factory=forbidden_driver,
