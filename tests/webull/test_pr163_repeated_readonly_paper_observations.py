@@ -175,3 +175,37 @@ def test_stable_nonempty_orders_require_broker_ownership_reconciliation():
     assert report["repeat_count_consistency"] is True
     assert report["open_order_count"] == 1
     assert "unreconciled-order" not in repr(report)
+
+
+def test_explicit_wrong_account_position_blocks_order_get():
+    client = Client([0, 0], [[], []])
+    client.account_v2.get_account_position = lambda account_id: [
+        {"symbol": "ABC", "quantity": "1", "account_id": "other-paper"},
+    ]
+    report = audit(client)
+    assert report["issues"] == ["POSITION_ACCOUNT_BINDING_MISMATCH"]
+    assert report["repeat_observations"] == 1
+    assert client.order_v3.calls == []
+
+
+def test_explicit_wrong_account_order_blocks_second_read():
+    client = Client([0, 0], [[{
+        "client_order_id": "foreign-order", "account_id": "other-paper",
+    }]])
+    report = audit(client)
+    assert report["issues"] == ["ORDER_ACCOUNT_BINDING_MISMATCH"]
+    assert report["repeat_observations"] == 1
+    assert client.account_v2.accounts_calls == 1
+    assert "other-paper" not in repr(report)
+
+
+def test_matching_explicit_order_account_still_non_authoritative():
+    client = Client([0, 0], [
+        [{"client_order_id": "same", "account_id": "synthetic-paper"}],
+        [{"client_order_id": "same", "account_id": "synthetic-paper"}],
+    ])
+    report = audit(client)
+    assert report["issues"] == [
+        "REPEATED_NONEMPTY_INVENTORY_REQUIRES_STOP_RECONCILIATION"
+    ]
+    assert report["order_inventory_authoritative"] is False
