@@ -11,9 +11,15 @@ from collections.abc import Mapping
 def assess_pr163_recovery_readiness(
     *, ledger: Mapping[str, object], broker: Mapping[str, object],
     stop_store: Mapping[str, object], journal: Mapping[str, object],
+    evidence_domain: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Compute fail-closed, identity-free requirements with no I/O."""
     blockers: list[str] = []
+    simulator = (evidence_domain is not None
+                 and evidence_domain.get("mode") == "PR163_PAPER_EVIDENCE_DOMAIN_QUERY_ONLY"
+                 and evidence_domain.get("internal_simulator_account_verified") is True)
+    if evidence_domain is not None and not simulator:
+        blockers.append("PAPER_EVIDENCE_DOMAIN_UNVERIFIED")
 
     def exact_int(value: object) -> bool:
         return type(value) is int and value >= 0
@@ -38,7 +44,8 @@ def assess_pr163_recovery_readiness(
         if (ledger["historical_nonterminal_count"]
             or ledger["historical_positive_balance_count"]
             or ledger["historical_negative_balance_count"]):
-            blockers.append("HISTORICAL_PAPER_OBLIGATIONS_UNRESOLVED")
+            blockers.append("INTERNAL_SIMULATOR_HISTORICAL_ACCOUNTING_UNRESOLVED"
+                            if simulator else "HISTORICAL_PAPER_OBLIGATIONS_UNRESOLVED")
         if ledger.get("legacy_campaign_fallback_count"):
             blockers.append("LEGACY_CAMPAIGN_PROVENANCE_REQUIRES_REVIEW")
 
@@ -60,7 +67,8 @@ def assess_pr163_recovery_readiness(
         if stop_store.get("store_identity_verified") is not True:
             blockers.append("STOP_CLAIM_STORE_IDENTITY_UNVERIFIED")
         if stop_store.get("claims_reconciled_to_broker") is not True:
-            blockers.append("STOP_CLAIMS_NOT_RECONCILED_TO_BROKER")
+            blockers.append("INTERNAL_SIMULATOR_STOP_CLAIM_EVIDENCE_UNRESOLVED"
+                            if simulator else "STOP_CLAIMS_NOT_RECONCILED_TO_BROKER")
         if stop_store.get("stop_coverage_verified") is not True:
             blockers.append("STOP_PROTECTION_UNVERIFIED")
 
@@ -83,6 +91,8 @@ def assess_pr163_recovery_readiness(
     return {
         "mode": "PR163_FAIL_CLOSED_RECOVERY_READINESS",
         "issues": tuple(dict.fromkeys(blockers)),
+        "evidence_domain": ("ATLAS_INTERNAL_PAPER_SIMULATOR" if simulator
+                            else "UNVERIFIED_OR_OTHER"),
         "broker_inventory_authoritative": False,
         "historical_obligations_reconciled": False,
         "stop_coverage_verified": False,
