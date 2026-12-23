@@ -60,6 +60,7 @@ def test_mixed_historical_stop_and_limit_distinct_lifecycles(tmp_path):
     assert report["active_positive_balance_count"] == 0
     assert report["historical_positive_balance_count"] == 2
     assert report["historical_nonterminal_count"] == 2
+    assert report["issues"] == ("HISTORICAL_SIMULATOR_ACCOUNTING_REQUIRES_LOCAL_DISPOSITION",)
     assert report["historical_open_sell_stop_count"] == 1
     assert report["historical_open_sell_limit_count"] == 1
     assert report["historical_open_with_positive_lifecycle_balance_count"] == 2
@@ -77,7 +78,7 @@ def test_invalid_row_does_not_create_false_flatness(tmp_path):
 
 def test_empty_store_not_broker_attestation(tmp_path):
     report = assert_blocked(inspect(database_path=make_db(tmp_path, [])))
-    assert report["issues"] == ("LOCAL_LEDGER_FLAT_NOT_BROKER_ATTESTATION",)
+    assert report["issues"] == ("LOCAL_SIMULATOR_LEDGER_FLAT_NOT_RECOVERY_AUTHORIZATION",)
 
 
 def test_missing_schema_fails_closed(tmp_path):
