@@ -178,11 +178,71 @@ def inspect_native_readonly(
         return _blocked("READ_ONLY_SDK_QUERY_FAILED")
 
 
+
+def inspect_repeated_native_readonly(
+    *,
+    environment: str,
+    endpoint: str,
+    account_id: str,
+    client: object,
+    maximum_pages: int = 16,
+) -> dict[str, object]:
+    """Two sequential GET-only observations, never a broker-ready snapshot.
+
+    Checks account binding on each pass and detects changing counts/page
+    counts. Equal counts cannot establish identical orders, freshness,
+    ownership, or protective STOP geometry.
+    """
+    first = inspect_native_readonly(
+        environment=environment, endpoint=endpoint, account_id=account_id,
+        client=client, maximum_pages=maximum_pages,
+    )
+    good = {
+        "LEGACY_PAGINATION_OBSERVED_NOT_AUTHORITATIVE",
+        "BROKER_STATUS_FRESHNESS_AND_STOP_COVERAGE_UNVERIFIED",
+    }
+    if len(first["issues"]) != 1 or first["issues"][0] not in good:
+        return {
+            **first,
+            "repeat_observations": 1,
+            "repeat_count_consistency": False,
+            "repeat_snapshot_authoritative": False,
+        }
+    second = inspect_native_readonly(
+        environment=environment, endpoint=endpoint, account_id=account_id,
+        client=client, maximum_pages=maximum_pages,
+    )
+    consistent = (
+        second["issues"] == first["issues"]
+        and all(second[key] == first[key] for key in (
+            "position_count", "open_order_count", "page_count"
+        ))
+    )
+    if consistent:
+        issue = "REPEATED_COUNTS_CONSISTENT_NOT_AUTHORITATIVE"
+    else:
+        issue = "REPEATED_ACCOUNT_OBSERVATIONS_INCONSISTENT"
+    return {
+        **second,
+        "issues": [issue],
+        "repeat_observations": 2,
+        "repeat_count_consistency": consistent,
+        "repeat_snapshot_authoritative": False,
+        "position_coverage_verified": False,
+        "order_inventory_authoritative": False,
+        "startup_authorized": False,
+        "order_mutations_authorized": False,
+    }
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Atlas read-only native PAPER evidence (no trades)")
     parser.add_argument("--connect-readonly", action="store_true")
+    parser.add_argument("--repeat-readonly", action="store_true")
     args = parser.parse_args(argv)
-    if not args.connect_readonly:
+    if args.repeat_readonly and not args.connect_readonly:
+        report = _blocked("REPEAT_REQUIRES_EXPLICIT_READ_ONLY_OPT_IN")
+    elif not args.connect_readonly:
         report = _blocked("NETWORK_NOT_REQUESTED")
     else:
         # Scope the probe to explicit process environment values. Unlike the
@@ -227,7 +287,9 @@ def main(argv=None) -> int:
                     except Exception:
                         report = _blocked("WEBULL_SDK_INITIALIZATION_FAILED")
                     else:
-                        report = inspect_native_readonly(
+                        audit = (inspect_repeated_native_readonly
+                                 if args.repeat_readonly else inspect_native_readonly)
+                        report = audit(
                             environment=environment, endpoint=endpoint,
                             account_id=account_id, client=client,
                         )
