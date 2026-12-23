@@ -20,7 +20,7 @@ REQUIRED_SOURCE_MARKERS = (
     ("paper_history_reconciliation", "app/composition/desktop.py",
      "position_projection.reconcile_from_paper_orders("),
     ("paper_protection_reconciliation", "app/composition/desktop.py",
-     "autonomous_paper_bridge.reconcile_protection()"),
+     "reconcile_protection=autonomous_paper_bridge.reconcile_protection"),
     ("paper_working_buy_quarantine", "app/composition/desktop.py",
      "quarantine_working_buys("),
     ("paper_capture_path", "app/composition/desktop.py",
@@ -45,7 +45,7 @@ POTENTIAL_STARTUP_MUTATIONS = (
     ("startup_quarantine_invocation", "app/composition/desktop.py",
      "qualified_equity_service.quarantine_working_buys("),
     ("startup_protection_reconciliation", "app/composition/desktop.py",
-     "autonomous_paper_bridge.reconcile_protection()"),
+     "reconcile_protection=autonomous_paper_bridge.reconcile_protection"),
 )
 
 
