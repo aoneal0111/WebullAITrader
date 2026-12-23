@@ -37,7 +37,7 @@ def probe_disposable_paper_recovery(
         or candidate.is_symlink() or not candidate.is_file()):
         raise ValueError("RECOVERY_PROBE_EXISTING_DISPOSABLE_DATABASE_REQUIRED")
 
-    # A random existing file is never opened as SQLite. This is an explicitly
+    # An arbitrary existing file is never opened as SQLite. This is an explicitly
     # local test-copy boundary; it must never target an account database.
     with candidate.open("rb") as source:
         if source.read(16) != b"SQLite format 3\x00":
