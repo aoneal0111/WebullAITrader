@@ -86,8 +86,12 @@ def inspect_historical_sell_details_readonly(
         return _report("HISTORICAL_CLIENT_ORDER_IDS_UNVERIFIED",
                        historical_accepted_sell_count=2)
 
-    get_response = getattr(getattr(getattr(trade_client, "order_v3", None),
-                                  "client", None), "get_response", None)
+    try:
+        order_v3 = getattr(trade_client, "order_v3", None)
+        transport = getattr(order_v3, "client", None)
+        get_response = getattr(transport, "get_response", None)
+    except Exception:
+        return _report("SDK_READ_ONLY_GET_MISSING", historical_accepted_sell_count=2)
     if not callable(get_response):
         return _report("SDK_READ_ONLY_GET_MISSING", historical_accepted_sell_count=2)
     try:
