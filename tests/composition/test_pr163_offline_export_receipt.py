@@ -9,7 +9,7 @@ from app.composition.paper_account_snapshot_contract import (
     SnapshotPosition, SnapshotWorkingOrder,
 )
 from app.composition.paper_export_receipt import (
-    OfflineExportReceipt, _digest_pages, compare_offline_export_receipt,
+    OfflineExportReceipt, _digest_pages, compare_offline_export_receipt,\n    review_offline_export_bundle,
 )
 
 NOW = datetime(2026, 12, 22, 21, 0, tzinfo=timezone.utc)
@@ -134,3 +134,44 @@ def test_unexpected_record_type_fails_closed():
     altered = (replace(positions[0], records=("invalid",)),)
     report = _compare(receipt=_receipt(positions, orders), positions=altered)
     assert "RECEIPT_POSITION_FORMAT_INVALID" in report["issues"]
+
+
+def test_bundle_requires_receipt_before_pagination_review():
+    positions, orders = _pages()
+    receipt = replace(_receipt(positions, orders), position_digest="0" * 64)
+    report = review_offline_export_bundle(
+        receipt=receipt, position_pages=positions, order_pages=orders,
+        expected_account_ref="synthetic-paper", evaluated_at=NOW,
+    )
+    assert report["snapshot"] is None
+    assert "RECEIPT_POSITION_DIGEST_MISMATCH" in report["issues"]
+    assert report["offline_evidence_consistent"] is False
+    assert report["operational_start_authorized"] is False
+
+
+def test_matching_receipt_cannot_upgrade_export_source():
+    positions, orders = _pages()
+    report = review_offline_export_bundle(
+        receipt=_receipt(positions, orders),
+        position_pages=positions, order_pages=orders,
+        expected_account_ref="synthetic-paper", evaluated_at=NOW,
+    )
+    assert report["snapshot"] is not None
+    assert report["snapshot"].source == "UNVERIFIED_OFFLINE_EXPORT"
+    assert report["offline_evidence_consistent"] is False
+    assert "SNAPSHOT_PROVENANCE_UNVERIFIED" in report["issues"]
+    assert report["source_authenticity_verified"] is False
+    assert report["operational_start_authorized"] is False
+
+
+def test_receipt_matching_reordered_pages_cannot_bypass_page_validation():
+    positions, orders = _pages()
+    bad_order = (replace(orders[0], next_page_number=2),)
+    receipt = _receipt(positions, bad_order)
+    report = review_offline_export_bundle(
+        receipt=receipt, position_pages=positions, order_pages=bad_order,
+        expected_account_ref="synthetic-paper", evaluated_at=NOW,
+    )
+    assert report["snapshot"] is None
+    assert "ORDER_PAGE_CHAIN_INCOMPLETE" in report["issues"]
+    assert report["operational_start_authorized"] is False
