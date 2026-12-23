@@ -12,6 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from app.paper_gateway.pr163_evidence_domains import inspect_paper_evidence_domain_readonly
+from app.paper_gateway.pr163_simulator_recovery_preflight import inspect_simulator_recovery_preflight
 from app.paper_gateway.pr163_historical_ledger_readonly import (
     inspect_historical_paper_ledger_readonly,
 )
@@ -71,6 +72,7 @@ def collect_pr163_batch(*, paper_db: str | Path, journal_db: str | Path,
     if environ is None:
         environ = dict(os.environ)
     domain = inspect_paper_evidence_domain_readonly(database_path=paper_db)
+    simulator_preflight = inspect_simulator_recovery_preflight(database_path=paper_db)
     ledger = inspect_historical_paper_ledger_readonly(database_path=paper_db)
     stop = inspect_warrior_paper_store_readonly(database_path=paper_db)
     journal = inspect_execution_journal_readonly(database_path=journal_db)
@@ -85,6 +87,7 @@ def collect_pr163_batch(*, paper_db: str | Path, journal_db: str | Path,
     return {
         "mode": "PR163_ONE_BATCH_NONAUTHORIZING_REPORT",
         "evidence_domain": domain,
+        "simulator_recovery_preflight": simulator_preflight,
         "local_ledger": ledger,
         "stop_store": stop,
         "journal": journal,
