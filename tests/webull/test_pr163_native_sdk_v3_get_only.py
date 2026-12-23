@@ -162,3 +162,23 @@ def test_data_null_without_cursor_reports_null_category():
     report = run(Client([{"data": None}]))
     assert report["data_value_category"] == "NULL"
     assert report["nested_cursor_field_present"] is False
+
+
+def test_cursorless_empty_data_list_remains_unverified():
+    report = run(Client([{"data": []}]))
+    assert report["data_list_category"] == "EMPTY"
+    assert report["issues"] == ("OFFLINE_V3_RESPONSE_ENVELOPE_INVALID",)
+    assert report["cursor_chain_complete"] is False
+    assert report["account_inventory_authoritative"] is False
+
+
+def test_cursorless_nonempty_data_list_remains_unverified_and_redacted():
+    sensitive = "private-account-order-identity"
+    report = run(Client([{"data": [{
+        "client_order_id": sensitive,
+        "account_id": "synthetic-paper",
+    }]}]))
+    assert report["data_list_category"] == "NONEMPTY"
+    assert report["issues"] == ("OFFLINE_V3_RESPONSE_ENVELOPE_INVALID",)
+    assert report["cursor_chain_complete"] is False
+    assert sensitive not in repr(report)
