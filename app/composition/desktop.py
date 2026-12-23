@@ -179,6 +179,16 @@ def create_desktop_composition(
 ) -> DesktopComposition:
     """Construct the desktop application dependency graph."""
 
+    # PR163: the configured operator launcher is never a recovery authority.
+    # Reject before allocating a bus, loading configuration, opening a
+    # simulator store, constructing broker drivers, or mutating orders.
+    # Simulator tests use the explicit non-operational composition path.
+    if operational_launcher:
+        raise RuntimeError(
+            "OPERATIONAL_ATLAS_START_NOT_AUTHORIZED: "
+            "simulator recovery disposition and mutation lease unverified"
+        )
+
     _startup_started = monotonic()
     performance_diagnostics.start_run()
     bus = OperationsBus()
@@ -188,16 +198,6 @@ def create_desktop_composition(
     if (placement_runtime is None) != (cancellation_runtime is None):
         raise ValueError(
             "placement_runtime and cancellation_runtime must be provided together"
-        )
-
-    # The configured GUI launcher has no approved account-authoritative
-    # mutation/reconciliation lease. Refuse it before building a gateway,
-    # opening a broker driver, or beginning order quarantine/protection.
-    # Synthetic test compositions do not set operational_launcher.
-    if operational_launcher:
-        raise RuntimeError(
-            "OPERATIONAL_ATLAS_START_NOT_AUTHORIZED: "
-            "account order ownership and startup mutation lease unverified"
         )
 
     operational_configuration = load_configuration()
