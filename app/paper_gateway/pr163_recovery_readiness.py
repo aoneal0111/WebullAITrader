@@ -68,10 +68,13 @@ def assess_pr163_recovery_readiness(
         blockers.append("EXECUTION_JOURNAL_EVIDENCE_MISSING")
     else:
         # Even a fully empty journal alone cannot prove broker safety.
-        if journal.get("journal_identity_verified") is not True:
-            blockers.append("EXECUTION_JOURNAL_IDENTITY_UNVERIFIED")
-        if journal.get("pending_mutations_verified_absent") is not True:
+        if (not exact_int(journal.get("mutation_count"))
+            or not exact_int(journal.get("pending_mutation_count"))):
+            blockers.append("EXECUTION_JOURNAL_COUNTS_UNVERIFIED")
+        elif journal["pending_mutation_count"]:
             blockers.append("EXECUTION_MUTATIONS_UNRESOLVED")
+        # Query-only observation never certifies the journal's account binding.
+        blockers.append("EXECUTION_JOURNAL_BROKER_BINDING_UNVERIFIED")
 
     # No future component should interpret zero blockers here as permission.
     # A separate broker-time-attested, operator-approved recovery protocol is
