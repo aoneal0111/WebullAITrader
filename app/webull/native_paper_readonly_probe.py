@@ -11,7 +11,6 @@ import inspect
 import json
 from collections.abc import Mapping
 from decimal import Decimal
-from urllib.parse import urlsplit
 
 
 SANDBOX = "https://api.sandbox.webull.com"
@@ -136,7 +135,7 @@ def main(argv=None) -> int:
         try:
             configuration = load_configuration()
             trading = configuration.trading
-            endpoint = (trading.api_endpoint if trading else configuration.api_base_url)
+            endpoint = (trading.api_base_url if trading else configuration.api_base_url)
             account_id = (trading.account_id if trading else configuration.account_id)
             environment = (trading.environment if trading else configuration.environment)
             if hasattr(environment, "value"):
@@ -147,8 +146,8 @@ def main(argv=None) -> int:
             elif configuration.live_trading_enabled:
                 report = _blocked("LIVE_TRADING_FLAG_ENABLED")
             else:
-                key = trading.app_key if trading else configuration.api_key
-                secret = trading.app_secret if trading else configuration.api_secret
+                key = trading.api_key if trading else configuration.api_key
+                secret = trading.api_secret if trading else configuration.api_secret
                 client = create_official_trade_client(
                     app_key=key, app_secret=secret,
                     endpoint=endpoint, timeout_seconds=Decimal("10"),
