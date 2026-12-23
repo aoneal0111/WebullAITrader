@@ -43,6 +43,8 @@ def inspect_native_sdk_v3_open_orders(
 
     observed_shape = "NO_RESPONSE"
     observed_transport = "NO_RESPONSE"
+    observed_data_shape = "NOT_APPLICABLE"
+    observed_nested_cursor = False
 
     def classify_shape(value: object) -> str:
         if isinstance(value, Mapping):
@@ -60,7 +62,7 @@ def inspect_native_sdk_v3_open_orders(
         return "UNRECOGNIZED_RESPONSE_TYPE"
 
     def only_get(path: str, *, query: dict[str, str]) -> object:
-        nonlocal observed_shape, observed_transport
+        nonlocal observed_shape, observed_transport, observed_data_shape, observed_nested_cursor
         if path != V3_OPEN_ORDERS_PATH or set(query) - {"account_id", "pagination_key"}:
             raise ValueError("read-only v3 request path or query rejected")
         if query.get("account_id") != account_id:
@@ -72,6 +74,16 @@ def inspect_native_sdk_v3_open_orders(
         if isinstance(response, (Mapping, list)) or response is None:
             observed_transport = "SDK_DECODED_VALUE"
             observed_shape = classify_shape(response)
+            if isinstance(response, Mapping) and "data" in response:
+                data = response["data"]
+                observed_data_shape = (
+                    "LIST" if isinstance(data, list) else
+                    "MAPPING" if isinstance(data, Mapping) else
+                    "NULL" if data is None else "SCALAR_OR_OTHER"
+                )
+                observed_nested_cursor = (
+                    isinstance(data, Mapping) and "pagination_key" in data
+                )
             return response
         observed_transport = "HTTP_RESPONSE_OBJECT"
         status = getattr(response, "status_code", None)
@@ -84,6 +96,16 @@ def inspect_native_sdk_v3_open_orders(
             raise ValueError("read-only broker response cannot be decoded")
         decoded = decoder()
         observed_shape = classify_shape(decoded)
+        if isinstance(decoded, Mapping) and "data" in decoded:
+            data = decoded["data"]
+            observed_data_shape = (
+                "LIST" if isinstance(data, list) else
+                "MAPPING" if isinstance(data, Mapping) else
+                "NULL" if data is None else "SCALAR_OR_OTHER"
+            )
+            observed_nested_cursor = (
+                isinstance(data, Mapping) and "pagination_key" in data
+            )
         return decoded
 
     result = read_only_sandbox_order_inventory(
@@ -100,6 +122,8 @@ def inspect_native_sdk_v3_open_orders(
         # response keys, account/order IDs, request URLs, or credentials.
         "response_shape_category": observed_shape,
         "transport_category": observed_transport,
+        "data_value_category": observed_data_shape,
+        "nested_cursor_field_present": observed_nested_cursor,
         "account_inventory_authoritative": False,
         "source_authenticated": False,
         "order_mutations_authorized": False,
