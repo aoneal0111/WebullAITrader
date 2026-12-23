@@ -1,5 +1,6 @@
 """Recovery does not acknowledge wrong orders merely by matching client ID."""
-from dataclasses import replace
+from dataclasses import fields, replace
+from decimal import Decimal
 
 import pytest
 
@@ -28,7 +29,7 @@ def _fixture(tmp_path):
 
 @pytest.mark.parametrize("difference", [
     {"symbol": "OTHER"},
-    {"quantity": 3},
+    {"quantity": Decimal("3")},
     {"limit_price": None},
     {"client_order_id": "different-client"},
 ])
@@ -55,7 +56,8 @@ def test_missing_broker_id_never_acknowledged(tmp_path):
     journal, registry, request, broker = _fixture(tmp_path)
     valid = broker_order(request)
     broker.orders = (SimpleNamespace(
-        **{**vars(valid), "broker_order_id": ""},
+        **{**{field.name: getattr(valid, field.name) for field in fields(valid)},
+           "broker_order_id": ""},
     ),)
     with pytest.raises(ValueError, match="evidence mismatch"):
         reconcile_startup(journal, broker, registry, NOW)
