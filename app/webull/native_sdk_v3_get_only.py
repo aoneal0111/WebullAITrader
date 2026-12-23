@@ -41,7 +41,26 @@ def inspect_native_sdk_v3_open_orders(
     except Exception:
         return _blocked("SDK_V3_REQUEST_IMPORT_FAILED")
 
+    observed_shape = "NO_RESPONSE"
+    observed_transport = "NO_RESPONSE"
+
+    def classify_shape(value: object) -> str:
+        if isinstance(value, Mapping):
+            if "data" in value and "pagination_key" in value:
+                return "V3_CURSOR_ENVELOPE"
+            if "data" in value:
+                return "MAPPING_DATA_WITHOUT_CURSOR"
+            if any(k in value for k in ("code", "error", "error_code", "message")):
+                return "MAPPING_ERROR_OR_STATUS"
+            return "MAPPING_UNRECOGNIZED"
+        if isinstance(value, list):
+            return "LEGACY_LIST_OR_UNEXPECTED_LIST"
+        if value is None:
+            return "EMPTY_RESPONSE"
+        return "UNRECOGNIZED_RESPONSE_TYPE"
+
     def only_get(path: str, *, query: dict[str, str]) -> object:
+        nonlocal observed_shape, observed_transport
         if path != V3_OPEN_ORDERS_PATH or set(query) - {"account_id", "pagination_key"}:
             raise ValueError("read-only v3 request path or query rejected")
         if query.get("account_id") != account_id:
@@ -50,14 +69,22 @@ def inspect_native_sdk_v3_open_orders(
         for key, value in query.items():
             request.add_query_param(key, value)
         response = sdk_get(request)
-        if isinstance(response, Mapping):
+        if isinstance(response, (Mapping, list)) or response is None:
+            observed_transport = "SDK_DECODED_VALUE"
+            observed_shape = classify_shape(response)
             return response
-        if getattr(response, "status_code", None) != 200:
+        observed_transport = "HTTP_RESPONSE_OBJECT"
+        status = getattr(response, "status_code", None)
+        if status != 200:
+            observed_transport = "HTTP_NON_200_OR_STATUS_UNKNOWN"
             raise ValueError("read-only broker GET failed")
         decoder = getattr(response, "json", None)
         if not callable(decoder):
+            observed_transport = "HTTP_JSON_DECODER_UNAVAILABLE"
             raise ValueError("read-only broker response cannot be decoded")
-        return decoder()
+        decoded = decoder()
+        observed_shape = classify_shape(decoded)
+        return decoded
 
     result = read_only_sandbox_order_inventory(
         configured_api_endpoint=endpoint,
@@ -69,6 +96,10 @@ def inspect_native_sdk_v3_open_orders(
     return {
         **result,
         "mode": "ISOLATED_SDK_V3_SANDBOX_GET_ONLY",
+        # Category-only evidence. Never emit HTTP bodies, exception messages,
+        # response keys, account/order IDs, request URLs, or credentials.
+        "response_shape_category": observed_shape,
+        "transport_category": observed_transport,
         "account_inventory_authoritative": False,
         "source_authenticated": False,
         "order_mutations_authorized": False,
