@@ -109,6 +109,54 @@ def compare_offline_export_receipt(
     return _report(tuple(dict.fromkeys(issues)))
 
 
+def review_offline_export_bundle(
+    *, receipt: OfflineExportReceipt,
+    position_pages: tuple[OfflineExportPage[SnapshotPosition], ...],
+    order_pages: tuple[OfflineExportPage[SnapshotWorkingOrder], ...],
+    expected_account_ref: str,
+    evaluated_at: datetime,
+) -> dict[str, object]:
+    """Require both receipt and page checks without upgrading trust."""
+    from .paper_account_export_adapter import adapt_offline_paper_export
+
+    receipt_report = compare_offline_export_receipt(
+        receipt=receipt,
+        position_pages=position_pages,
+        order_pages=order_pages,
+        expected_account_ref=expected_account_ref,
+    )
+    if not receipt_report["receipt_integrity_consistent"]:
+        return {
+            "mode": "OFFLINE_EXPORT_BUNDLE_REVIEW_ONLY",
+            "snapshot": None,
+            "issues": receipt_report["issues"],
+            "offline_evidence_consistent": False,
+            "source_authenticity_verified": False,
+            "order_mutations_authorized": False,
+            "operational_start_authorized": False,
+            "paper_entries_authorized": False,
+        }
+    adapter_report = adapt_offline_paper_export(
+        position_pages=position_pages,
+        working_order_pages=order_pages,
+        expected_account_ref=expected_account_ref,
+        evaluated_at=evaluated_at,
+    )
+    return {
+        "mode": "OFFLINE_EXPORT_BUNDLE_REVIEW_ONLY",
+        "snapshot": adapter_report["snapshot"],
+        "issues": adapter_report["issues"],
+        "offline_evidence_consistent": (
+            adapter_report["page_chains_complete"]
+            and not adapter_report["issues"]
+        ),
+        "source_authenticity_verified": False,
+        "order_mutations_authorized": False,
+        "operational_start_authorized": False,
+        "paper_entries_authorized": False,
+    }
+
+
 def _report(issues: tuple[str, ...]) -> dict[str, object]:
     return {
         "mode": "OFFLINE_EXPORT_RECEIPT_COMPARISON_ONLY",
