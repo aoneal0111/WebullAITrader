@@ -46,7 +46,7 @@ def test_explicit_empty_terminal_page_is_not_broker_authority():
 
 @pytest.mark.parametrize("responses,issue", [
     ([[]], "OFFLINE_V3_RESPONSE_ENVELOPE_INVALID"),
-    ([{"data": []}], "OFFLINE_V3_RESPONSE_ENVELOPE_INVALID"),
+    ([{"data": [_order(1)]}], "OFFLINE_V3_RESPONSE_ENVELOPE_INVALID"),
     ([{"data": [], "pagination_key": ""}], "OFFLINE_V3_CURSOR_INVALID"),
     ([{"data": [], "pagination_key": 4}], "OFFLINE_V3_CURSOR_INVALID"),
     ([{"data": {}, "pagination_key": None}], "OFFLINE_V3_PAGE_RECORDS_INVALID"),
@@ -97,3 +97,28 @@ def test_source_contains_no_broker_execution_calls():
     assert "dispatch_submit(" not in source
     assert "dispatch_cancel(" not in source
     assert "dispatch_replace(" not in source
+
+
+def test_cursorless_empty_terminal_candidate_remains_unattested():
+    report, calls = _collect([{"data": []}])
+    assert calls == [None]
+    assert report["issues"] == ("OFFLINE_V3_EMPTY_CURSORLESS_TERMINAL_UNATTESTED",)
+    assert report["terminal_page_candidate"] is True
+    assert report["cursor_chain_complete"] is False
+    assert report["page_count"] == 1
+    assert report["order_count"] == 0
+    assert report["account_inventory_authoritative"] is False
+    assert report["source_authenticated"] is False
+    assert report["operational_start_authorized"] is False
+
+
+def test_missing_cursor_after_previous_page_never_claims_complete_chain():
+    report, calls = _collect([
+        {"data": [_order(1)], "pagination_key": "next"},
+        {"data": []},
+    ])
+    assert calls == [None, "next"]
+    assert report["issues"] == ("OFFLINE_V3_EMPTY_CURSORLESS_TERMINAL_UNATTESTED",)
+    assert report["terminal_page_candidate"] is True
+    assert report["cursor_chain_complete"] is False
+    assert report["order_count"] == 1
