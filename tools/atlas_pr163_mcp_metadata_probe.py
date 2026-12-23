@@ -63,6 +63,10 @@ async def inspect_local_mcp_catalog(url: str) -> dict[str, object]:
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 result = await session.list_tools()
+    # A paginated catalog is not a complete inventory. Never infer that an
+    # endpoint is missing from an incomplete catalog view.
+    if getattr(result, "nextCursor", None):
+        return _error("MCP_CATALOG_PAGINATION_UNVERIFIED")
     try:
         descriptors = tuple(sanitize_descriptor(tool) for tool in result.tools)
         report = inspect_mcp_open_orders_descriptor(descriptors)
