@@ -94,3 +94,25 @@ def test_repeat_flag_without_connection_is_inert(capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["issues"] == ["REPEAT_REQUIRES_EXPLICIT_READ_ONLY_OPT_IN"]
     assert report["startup_authorized"] is False
+
+
+def test_duplicate_position_symbol_cannot_be_accepted_as_two_positions():
+    client = Client([0, 0], [[], []])
+    client.account_v2.get_account_position = lambda account_id: [
+        {"symbol": "ABC", "quantity": "1"},
+        {"symbol": "ABC", "quantity": "2"},
+    ]
+    report = audit(client)
+    assert report["repeat_observations"] == 1
+    assert report["issues"] == ["DUPLICATE_POSITION_SYMBOL"]
+    assert client.order_v3.calls == []
+
+
+def test_non_numeric_position_quantity_blocks_order_inventory_query():
+    client = Client([0, 0], [[], []])
+    client.account_v2.get_account_position = lambda account_id: [
+        {"symbol": "ABC", "quantity": "NaN"},
+    ]
+    report = audit(client)
+    assert report["issues"] == ["POSITIONS_RECORDS_UNVERIFIED"]
+    assert client.order_v3.calls == []
