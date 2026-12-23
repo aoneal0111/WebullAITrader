@@ -45,6 +45,7 @@ def inspect_native_sdk_v3_open_orders(
     observed_transport = "NO_RESPONSE"
     observed_data_shape = "NOT_APPLICABLE"
     observed_nested_cursor = False
+    observed_data_list_category = "NOT_APPLICABLE"
 
     def classify_shape(value: object) -> str:
         if isinstance(value, Mapping):
@@ -62,7 +63,7 @@ def inspect_native_sdk_v3_open_orders(
         return "UNRECOGNIZED_RESPONSE_TYPE"
 
     def only_get(path: str, *, query: dict[str, str]) -> object:
-        nonlocal observed_shape, observed_transport, observed_data_shape, observed_nested_cursor
+        nonlocal observed_shape, observed_transport, observed_data_shape, observed_nested_cursor, observed_data_list_category
         if path != V3_OPEN_ORDERS_PATH or set(query) - {"account_id", "pagination_key"}:
             raise ValueError("read-only v3 request path or query rejected")
         if query.get("account_id") != account_id:
@@ -83,6 +84,10 @@ def inspect_native_sdk_v3_open_orders(
                 )
                 observed_nested_cursor = (
                     isinstance(data, Mapping) and "pagination_key" in data
+                )
+                observed_data_list_category = (
+                    "EMPTY" if isinstance(data, list) and not data else
+                    "NONEMPTY" if isinstance(data, list) else "NOT_APPLICABLE"
                 )
             return response
         observed_transport = "HTTP_RESPONSE_OBJECT"
@@ -106,6 +111,10 @@ def inspect_native_sdk_v3_open_orders(
             observed_nested_cursor = (
                 isinstance(data, Mapping) and "pagination_key" in data
             )
+            observed_data_list_category = (
+                "EMPTY" if isinstance(data, list) and not data else
+                "NONEMPTY" if isinstance(data, list) else "NOT_APPLICABLE"
+            )
         return decoded
 
     result = read_only_sandbox_order_inventory(
@@ -124,6 +133,7 @@ def inspect_native_sdk_v3_open_orders(
         "transport_category": observed_transport,
         "data_value_category": observed_data_shape,
         "nested_cursor_field_present": observed_nested_cursor,
+        "data_list_category": observed_data_list_category,
         "account_inventory_authoritative": False,
         "source_authenticated": False,
         "order_mutations_authorized": False,
