@@ -30,7 +30,6 @@ def _fixture(tmp_path):
     {"symbol": "OTHER"},
     {"quantity": 3},
     {"limit_price": None},
-    {"broker_order_id": ""},
     {"client_order_id": "different-client"},
 ])
 def test_mismatched_or_untrusted_broker_orders_never_acknowledged(
@@ -49,6 +48,19 @@ def test_mismatched_or_untrusted_broker_orders_never_acknowledged(
             reconcile_startup(journal, broker, registry, NOW)
         assert journal.get("SUBMIT:req-1").state is MutationState.PREPARED
     assert broker.submissions == []
+
+
+def test_missing_broker_id_never_acknowledged(tmp_path):
+    from types import SimpleNamespace
+    journal, registry, request, broker = _fixture(tmp_path)
+    valid = broker_order(request)
+    broker.orders = (SimpleNamespace(
+        **{**vars(valid), "broker_order_id": ""},
+    ),)
+    with pytest.raises(ValueError, match="evidence mismatch"):
+        reconcile_startup(journal, broker, registry, NOW)
+    assert journal.get("SUBMIT:req-1").state is MutationState.PREPARED
+    assert not broker.submissions
 
 
 def test_exact_broker_order_still_acks_without_dispatch(tmp_path):
