@@ -85,9 +85,22 @@ def inspect_native_readonly(
         )
         if not isinstance(position_list, list):
             return _blocked("POSITIONS_RESPONSE_UNVERIFIED")
-        if any(not isinstance(item, Mapping) or not item.get("symbol")
-               or item.get("quantity") is None for item in position_list):
-            return _blocked("POSITIONS_RECORDS_UNVERIFIED")
+        position_symbols = set()
+        for item in position_list:
+            if not isinstance(item, Mapping):
+                return _blocked("POSITIONS_RECORDS_UNVERIFIED")
+            symbol = item.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                return _blocked("POSITIONS_RECORDS_UNVERIFIED")
+            if symbol in position_symbols:
+                return _blocked("DUPLICATE_POSITION_SYMBOL")
+            position_symbols.add(symbol)
+            try:
+                quantity = Decimal(str(item["quantity"]))
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                return _blocked("POSITIONS_RECORDS_UNVERIFIED")
+            if not quantity.is_finite():
+                return _blocked("POSITIONS_RECORDS_UNVERIFIED")
         if legacy_cursor and not cursor_v3:
             # SDK 2.0.14 uses v2 GET /openapi/trade/order/open with
             # last_client_order_id. A short final page is only a legacy
