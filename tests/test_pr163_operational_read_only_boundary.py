@@ -47,3 +47,27 @@ def test_operational_module_does_not_reference_recovery_dispatch():
     assert "broker.submit_order(" not in code
     assert "broker.cancel_order(" not in code
     assert "broker.replace_order(" not in code
+
+
+@pytest.mark.parametrize("entry", ("check", "observation"))
+def test_pending_state_appearing_during_account_read_fails_closed(
+    monkeypatch, tmp_path, entry,
+):
+    broker, _ = install_fakes(monkeypatch, tmp_path)
+    runtime = operational_main.build_operational_runtime(
+        operational_main.load_configuration(),
+    )
+    real_poll = operational_main.poll_broker_account
+
+    def poll_then_pending(*args, **kwargs):
+        snapshot = real_poll(*args, **kwargs)
+        runtime.execution_journal.pending = (SimpleNamespace(state="PREPARED"),)
+        return snapshot
+
+    monkeypatch.setattr(operational_main, "poll_broker_account", poll_then_pending)
+    if entry == "check":
+        assert operational_main.check_startup() == 2
+    else:
+        with pytest.raises(RuntimeError, match="mutation"):
+            operational_main.run_observation(max_cycles=1)
+    assert broker.submit_calls == broker.cancel_calls == broker.replace_calls == 0
