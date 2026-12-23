@@ -26,7 +26,8 @@ def reports():
         "store_identity_verified": False, "claims_reconciled_to_broker": False,
         "stop_coverage_verified": False,
     }
-    journal = {"mode": "PR163_EXECUTION_JOURNAL_QUERY_ONLY"}
+    journal = {"mode": "PR163_EXECUTION_JOURNAL_QUERY_ONLY",
+               "mutation_count": 0, "pending_mutation_count": 0}
     return ledger, broker, stop, journal
 
 
@@ -66,9 +67,11 @@ def test_all_empty_and_all_true_still_no_authorization():
                   stop_coverage_verified=True, order_status_freshness_verified=True)
     stop.update(store_identity_verified=True, claims_reconciled_to_broker=True,
                 stop_coverage_verified=True)
-    journal.update(journal_identity_verified=True, pending_mutations_verified_absent=True)
     r = run(ledger, broker, stop, journal)
-    assert r["issues"] == ("OPERATOR_APPROVED_RECOVERY_PROTOCOL_NOT_ESTABLISHED",)
+    assert r["issues"] == (
+        "EXECUTION_JOURNAL_BROKER_BINDING_UNVERIFIED",
+        "OPERATOR_APPROVED_RECOVERY_PROTOCOL_NOT_ESTABLISHED",
+    )
 
 
 def test_invalid_or_unknown_counts_never_clear_ledger_blocker():
@@ -99,3 +102,9 @@ def test_no_network_sqlite_or_operational_imports():
     for forbidden in ("import sqlite3", "import requests", "DurablePaperExecutionStore",
                       ".post(", "place_order(", "cancel_order(", "open(", "get_response("):
         assert forbidden not in src
+
+
+def test_pending_journal_mutation_blocks():
+    ledger, broker, stop, journal = reports()
+    journal["pending_mutation_count"] = 1
+    assert "EXECUTION_MUTATIONS_UNRESOLVED" in run(ledger, broker, stop, journal)["issues"]
