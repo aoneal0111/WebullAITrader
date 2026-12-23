@@ -9,7 +9,8 @@ from app.composition.paper_account_snapshot_contract import (
     SnapshotPosition, SnapshotWorkingOrder,
 )
 from app.composition.paper_export_receipt import (
-    OfflineExportReceipt, _digest_pages, compare_offline_export_receipt,\n    review_offline_export_bundle,
+    OfflineExportReceipt, _digest_pages, compare_offline_export_receipt,
+    review_offline_export_bundle,
 )
 
 NOW = datetime(2026, 12, 22, 21, 0, tzinfo=timezone.utc)
