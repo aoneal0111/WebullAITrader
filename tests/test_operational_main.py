@@ -144,11 +144,6 @@ def install_fakes(monkeypatch, tmp_path, *, stop_enabled=True, pending=()):
     )
     monkeypatch.setattr(
         operational_main,
-        "reconcile_startup",
-        lambda *args: (),
-    )
-    monkeypatch.setattr(
-        operational_main,
         "sleep_decimal",
         lambda seconds: None,
     )
@@ -317,11 +312,6 @@ def test_check_startup_uses_operational_runtime_session(
         operational_main,
         "OperationalRuntimeSession",
         FakeSession,
-    )
-    monkeypatch.setattr(
-        operational_main,
-        "reconcile_startup",
-        lambda *args: (),
     )
 
     assert operational_main.check_startup() == 0
