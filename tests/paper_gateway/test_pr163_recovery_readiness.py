@@ -108,3 +108,35 @@ def test_pending_journal_mutation_blocks():
     ledger, broker, stop, journal = reports()
     journal["pending_mutation_count"] = 1
     assert "EXECUTION_MUTATIONS_UNRESOLVED" in run(ledger, broker, stop, journal)["issues"]
+
+
+def test_internal_simulator_history_does_not_become_webull_orders():
+    ledger, broker, stop, journal = reports()
+    from app.paper_gateway.pr163_recovery_readiness import assess_pr163_recovery_readiness
+    domain = {
+        "mode": "PR163_PAPER_EVIDENCE_DOMAIN_QUERY_ONLY",
+        "internal_simulator_account_verified": True,
+    }
+    result = assess_pr163_recovery_readiness(
+        ledger=ledger, broker=broker, stop_store=stop, journal=journal,
+        evidence_domain=domain,
+    )
+    assert result["evidence_domain"] == "ATLAS_INTERNAL_PAPER_SIMULATOR"
+    assert "INTERNAL_SIMULATOR_HISTORICAL_ACCOUNTING_UNRESOLVED" in result["issues"]
+    assert "HISTORICAL_PAPER_OBLIGATIONS_UNRESOLVED" not in result["issues"]
+    assert "INTERNAL_SIMULATOR_STOP_CLAIM_EVIDENCE_UNRESOLVED" in result["issues"]
+    assert "STOP_CLAIMS_NOT_RECONCILED_TO_BROKER" not in result["issues"]
+    assert result["operational_start_authorized"] is False
+    assert result["merge_authorized"] is False
+
+
+def test_unverified_domain_fails_closed():
+    ledger, broker, stop, journal = reports()
+    from app.paper_gateway.pr163_recovery_readiness import assess_pr163_recovery_readiness
+    result = assess_pr163_recovery_readiness(
+        ledger=ledger, broker=broker, stop_store=stop, journal=journal,
+        evidence_domain={"mode": "PR163_PAPER_EVIDENCE_DOMAIN_QUERY_ONLY",
+                         "internal_simulator_account_verified": False},
+    )
+    assert "PAPER_EVIDENCE_DOMAIN_UNVERIFIED" in result["issues"]
+    assert result["operational_start_authorized"] is False
