@@ -168,5 +168,5 @@ def _report(issues: tuple[str, ...]) -> dict[str, object]:
         "order_mutations_authorized": False,
         "operational_start_authorized": False,
         "paper_entries_authorized": False,
-        "next_gate": "INDEPENDENT_ACCOUNT_SOURCE_AUTHENTICATION",
+        "next_gate": "INDEPENDENT_ACCOUNT_SOURCE_ATTESTATION",
     }
