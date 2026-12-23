@@ -94,6 +94,16 @@ def adapt_offline_paper_export(
     first = all_pages[0]
     if type(first) is not OfflineExportPage:
         return _result(None, ["EXPORT_PAGE_TYPE_INVALID"])
+    # No stream is intrinsically authoritative. An identity disagreement
+    # between position and order streams must be reported symmetrically.
+    if position_pages and working_order_pages:
+        p_first, o_first = position_pages[0], working_order_pages[0]
+        if type(p_first) is OfflineExportPage and type(o_first) is OfflineExportPage:
+            if (p_first.account_ref != o_first.account_ref
+                or p_first.environment != o_first.environment
+                or p_first.snapshot_id != o_first.snapshot_id
+                or p_first.captured_at != o_first.captured_at):
+                issues.append("EXPORT_STREAM_IDENTITY_MISMATCH")
     positions, position_complete, p_issues = _assemble(
         position_pages, label="POSITION",
         expected_account_ref=expected_account_ref,
