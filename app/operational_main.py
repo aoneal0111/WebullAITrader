@@ -182,9 +182,9 @@ def check_startup() -> int:
             flush=True,
         )
 
-        if unresolved:
+        if execution_journal.pending or unresolved:
             print(
-                "CHECK FAILED: unresolved execution mutations exist.",
+                "CHECK FAILED: pending or unresolved execution mutations exist.",
                 file=sys.stderr,
                 flush=True,
             )
