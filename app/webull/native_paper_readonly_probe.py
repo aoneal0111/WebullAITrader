@@ -55,7 +55,10 @@ def inspect_native_readonly(
         signature = inspect.signature(orders)
     except (TypeError, ValueError):
         return _blocked("ORDER_PAGINATION_SIGNATURE_UNVERIFIED")
-    if "pagination_key" not in signature.parameters:
+    cursor_v3 = "pagination_key" in signature.parameters
+    legacy_cursor = ("last_client_order_id" in signature.parameters
+                     and "page_size" in signature.parameters)
+    if not cursor_v3 and not legacy_cursor:
         return _blocked("ORDER_PAGINATION_SDK_UPGRADE_REQUIRED")
 
     def decode(value):
@@ -85,6 +88,57 @@ def inspect_native_readonly(
         if any(not isinstance(item, Mapping) or not item.get("symbol")
                or item.get("quantity") is None for item in position_list):
             return _blocked("POSITIONS_RECORDS_UNVERIFIED")
+        if legacy_cursor and not cursor_v3:
+            # SDK 2.0.14 uses v2 GET /openapi/trade/order/open with
+            # last_client_order_id. A short final page is only a legacy
+            # pagination heuristic, NOT a time-consistent broker attestation.
+            page_size = 100
+            cursor = None
+            seen = set()
+            identities = set()
+            total = 0
+            for page in range(1, maximum_pages + 1):
+                response = decode(orders(
+                    account_id, page_size=page_size,
+                    last_client_order_id=cursor,
+                ))
+                records = response if isinstance(response, list) else (
+                    response.get("data") if isinstance(response, Mapping) else None
+                )
+                if not isinstance(records, list) or len(records) > page_size:
+                    return _blocked(
+                        "LEGACY_ORDER_PAGE_SHAPE_UNVERIFIED",
+                        position_count=len(position_list), page_count=page,
+                    )
+                last_id = None
+                for item in records:
+                    if not isinstance(item, Mapping):
+                        return _blocked("ORDER_RECORD_INVALID",
+                                        position_count=len(position_list))
+                    order_id = item.get("client_order_id")
+                    if not isinstance(order_id, str) or not order_id.strip() or order_id in identities:
+                        return _blocked("ORDER_IDENTITY_MISSING_OR_DUPLICATE",
+                                        position_count=len(position_list))
+                    identities.add(order_id)
+                    last_id = order_id
+                    total += 1
+                    if total > 10000:
+                        return _blocked("ORDER_RECORD_BOUND_EXCEEDED",
+                                        position_count=len(position_list))
+                if len(records) < page_size:
+                    return _blocked(
+                        "LEGACY_PAGINATION_OBSERVED_NOT_AUTHORITATIVE",
+                        position_count=len(position_list),
+                        open_order_count=total, page_count=page,
+                    )
+                if not last_id or last_id == cursor or last_id in seen:
+                    return _blocked("ORDER_CURSOR_REPEATED_OR_INVALID",
+                                    position_count=len(position_list))
+                seen.add(last_id)
+                cursor = last_id
+            return _blocked("ORDER_PAGE_BOUND_EXCEEDED",
+                            position_count=len(position_list),
+                            open_order_count=total, page_count=maximum_pages)
         cursor = None
         seen = set()
         order_ids = set()
