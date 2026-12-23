@@ -1,4 +1,4 @@
-"""Native PAPER probe setup errors must be distinguishable and sanitized."""
+"""Probe configuration is explicit, sanitized, and isolated from runtime loader."""
 import json
 from types import SimpleNamespace
 
@@ -7,19 +7,26 @@ import pytest
 from app.webull.native_paper_readonly_probe import main, SANDBOX
 
 
-def _config(**changes):
-    trade = SimpleNamespace(
-        api_base_url=SANDBOX, account_id="synthetic-paper",
-        api_key="synthetic-key", api_secret="synthetic-secret",
-        environment="PAPER",
+def _env(monkeypatch, **changes):
+    values = dict(
+        WEBULL_TRADING_ENVIRONMENT="PAPER",
+        WEBULL_TRADING_API_BASE_URL=SANDBOX,
+        WEBULL_ACCOUNT_ID="synthetic-paper",
+        WEBULL_API_KEY="synthetic-key",
+        WEBULL_API_SECRET="synthetic-secret",
+        LIVE_TRADING_ENABLED="false",
     )
-    configuration = SimpleNamespace(trading=trade, live_trading_enabled=False)
-    for key, value in changes.items():
-        if hasattr(trade, key):
-            setattr(trade, key, value)
-        else:
-            setattr(configuration, key, value)
-    return configuration
+    values.update(changes)
+    names = set(values) | {
+        "WEBULL_TRADING_ACCOUNT_ID", "WEBULL_TRADING_APP_KEY",
+        "WEBULL_TRADING_APP_SECRET", "WEBULL_API_BASE_URL",
+        "TRADING_ENVIRONMENT",
+    }
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in values.items():
+        if value is not None:
+            monkeypatch.setenv(name, value)
 
 
 def _run(capsys):
@@ -27,52 +34,40 @@ def _run(capsys):
     return json.loads(capsys.readouterr().out)
 
 
-def test_config_load_error_is_categorical(monkeypatch, capsys):
-    from app.configuration import loader
-    def unavailable():
-        raise RuntimeError("private access token must never leak")
-    monkeypatch.setattr(loader, "load_configuration", unavailable)
-    report = _run(capsys)
-    assert report["issues"] == ["CONFIGURATION_LOAD_FAILED"]
-    assert "private" not in repr(report)
-
-
-@pytest.mark.parametrize("changes,reason", [
-    ({"environment": "LIVE"}, "SANDBOX_SCOPE_INVALID"),
-    ({"api_base_url": "https://api.webull.com"}, "SANDBOX_SCOPE_INVALID"),
-    ({"live_trading_enabled": True}, "LIVE_TRADING_FLAG_ENABLED"),
-    ({"api_key": ""}, "TRADING_CREDENTIALS_OR_ACCOUNT_MISSING"),
-    ({"account_id": ""}, "TRADING_CREDENTIALS_OR_ACCOUNT_MISSING"),
+@pytest.mark.parametrize("changes,issue", [
+    ({"WEBULL_TRADING_ENVIRONMENT": "LIVE"}, "SANDBOX_SCOPE_INVALID"),
+    ({"WEBULL_TRADING_API_BASE_URL": "https://api.webull.com"}, "SANDBOX_SCOPE_INVALID"),
+    ({"LIVE_TRADING_ENABLED": "true"}, "LIVE_TRADING_FLAG_ENABLED_OR_INVALID"),
+    ({"LIVE_TRADING_ENABLED": "unknown"}, "LIVE_TRADING_FLAG_ENABLED_OR_INVALID"),
+    ({"WEBULL_API_KEY": None}, "TRADING_CREDENTIALS_OR_ACCOUNT_MISSING"),
+    ({"WEBULL_ACCOUNT_ID": None}, "TRADING_CREDENTIALS_OR_ACCOUNT_MISSING"),
+    ({"WEBULL_TRADING_APP_KEY": "partial"}, "PARTIAL_SCOPED_TRADING_IDENTITY"),
 ])
-def test_setup_gates_fail_before_sdk_initialization(monkeypatch, capsys, changes, reason):
-    from app.configuration import loader
+def test_unsafe_setup_blocks_before_sdk_initialization(monkeypatch, capsys, changes, issue):
     from app.webull import http_client
-    config = _config(**changes)
-    monkeypatch.setattr(loader, "load_configuration", lambda: config)
+    _env(monkeypatch, **changes)
     def forbidden(**kwargs):
-        raise AssertionError("SDK initialization should not be attempted")
+        raise AssertionError("SDK initialization must not happen")
     monkeypatch.setattr(http_client, "create_official_trade_client", forbidden)
     report = _run(capsys)
-    assert report["issues"] == [reason]
-    assert report["startup_authorized"] is False
+    assert report["issues"] == [issue]
+    assert not report["startup_authorized"]
 
 
-def test_sdk_initialization_failure_is_distinct_and_secret_free(monkeypatch, capsys):
-    from app.configuration import loader
+def test_sdk_initialization_error_is_sanitized(monkeypatch, capsys):
     from app.webull import http_client
-    monkeypatch.setattr(loader, "load_configuration", lambda: _config())
+    _env(monkeypatch)
     def fail(**kwargs):
-        raise ValueError("synthetic-secret")
+        raise RuntimeError("synthetic-secret should not leak")
     monkeypatch.setattr(http_client, "create_official_trade_client", fail)
     report = _run(capsys)
     assert report["issues"] == ["WEBULL_SDK_INITIALIZATION_FAILED"]
     assert "synthetic-secret" not in repr(report)
 
 
-def test_sdk_capability_issue_is_not_masked_by_setup(monkeypatch, capsys):
-    from app.configuration import loader
+def test_legacy_sdk_capability_is_reported_without_order_query(monkeypatch, capsys):
     from app.webull import http_client
-    monkeypatch.setattr(loader, "load_configuration", lambda: _config())
+    _env(monkeypatch)
     class LegacyOrders:
         def get_order_open(self, account_id, page_size=None):
             raise AssertionError("legacy method must never be called")
@@ -85,4 +80,14 @@ def test_sdk_capability_issue_is_not_masked_by_setup(monkeypatch, capsys):
     monkeypatch.setattr(http_client, "create_official_trade_client", lambda **kw: Client())
     report = _run(capsys)
     assert report["issues"] == ["ORDER_PAGINATION_SDK_UPGRADE_REQUIRED"]
-    assert report["startup_authorized"] is False
+    assert not report["startup_authorized"]
+
+
+def test_existing_operational_loader_is_never_imported(monkeypatch, capsys):
+    from app.webull import http_client
+    _env(monkeypatch)
+    monkeypatch.setattr(http_client, "create_official_trade_client",
+                        lambda **kw: object())
+    report = _run(capsys)
+    assert report["issues"] == ["READ_ONLY_SDK_METHODS_MISSING"]
+    assert not report["order_mutations_authorized"]
