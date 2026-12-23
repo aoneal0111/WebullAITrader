@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -38,6 +39,7 @@ def inspect_native_readonly(
     account_id: str,
     client: object,
     maximum_pages: int = 16,
+    _record_evidence: list[bytes] | None = None,
 ) -> dict[str, object]:
     """Call only account GET methods and cursor-paginated order GET methods."""
     if (environment not in ("PAPER", "SANDBOX")
@@ -101,6 +103,10 @@ def inspect_native_readonly(
                 return _blocked("POSITIONS_RECORDS_UNVERIFIED")
             if not quantity.is_finite():
                 return _blocked("POSITIONS_RECORDS_UNVERIFIED")
+        # Evidence stays process-local, is never printed, persisted, or
+        # used as authorization. It detects changes hidden by equal counts.
+        if _record_evidence is not None:
+            _record_evidence.append(_snapshot_digest(position_list))
         if legacy_cursor and not cursor_v3:
             # SDK 2.0.14 uses v2 GET /openapi/trade/order/open with
             # last_client_order_id. A short final page is only a legacy
@@ -138,6 +144,8 @@ def inspect_native_readonly(
                     if total > 10000:
                         return _blocked("ORDER_RECORD_BOUND_EXCEEDED",
                                         position_count=len(position_list))
+                if _record_evidence is not None:
+                    _record_evidence.append(_snapshot_digest(records))
                 if len(records) < page_size:
                     return _blocked(
                         "LEGACY_PAGINATION_OBSERVED_NOT_AUTHORITATIVE",
@@ -175,6 +183,8 @@ def inspect_native_readonly(
                 count += 1
                 if count > 10000:
                     return _blocked("ORDER_RECORD_BOUND_EXCEEDED", position_count=len(position_list))
+            if _record_evidence is not None:
+                _record_evidence.append(_snapshot_digest(response["data"]))
             next_key = response["pagination_key"]
             if next_key is None:
                 return _blocked("BROKER_STATUS_FRESHNESS_AND_STOP_COVERAGE_UNVERIFIED",
@@ -192,6 +202,12 @@ def inspect_native_readonly(
 
 
 
+def _snapshot_digest(records: list[object]) -> bytes:
+    """Canonical in-memory digest; no order/position records are returned."""
+    payload = json.dumps(records, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).digest()
+
+
 def inspect_repeated_native_readonly(
     *,
     environment: str,
@@ -202,13 +218,16 @@ def inspect_repeated_native_readonly(
 ) -> dict[str, object]:
     """Two sequential GET-only observations, never a broker-ready snapshot.
 
-    Checks account binding on each pass and detects changing counts/page
-    counts. Equal counts cannot establish identical orders, freshness,
-    ownership, or protective STOP geometry.
+    In-memory record digests detect changed positions or orders even when
+    counts are identical. Matching records still cannot prove broker freshness,
+    ownership, or protective STOP coverage.
     """
+    first_evidence: list[bytes] = []
+    second_evidence: list[bytes] = []
     first = inspect_native_readonly(
         environment=environment, endpoint=endpoint, account_id=account_id,
         client=client, maximum_pages=maximum_pages,
+        _record_evidence=first_evidence,
     )
     good = {
         "LEGACY_PAGINATION_OBSERVED_NOT_AUTHORITATIVE",
@@ -224,12 +243,14 @@ def inspect_repeated_native_readonly(
     second = inspect_native_readonly(
         environment=environment, endpoint=endpoint, account_id=account_id,
         client=client, maximum_pages=maximum_pages,
+        _record_evidence=second_evidence,
     )
     consistent = (
         second["issues"] == first["issues"]
         and all(second[key] == first[key] for key in (
             "position_count", "open_order_count", "page_count"
         ))
+        and first_evidence == second_evidence
     )
     if consistent:
         issue = "REPEATED_COUNTS_CONSISTENT_NOT_AUTHORITATIVE"
