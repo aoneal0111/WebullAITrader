@@ -151,3 +151,27 @@ def test_same_order_identity_with_changed_stop_geometry_is_inconsistent():
     report = audit(client)
     assert report["issues"] == ["REPEATED_ACCOUNT_OBSERVATIONS_INCONSISTENT"]
     assert report["repeat_count_consistency"] is False
+
+
+def test_stable_nonempty_positions_require_protective_stop_reconciliation():
+    client = Client([1, 1], [[], []])
+    report = audit(client)
+    assert report["issues"] == [
+        "REPEATED_NONEMPTY_INVENTORY_REQUIRES_STOP_RECONCILIATION"
+    ]
+    assert report["repeat_count_consistency"] is True
+    assert report["position_count"] == 1
+
+
+def test_stable_nonempty_orders_require_broker_ownership_reconciliation():
+    client = Client([0, 0], [
+        [{"client_order_id": "unreconciled-order"}],
+        [{"client_order_id": "unreconciled-order"}],
+    ])
+    report = audit(client)
+    assert report["issues"] == [
+        "REPEATED_NONEMPTY_INVENTORY_REQUIRES_STOP_RECONCILIATION"
+    ]
+    assert report["repeat_count_consistency"] is True
+    assert report["open_order_count"] == 1
+    assert "unreconciled-order" not in repr(report)
