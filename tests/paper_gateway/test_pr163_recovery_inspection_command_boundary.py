@@ -85,6 +85,9 @@ def test_disposable_missing_file_and_invalid_header_blocked(tmp_path):
 def test_symlinked_candidate_rejected(tmp_path):
     actual = disposable(tmp_path)
     alias = actual.parent / "recovery-alias.sqlite3"
-    alias.symlink_to(actual)
+    try:
+        alias.symlink_to(actual)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation unavailable without Windows developer privileges")
     with pytest.raises(ValueError, match="PR163_EXISTING_DISPOSABLE_RECOVERY_STORE_REQUIRED"):
         open_recovery_inspection_composition(database_path=alias)
