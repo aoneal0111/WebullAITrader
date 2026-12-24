@@ -43,16 +43,12 @@ def probe_disposable_paper_recovery(
         if source.read(16) != b"SQLite format 3\x00":
             raise ValueError("RECOVERY_PROBE_SQLITE_DATABASE_REQUIRED")
 
-    from app.paper_trading.command_composition import (
-        create_paper_trading_command_composition,
+    from app.paper_trading.recovery_inspection import (
+        open_recovery_inspection_composition,
     )
     from tools.atlas_pr163_readonly_reconciliation import inspect_paper_order_book
 
-    commands = create_paper_trading_command_composition(
-        persistence_path=str(candidate),
-        order_mutations_enabled=False,
-        store_read_only=True,
-    )
+    commands = open_recovery_inspection_composition(database_path=candidate)
     try:
         if commands.gateway.order_mutations_enabled is not False:
             raise RuntimeError("RECOVERY_PROBE_MUTATION_FIREWALL_NOT_ACTIVE")
