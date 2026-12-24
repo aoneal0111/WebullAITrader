@@ -113,8 +113,14 @@ def create_paper_trading_command_composition(
     clock: Callable[[], datetime] | None = None,
     persistence_path: str | None = None,
     order_mutations_enabled: bool = True,
+    store_read_only: bool = False,
 ) -> PaperTradingCommandComposition:
     """Build an authenticated, active, paper-only trading command graph."""
+
+    if store_read_only and order_mutations_enabled:
+        raise ValueError("READ_ONLY_PAPER_STORE_REQUIRES_DISABLED_MUTATIONS")
+    if store_read_only and persistence_path is None:
+        raise ValueError("READ_ONLY_PAPER_STORE_REQUIRES_EXISTING_PATH")
 
     authentication_service = DeterministicAuthenticationService(
         _PaperCredentialProvider(),
@@ -147,7 +153,9 @@ def create_paper_trading_command_composition(
     durable_store = (
         None
         if persistence_path is None
-        else DurablePaperExecutionStore(persistence_path, account_id=account_id)
+        else DurablePaperExecutionStore(
+            persistence_path, account_id=account_id, read_only=store_read_only,
+        )
     )
     execution_engine = PaperExecutionEngine(shared_order_book)
     gateway_arguments = {
