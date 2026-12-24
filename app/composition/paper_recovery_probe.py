@@ -51,6 +51,7 @@ def probe_disposable_paper_recovery(
     commands = create_paper_trading_command_composition(
         persistence_path=str(candidate),
         order_mutations_enabled=False,
+        store_read_only=True,
     )
     try:
         if commands.gateway.order_mutations_enabled is not False:
