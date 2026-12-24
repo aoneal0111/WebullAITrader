@@ -529,7 +529,16 @@ def test_late_observer_binding_starts_authoritative_lane_after_connect() -> None
     while len(observed) < 500 and monotonic() < deadline:
         sleep(0.001)
 
+    # The observer appends before the authoritative lane's finally block
+    # accounts for the dequeued event. Wait for the accounting boundary too,
+    # rather than racing the final callback on slower CI workers.
+    deadline = monotonic() + 5.0
     metrics = coordinator.memory_metrics()
+    while (metrics["authoritative_events_dequeued"] < 500
+           and metrics["authoritative_lane_failure"] is None
+           and monotonic() < deadline):
+        sleep(0.001)
+        metrics = coordinator.memory_metrics()
     assert len(observed) == 500
     assert any(stage_started)
     timing = performance_diagnostics.snapshot().component_timings
