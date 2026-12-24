@@ -1,5 +1,6 @@
 """PR163 dedicated PAPER recovery command factory never issues mutation authority."""
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -15,7 +16,8 @@ def disposable(tmp_path):
     db = folder / "recovery.sqlite3"
     store = DurablePaperExecutionStore(db, account_id="paper-account")
     store.close()
-    with sqlite3.connect(db) as conn:
+    # Close the WAL writer before taking a byte-for-byte inspection snapshot.
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("DROP TABLE protective_stop_intents")
     return db
 
