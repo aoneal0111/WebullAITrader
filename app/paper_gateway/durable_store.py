@@ -58,18 +58,39 @@ class DurablePaperExecutionStore:
         account_id: str,
         connection_factory: ConnectionFactory = sqlite3.connect,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
+        read_only: bool = False,
     ) -> None:
         if not callable(connection_factory):
             raise TypeError("connection_factory must be callable")
         if busy_timeout_seconds < 0:
             raise ValueError("busy timeout must be nonnegative")
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not isinstance(read_only, bool):
+            raise TypeError("read_only must be bool")
+        self._read_only = read_only
+        if read_only:
+            if not self.path.is_file():
+                raise ValueError("read-only PAPER store must already exist")
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._account_id = account_id
         self._connection_factory = connection_factory
         self._busy_timeout_seconds = float(busy_timeout_seconds)
         self._lock = RLock()
         self._closed = False
+        if read_only:
+            with self._lock:
+                connection = self._open_connection()
+                try:
+                    if (self._metadata(connection, "environment") != "PAPER"
+                        or self._metadata(connection, "account_id") != account_id):
+                        raise ValueError("PAPER execution store identity mismatch")
+                    # No CREATE TABLE, PRAGMA WAL, allocator update or backfill.
+                    connection.execute("SELECT 1 FROM orders LIMIT 1")
+                    connection.execute("SELECT 1 FROM events LIMIT 1")
+                finally:
+                    connection.close()
+            return
         with self._lock:
             connection = self._open_connection(initialize=True)
             try:
@@ -714,6 +735,19 @@ class DurablePaperExecutionStore:
         connection.execute("INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
     def _open_connection(self, *, initialize: bool = False) -> sqlite3.Connection:
+        if self._read_only:
+            from urllib.parse import quote
+            uri = "file:" + quote(str(self.path.resolve()), safe="/:") + "?mode=ro"
+            connection = sqlite3.connect(
+                uri, uri=True, timeout=self._busy_timeout_seconds,
+                isolation_level=None,
+            )
+            try:
+                connection.execute("PRAGMA query_only=ON")
+                return connection
+            except Exception:
+                connection.close()
+                raise
         connection = self._connection_factory(
             str(self.path),
             timeout=self._busy_timeout_seconds,
