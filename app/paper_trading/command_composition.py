@@ -114,9 +114,18 @@ def create_paper_trading_command_composition(
     persistence_path: str | None = None,
     order_mutations_enabled: bool = True,
     store_read_only: bool = False,
+    operational_recovery: bool = False,
 ) -> PaperTradingCommandComposition:
     """Build an authenticated, active, paper-only trading command graph."""
 
+    # PR163: no independently issued, account-bound recovery mutation lease
+    # exists. Block operational recovery before authentication, persistence,
+    # gateway construction or startup reconciliation. This is independent
+    # of the GUI-level operational_launcher hard block.
+    if operational_recovery:
+        raise RuntimeError(
+            "PR163_OPERATIONAL_PAPER_MUTATION_LEASE_NOT_AUTHORIZED"
+        )
     if store_read_only and order_mutations_enabled:
         raise ValueError("READ_ONLY_PAPER_STORE_REQUIRES_DISABLED_MUTATIONS")
     if store_read_only and persistence_path is None:
