@@ -1,5 +1,6 @@
 """PR163 strict read-only store proof for inspection-only PAPER recovery."""
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -13,7 +14,10 @@ def make_legacy_store(tmp_path):
     path = tmp_path / "paper.sqlite3"
     store = DurablePaperExecutionStore(path, account_id="paper-account")
     store.close()
-    with sqlite3.connect(path) as conn:
+    # SQLite connection context manager commits but does not close. In WAL
+    # mode, its later finalization can checkpoint the database after the byte
+    # snapshot and falsely attribute the header change to the read-only reader.
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("DROP TABLE protective_stop_intents")
     return path
 
