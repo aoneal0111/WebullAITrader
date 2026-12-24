@@ -27,7 +27,7 @@ def open_recovery_inspection_composition(
         or not candidate.is_file()):
         raise ValueError("PR163_EXISTING_DISPOSABLE_RECOVERY_STORE_REQUIRED")
     with candidate.open("rb") as source:
-        if source.read(16) != b"SQLite format 3\\x00":
+        if source.read(16) != b"SQLite format 3\x00":
             raise ValueError("PR163_RECOVERY_SQLITE_HEADER_REQUIRED")
     composition = create_paper_trading_command_composition(
         persistence_path=str(candidate),
