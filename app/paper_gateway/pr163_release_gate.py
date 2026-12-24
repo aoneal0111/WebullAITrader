@@ -12,6 +12,7 @@ from pathlib import Path
 from .pr163_one_batch import collect_pr163_batch
 from .pr163_disposable_migration import inspect_disposable_simulator_migration
 from .pr163_simulator_disposition import assess_simulator_disposition
+from .pr163_recovery_protocol import evaluate_recovery_protocol
 
 
 def assess_pr163_release_evidence(
@@ -88,6 +89,9 @@ def main(argv=None) -> int:
         database_path=Path(args.paper_db),
     )
     result = assess_pr163_release_evidence(batch=batch, migration=migration)
+    result["recovery_protocol"] = evaluate_recovery_protocol(
+        release=result, journal=batch.get("journal", {}),
+    )
     print(json.dumps(result, sort_keys=True, indent=2))
     # 0 only means evidence inspection completed with verified active isolation.
     # It is never startup, PAPER entry, merge, or mutation authorization.
