@@ -92,27 +92,13 @@ class DisposableMutationIntentLedger:
         self, *, intent_key: str, reference: str,
         verified_external_evidence: bool = False,
     ) -> dict[str, object]:
-        """A bare caller acknowledgement cannot resolve uncertain delivery."""
-        if verified_external_evidence is not True:
-            raise RuntimeError("PR163_EXTERNAL_ACK_EVIDENCE_REQUIRED")
-        if not isinstance(reference, str) or not reference.strip():
-            raise ValueError("PR163_ACK_REFERENCE_REQUIRED")
-        with closing(sqlite3.connect(str(self.path), timeout=5)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                changed = conn.execute(
-                    "UPDATE simulated_mutation_intents "
-                    "SET state='ACKNOWLEDGED',ack_reference=? "
-                    "WHERE intent_key=? AND state='UNCERTAIN'",
-                    (reference, intent_key),
-                ).rowcount
-                if changed != 1:
-                    raise RuntimeError("PR163_ACK_TRANSITION_FORBIDDEN")
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
-        return self.inspect(intent_key=intent_key)
+        """Fail closed: a caller flag cannot independently attest broker delivery.
+
+        The disposable ledger has no trusted broker evidence adapter. Until
+        such an adapter exists, no claim (including True) can transition an
+        UNCERTAIN intent to ACKNOWLEDGED. Preserve its durable quarantine.
+        """
+        raise RuntimeError("PR163_INDEPENDENT_ACK_VERIFIER_NOT_IMPLEMENTED")
 
     def inspect(self, *, intent_key: str) -> dict[str, object]:
         with closing(sqlite3.connect(str(self.path), timeout=5)) as conn:
