@@ -319,3 +319,62 @@ def test_controlled_crypto_workspace_displays_wallets_without_worker_commands(tm
         page.status_bar.deleteLater()
         page.deleteLater()
         app.processEvents()
+
+
+def _end_order(identity, side, quantity, *, terminal=True, symbol="TEST"):
+    from decimal import Decimal
+    return SimpleNamespace(order_id=identity, side=SimpleNamespace(value=side),
+        symbol=symbol, filled_quantity=Decimal(quantity), is_terminal=terminal,
+        fills=(SimpleNamespace(quantity=Decimal(quantity)),) if Decimal(quantity) else ())
+
+
+def _end_book(orders, working):
+    return SimpleNamespace(history=lambda: tuple(orders), open_orders=lambda: tuple(working))
+
+
+def test_controlled_end_evidence_distinguishes_flat_and_residual_exposure():
+    buy = _end_order("buy", "BUY", "3")
+    sell = _end_order("sell", "SELL", "3")
+    report = launcher._simulator_end_state(_end_book([buy,sell], []))
+    assert report == {"status":"FLAT","orders":2,"fills":2,"positions":0,"working_orders":0}
+    stop = _end_order("stop", "SELL", "0", terminal=False)
+    assert launcher._simulator_end_state(_end_book([buy,stop],[stop]))["status"] == "RESIDUAL_EXPOSURE"
+    assert launcher._simulator_end_state(_end_book([buy,sell,stop],[stop]))["status"] == "RESIDUAL_EXPOSURE"
+    assert launcher._simulator_end_state(_end_book([buy,sell,stop],[]))["status"] == "UNVERIFIED"
+    assert launcher._simulator_end_state(_end_book([buy,buy],[]))["status"] == "UNVERIFIED"
+    corrupt = _end_order("corrupt","BUY","1")
+    corrupt.fills = ()
+    assert launcher._simulator_end_state(_end_book([corrupt],[]))["status"] == "UNVERIFIED"
+
+
+def test_controlled_end_evidence_requires_stopped_recorders_and_reports_actual_event_counts(tmp_path):
+    counts={"queued":4,"written":3,"unchanged_bar_windows":1,"MARKET_EVENT":1,"PAPER_EVENT":1,"ASSESSMENT":1}
+    state=dict(scope="DAILY_RESEARCH_JOURNAL_V1",closed=True,writer_alive=False,evidence_complete=True,counts=counts)
+    recorder=SimpleNamespace(directory=tmp_path,journal=SimpleNamespace(status=lambda:state))
+    summary=dict(scope="NORMAL_DESKTOP_DAILY_RESEARCH_SUMMARY_V1",policy_unchanged=True,
+        execution_authorized=False,grok_requests=0,journal={"writer_stopped":True,"evidence_complete":True,"counts":counts},
+        context_capture={"tap_stopped":True})
+    file=tmp_path/"research-summary.json"
+    file.write_text(json.dumps(summary))
+    assert launcher._research_end_state(recorder,tmp_path)==dict(status="COMPLETE_BY_WRITER_STATUS",
+        records_written=3,market_events=1,paper_events=1,assessments=1,stream_assessments=0)
+    state["writer_alive"]=True
+    assert launcher._research_end_state(recorder,tmp_path)["status"]=="INCOMPLETE"
+    state["writer_alive"]=False
+    state["counts"]={**counts,"queued":5}
+    assert launcher._research_end_state(recorder,tmp_path)["status"]=="INCOMPLETE"
+    state["counts"]=counts
+    file.unlink()
+    assert launcher._research_end_state(recorder,tmp_path)["status"]=="UNVERIFIED"
+
+
+def test_unclean_close_does_not_claim_flat_or_complete_and_never_grants_authority(tmp_path):
+    def forbidden():
+        pytest.fail("Unclean shutdown must not inspect a live book")
+    composition=SimpleNamespace(paper_order_book=SimpleNamespace(history=forbidden),daily_research=None)
+    report=launcher._write_end_evidence(tmp_path,composition,clean=False,smoke=False)
+    assert report["simulator"]["status"]=="UNVERIFIED"
+    assert report["research"]["status"]=="UNVERIFIED"
+    assert report["process_close"]=="UNVERIFIED"
+    assert all(report[key] is False for key in report if key.endswith("_authorized"))
+    assert json.loads((tmp_path/"controlled-session-summary.json").read_text())==report

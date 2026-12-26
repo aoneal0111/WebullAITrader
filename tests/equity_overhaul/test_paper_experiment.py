@@ -129,3 +129,68 @@ def test_trial_order_reaches_actual_paper_gateway_and_is_durably_attributed(tmp_
         assert entry.request.quantity==D(10)
         assert entry.request.entry_valid_until<=NOW+timedelta(seconds=60)
     finally:c.close()
+
+
+def test_controlled_full_session_extends_only_time_and_preserves_native_caps(tmp_path):
+    from app.equity_overhaul.paper_experiment import LIMITS, CONTROLLED_FULL_SESSION_HOURS
+    from app.strategies.warrior_momentum.configuration import WarriorMomentumConfig
+    from app.strategies.warrior_momentum.quick_scalper import QuickScalperConfig
+
+    create(tmp_path, lambda: NOW, profile='CENT_DEFENSE_V4',
+           hours=CONTROLLED_FULL_SESSION_HOURS, controlled_full_session=True)
+    path, spec = load(tmp_path/'experiment.json', lambda: NOW)
+    assert spec['limits'] == {**LIMITS, 'hours': 13}
+    assert 'GROK_DIRECTED' not in spec['families']['WARRIOR_MOMENTUM']
+    assert datetime.fromisoformat(spec['expires_at']) == NOW + timedelta(hours=13)
+    clock = [NOW]
+    ticks = [0.0]
+    p = PaperExperiment(path, spec, clock=lambda: clock[0], timer=lambda: ticks[0])
+    p.capture_ready = lambda: True
+    p.bind(SimpleNamespace(_code={'WARRIOR_MOMENTUM_V1':'a'*64,'QUICK_SCALPER':'c'*64},
+        _configuration={'WARRIOR_MOMENTUM_V1':'b'*64,'QUICK_SCALPER':'d'*64}))
+    warrior = {**metadata(p), 'strategy_family':'MICRO_PULLBACK'}
+    scalper = {**warrior, 'strategy_owner':'QUICK_SCALPER', 'strategy_family':'QUICK_SCALP_STREAM',
+               'strategy_code_fingerprint':'c'*64, 'strategy_configuration_fingerprint':'d'*64}
+    assert p.warrior_config(WarriorMomentumConfig()).entry.allowed_sessions == frozenset({'PREMARKET','REGULAR'})
+    assert p.scalper_config(QuickScalperConfig()).allowed_sessions == frozenset({'PREMARKET','REGULAR'})
+    clock[0] += timedelta(hours=9)
+    ticks[0] += 9*3600
+    assert p.permits(warrior) and p.permits(scalper)
+    c = create_session_paper_composition()
+    try:
+        for _ in range(50):
+            assert p.claim_order(placement(c.order_command_factory, metadata=warrior))
+        assert not p.claim_order(placement(c.order_command_factory, metadata=warrior))
+        clock[0] = NOW + timedelta(hours=13)
+        ticks[0] = 13*3600
+        assert not p.permits(warrior) and not p.permits(scalper)
+        underlying = Mock()
+        wrapped = QualifiedEquityTradingService(underlying, p)
+        wrapped.place_order(placement(c.order_command_factory,'SELL'))
+        underlying.place_order.assert_called_once()
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize('changes',[
+    {'controlled_full_session':False}, {'profile':'LEGACY_V1'},
+    {'profile':'GROK_WARRIOR_V5'}, {'hours':8}, {'hours':24}, {'continuous':True},
+])
+def test_controlled_full_session_is_explicit_and_cannot_switch_profiles(tmp_path,changes):
+    options=dict(profile='CENT_DEFENSE_V4',hours=13,controlled_full_session=True)
+    options.update(changes)
+    with pytest.raises(ValueError):
+        create(tmp_path,lambda:NOW,**options)
+
+
+@pytest.mark.parametrize('mutation', ['remove_marker','replace_marker','increase_attempts','change_hours'])
+def test_controlled_full_session_manifest_tampering_is_rejected(tmp_path,mutation):
+    create(tmp_path,lambda:NOW,profile='CENT_DEFENSE_V4',hours=13,controlled_full_session=True)
+    path=tmp_path/'experiment.json'
+    spec=json.loads(path.read_text())
+    if mutation=='remove_marker':spec.pop('controlled_full_session_policy')
+    elif mutation=='replace_marker':spec['controlled_full_session_policy']='UNKNOWN'
+    elif mutation=='increase_attempts':spec['limits']['maximum_entry_attempts']=51
+    else:spec['limits']['hours']=24
+    path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError):load(path,lambda:NOW)

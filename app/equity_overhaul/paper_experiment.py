@@ -30,6 +30,8 @@ CONTINUOUS_SCOPE='NATIVE_PAPER_OPERATION_V1'
 CONTINUOUS_POLICY=dict(scheduler='FAIR_WATCHLIST',batch_size=4,minimum_batch_seconds=10,minimum_symbol_seconds=60)
 EXTENDED_ENTRY_SESSIONS=frozenset({'PREMARKET','REGULAR','AFTER_HOURS'})
 WARRIOR_LIBRARY_POLICY='IMPLEMENTED_TAXONOMY_PAPER_V1'
+CONTROLLED_FULL_SESSION_HOURS=13
+CONTROLLED_FULL_SESSION_POLICY='CONTROLLED_LOCAL_PAPER_13H_V1'
 
 
 def warrior_library_families():
@@ -42,13 +44,19 @@ def warrior_library_families():
 
 
 
-def create(directory,clock=lambda:datetime.now(UTC),*,profile='LEGACY_V1',extended_sessions=False,clock_tolerance=False,hours=8,continuous=False):
+def create(directory,clock=lambda:datetime.now(UTC),*,profile='LEGACY_V1',extended_sessions=False,clock_tolerance=False,hours=8,continuous=False,controlled_full_session=False):
     if profile not in PROFILES:raise ValueError('UNKNOWN_EXPERIMENT_PROFILE')
     if type(clock_tolerance) is not bool or clock_tolerance and profile!=ACCOUNT_SIZING_PROFILE:
         raise ValueError('EXPLICIT_ACCOUNT_PAPER_CLOCK_PROFILE_REQUIRED')
     if type(extended_sessions) is not bool or extended_sessions and profile not in GROK_CONTROL_PROFILES:
         raise ValueError('EXPLICIT_GROK_PAPER_EXTENDED_SESSIONS_REQUIRED')
-    if type(hours) is not int or hours not in (8,24) or (hours!=8 and profile!=ACCOUNT_SIZING_PROFILE):
+    if type(controlled_full_session) is not bool:
+        raise ValueError('EXPLICIT_CONTROLLED_FULL_SESSION_REQUIRED')
+    if controlled_full_session:
+        if (profile!='CENT_DEFENSE_V4' or type(hours) is not int
+                or hours!=CONTROLLED_FULL_SESSION_HOURS or extended_sessions or clock_tolerance or continuous):
+            raise ValueError('CONTROLLED_FULL_SESSION_PROFILE_REQUIRED')
+    elif type(hours) is not int or hours not in (8,24) or (hours!=8 and profile!=ACCOUNT_SIZING_PROFILE):
         raise ValueError('EXPLICIT_ACCOUNT_PAPER_DURATION_REQUIRED')
     if type(continuous) is not bool or continuous and profile!=ACCOUNT_SIZING_PROFILE:
         raise ValueError('EXPLICIT_ACCOUNT_PAPER_OPERATION_REQUIRED')
@@ -61,6 +69,7 @@ def create(directory,clock=lambda:datetime.now(UTC),*,profile='LEGACY_V1',extend
         spec['families']={**V2_FAMILIES,'WARRIOR_MOMENTUM':(*V2_FAMILIES['WARRIOR_MOMENTUM'],'GROK_DIRECTED')}
     if profile==ACCOUNT_SIZING_PROFILE:spec.update(scope='NATIVE_PAPER_EXPERIMENT_V6',limits=dict(ACCOUNT_LIMITS))
     spec['limits']['hours']=hours
+    if controlled_full_session:spec['controlled_full_session_policy']=CONTROLLED_FULL_SESSION_POLICY
     if extended_sessions:spec['entry_sessions']=sorted(EXTENDED_ENTRY_SESSIONS)
     if clock_tolerance:spec['scalper_clock_policy']=dict(CLOCK_POLICY)
     if continuous:
@@ -75,6 +84,7 @@ def load(path,clock=lambda:datetime.now(UTC),*,allow_expired=False):
     if path.stat().st_size>16384:raise ValueError('EXPERIMENT_SPEC_BOUND')
     spec=json.loads(path.read_text(encoding='utf-8'))
     if spec.get('scope')==CONTINUOUS_SCOPE:
+        if 'controlled_full_session_policy' in spec:raise ValueError('CONTROLLED_FULL_SESSION_POLICY_INVALID')
         validate_continuous(spec,clock())
         return path,spec
     if 'entry_sessions' in spec and (spec.get('profile') not in GROK_CONTROL_PROFILES
@@ -89,7 +99,12 @@ def load(path,clock=lambda:datetime.now(UTC),*,allow_expired=False):
               if expected_profile in GROK_CONTROL_PROFILES else V2_FAMILIES if v2 else FAMILIES)
     duration=spec.get('limits',{}).get('hours')
     expected_limits=dict(ACCOUNT_LIMITS if expected_profile==ACCOUNT_SIZING_PROFILE else LIMITS)
-    if type(duration) is not int or duration not in ((8,24) if expected_profile==ACCOUNT_SIZING_PROFILE else (8,)):
+    if 'controlled_full_session_policy' in spec:
+        if (spec['controlled_full_session_policy']!=CONTROLLED_FULL_SESSION_POLICY
+                or expected_profile!='CENT_DEFENSE_V4' or type(duration) is not int
+                or duration!=CONTROLLED_FULL_SESSION_HOURS or 'entry_sessions' in spec or 'scalper_clock_policy' in spec):
+            raise ValueError('CONTROLLED_FULL_SESSION_POLICY_INVALID')
+    elif type(duration) is not int or duration not in ((8,24) if expected_profile==ACCOUNT_SIZING_PROFILE else (8,)):
         raise ValueError('EXPERIMENT_DURATION_INVALID')
     expected_limits['hours']=duration
     if (spec.get('scope') not in {'NATIVE_PAPER_EXPERIMENT_V1','NATIVE_PAPER_EXPERIMENT_V2','NATIVE_PAPER_EXPERIMENT_V3','NATIVE_PAPER_EXPERIMENT_V4','NATIVE_PAPER_EXPERIMENT_V5','NATIVE_PAPER_EXPERIMENT_V6'}

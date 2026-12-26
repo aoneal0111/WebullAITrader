@@ -20,6 +20,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from decimal import Decimal
 from urllib.parse import urlparse
 
 MODULE = "tools.atlas_pr163_controlled_paper_test"
@@ -245,9 +246,104 @@ def _crypto_monitor_root(path: Path | None, *, smoke: bool) -> Path | None:
     return resolved
 
 
-def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None) -> bool:
+def _simulator_end_state(book) -> dict:
+    """Read the quiescent local order book, not the external account or GUI."""
+    unavailable = {"status": "UNVERIFIED", "orders": None, "fills": None,
+                   "positions": None, "working_orders": None}
+    try:
+        history = book.history()
+        ids = {order.order_id for order in history}
+        working = book.open_orders()
+        working_ids = {order.order_id for order in working}
+        if (len(ids) != len(history) or len(working_ids) != len(working)
+                or working_ids != {order.order_id for order in history if not order.is_terminal}):
+            return unavailable
+        net = {}
+        fills = 0
+        for order in history:
+            qty = Decimal(order.filled_quantity)
+            if (order.side.value not in {"BUY", "SELL"} or not order.symbol
+                    or not qty.is_finite() or qty < 0):
+                return unavailable
+            fill_quantities = tuple(Decimal(fill.quantity) for fill in order.fills)
+            if (any(not value.is_finite() or value <= 0 for value in fill_quantities)
+                    or sum(fill_quantities, Decimal(0)) != qty):
+                return unavailable
+            net[order.symbol] = net.get(order.symbol, Decimal(0)) + (
+                qty if order.side.value == "BUY" else -qty)
+            fills += len(fill_quantities)
+        positions = sum(quantity != 0 for quantity in net.values())
+        return {"status": "RESIDUAL_EXPOSURE" if positions or working else "FLAT",
+                "orders": len(history), "fills": fills, "positions": positions,
+                "working_orders": len(working)}
+    except Exception:
+        return unavailable
+
+
+def _research_end_state(recorder, root: Path) -> dict:
+    """Report the recorder's final evidence status without calling any provider."""
+    unavailable = {"status": "UNVERIFIED", "records_written": None,
+                   "market_events": None, "paper_events": None,
+                   "assessments": None, "stream_assessments": None}
+    try:
+        directory = Path(recorder.directory).resolve(strict=True)
+        if not directory.is_relative_to(root.resolve()):
+            return unavailable
+        summary = directory / "research-summary.json"
+        if not summary.is_file() or summary.stat().st_size > 8 * 1024**2:
+            return unavailable
+        saved = json.loads(summary.read_text(encoding="utf-8"))
+        status = recorder.journal.status()
+        counts = status["counts"]
+        fields = {"records_written": counts.get("written", 0),
+                  "market_events": counts.get("MARKET_EVENT", 0),
+                  "paper_events": counts.get("PAPER_EVENT", 0),
+                  "assessments": counts.get("ASSESSMENT", 0),
+                  "stream_assessments": counts.get("STREAM_ASSESSMENT", 0)}
+        if any(type(value) is not int or value < 0 for value in fields.values()):
+            return unavailable
+        complete = (saved.get("scope") == "NORMAL_DESKTOP_DAILY_RESEARCH_SUMMARY_V1"
+                    and status.get("scope") == "DAILY_RESEARCH_JOURNAL_V1"
+                    and saved.get("policy_unchanged") is True
+                    and saved.get("execution_authorized") is False
+                    and saved.get("grok_requests") == 0
+                    and saved.get("journal", {}).get("writer_stopped") is True
+                    and saved.get("journal", {}).get("evidence_complete") is True
+                    and saved.get("journal", {}).get("counts") == counts
+                    and saved.get("context_capture", {}).get("tap_stopped") is True
+                    and status.get("closed") is True and status.get("writer_alive") is False
+                    and status.get("evidence_complete") is True
+                    and counts.get("queued", 0) == counts.get("written", 0) + counts.get("unchanged_bar_windows", 0))
+        return {"status": "COMPLETE_BY_WRITER_STATUS" if complete else "INCOMPLETE", **fields}
+    except Exception:
+        return unavailable
+
+
+def _write_end_evidence(root: Path, composition, *, clean: bool, smoke: bool) -> dict:
+    # Never label a still-live or failed-close simulator flat.
+    report = {
+        "scope": "CONTROLLED_LOCAL_PAPER_END_EVIDENCE_V1",
+        "mode": "OFFLINE_SMOKE" if smoke else "MANUAL_RUNTIME",
+        "process_close": "CLEAN" if clean else "UNVERIFIED",
+        "simulator": _simulator_end_state(composition.paper_order_book if clean else None),
+        "research": _research_end_state(composition.daily_research if clean else None, root),
+        "broker_order_mutations_authorized": False,
+        "crypto_worker_mutations_authorized": False,
+        "operational_start_authorized": False,
+        "historical_recovery_authorized": False,
+    }
+    with (root / "controlled-session-summary.json").open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2)
+    print("CONTROLLED_PAPER_END_STATE=" + report["simulator"]["status"], flush=True)
+    print("CONTROLLED_PAPER_RESEARCH_CAPTURE=" + report["research"]["status"], flush=True)
+    print("CONTROLLED_PAPER_SESSION_SUMMARY=" + str(root / "controlled-session-summary.json"), flush=True)
+    return report
+
+
+def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
+             full_session: bool = False) -> bool:
     # Import the real desktop only after fresh-root/environment validation.
-    from app.equity_overhaul.paper_experiment import create
+    from app.equity_overhaul.paper_experiment import create, CONTROLLED_FULL_SESSION_HOURS
     from app.composition.desktop import create_desktop_composition
     from app.gui.runtime_ownership import acquire_runtime_ownership
     from app.gui.app import _record_application_quit, _record_gui_ready
@@ -260,7 +356,9 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
     if ownership is None:
         raise ControlledPaperError("TEST_RUNTIME_ALREADY_OWNED")
     with ownership:
-        create(root / "experiment", profile=PROFILE)
+        spec = create(root / "experiment", profile=PROFILE,
+                      hours=CONTROLLED_FULL_SESSION_HOURS if full_session else 8,
+                      controlled_full_session=full_session)
         configure_logging()
         application = QApplication([MODULE])
         application.setApplicationName("Atlas Controlled PAPER Test")
@@ -311,6 +409,8 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
                 print("CONTROLLED_PAPER_PROFILE_ACTIVE=" + str(
                     composition.equity_paper_experiment.active()).upper(), flush=True)
                 print("CONTROLLED_PAPER_EQUITY_ONLY=TRUE", flush=True)
+                print("CONTROLLED_PAPER_SESSION_HOURS=" + str(spec["limits"]["hours"]), flush=True)
+                print("CONTROLLED_PAPER_SESSION_EXPIRES_AT=" + spec["expires_at"], flush=True)
                 print("CRYPTO_MONITOR=" + ("READ_ONLY" if monitor_reader is not None else "ISOLATED"), flush=True)
                 print("CRYPTO_WORKER_MUTATIONS=DENIED", flush=True)
                 if smoke:
@@ -326,10 +426,14 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
         finally:
             if composition is not None:
                 closed = bool(composition.close())
-        return return_code == 0 and closed
+        clean = return_code == 0 and closed
+        if composition is not None:
+            _write_end_evidence(root, composition, clean=clean, smoke=smoke)
+        return clean
 
 
-def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None) -> int:
+def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
+          full_session: bool = False) -> int:
     crypto_monitor_root = _crypto_monitor_root(crypto_monitor_root, smoke=smoke)
     receipt = _claim_fresh_root(root)
     try:
@@ -347,7 +451,8 @@ def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None) -
         else:
             guard = nullcontext()
         with guard:
-            clean = _desktop(root, smoke=smoke, crypto_monitor_root=crypto_monitor_root)
+            clean = _desktop(root, smoke=smoke, crypto_monitor_root=crypto_monitor_root,
+                             full_session=full_session)
         _write_receipt(receipt, state="CLOSED" if clean else "CLOSE_UNVERIFIED")
         print("CONTROLLED_PAPER_CLOSE=" + ("CLEAN" if clean else "UNVERIFIED"), flush=True)
         return 0 if clean else 1
@@ -378,12 +483,15 @@ def main(argv=None) -> int:
     mode.add_argument("--child-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--child-smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--credentials-file", type=Path)
+    parser.add_argument("--full-session", action="store_true",
+                        help="Explicit 13-hour local PAPER session; existing risk and attempt limits unchanged")
     parser.add_argument("--crypto-monitor-root", type=Path,
                         help="Optional existing crypto PAPER research directory; RUN read-only, never control workers")
     args = parser.parse_args(argv)
     try:
         if args.child_root is not None:
-            return child(args.child_root, smoke=args.child_smoke, crypto_monitor_root=args.crypto_monitor_root)
+            return child(args.child_root, smoke=args.child_smoke, crypto_monitor_root=args.crypto_monitor_root,
+                         full_session=args.full_session)
         monitor_root = _crypto_monitor_root(args.crypto_monitor_root, smoke=not args.run)
         if args.credentials_file is None:
             raise ControlledPaperError("EXPLICIT_CREDENTIALS_FILE_REQUIRED")
@@ -400,6 +508,8 @@ def main(argv=None) -> int:
         command = [sys.executable, "-m", MODULE, "--child-root", str(root)]
         if args.smoke:
             command.append("--child-smoke")
+        if args.full_session:
+            command.append("--full-session")
         if monitor_root is not None:
             command.extend(["--crypto-monitor-root", str(monitor_root)])
         try:
