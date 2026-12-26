@@ -24,11 +24,12 @@ class _LifecycleTask(QThread):
 class AssetNavigation(QWidget):
     asset_selected = Signal(object)
 
-    def __init__(self, modules=None, parent=None):
+    def __init__(self, modules=None, parent=None, *, crypto_worker_controls=True):
         super().__init__(parent)
         self.setObjectName("assetNavigation")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.modules = modules
+        self.crypto_worker_controls = crypto_worker_controls
         self.assets = (*tuple(AssetType), EngineId.WARRIOR, EngineId.SCALPER)
         self.task = None
         self._task_asset = None
@@ -78,7 +79,8 @@ class AssetNavigation(QWidget):
         else:
             state = "NOT AVAILABLE" if self.modules is None else self.modules.status(asset)
         if asset is AssetType.CRYPTO:
-            state = 'PAPER WORKSPACE · WORKER CONTROLS'
+            state = ('PAPER WORKSPACE · WORKER CONTROLS' if self.crypto_worker_controls
+                     else 'PAPER WORKSPACE · READ ONLY')
         self.status.setText(self.last_error or f"{asset.value.title()}: {state}")
         self.toggle.setVisible(False)
         self.toggle.setText("Stop market" if state == "ACTIVE" else "Start market")

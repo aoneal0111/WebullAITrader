@@ -4,7 +4,9 @@ Run from a reviewed checkout. The parent passes only scoped broker credentials
 and selected read-only data settings to a child whose cwd and writable paths
 are new. The old account/campaign, normal launcher and release gate are not
 used or altered. Webull account and market-data access are observation-only;
-orders/fills in this test belong to the Atlas local simulator.
+orders/fills in this test belong to the Atlas local simulator. If explicitly
+selected, an existing crypto research directory is monitored read-only; none
+of its independent workers is controlled by this launcher.
 """
 from __future__ import annotations
 
@@ -229,7 +231,21 @@ def _equity_only_modules(composition):
     }, maximum_active=1)
 
 
-def _desktop(root: Path, *, smoke: bool) -> bool:
+def _crypto_monitor_root(path: Path | None, *, smoke: bool) -> Path | None:
+    if path is None:
+        return None
+    if smoke:
+        raise ControlledPaperError("EXTERNAL_CRYPTO_MONITOR_FOR_RUN_ONLY")
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ControlledPaperError("EXISTING_CRYPTO_MONITOR_DIRECTORY_REQUIRED") from None
+    if not resolved.is_dir():
+        raise ControlledPaperError("EXISTING_CRYPTO_MONITOR_DIRECTORY_REQUIRED")
+    return resolved
+
+
+def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None) -> bool:
     # Import the real desktop only after fresh-root/environment validation.
     from app.equity_overhaul.paper_experiment import create
     from app.composition.desktop import create_desktop_composition
@@ -266,7 +282,9 @@ def _desktop(root: Path, *, smoke: bool) -> bool:
             application.aboutToQuit.connect(
                 lambda: _record_application_quit(composition.runtime_service)
             )
-            # No crypto execution module is constructed in this equity-only run.
+            # No crypto execution module or worker controller is constructed.
+            from app.strategy_lab.crypto_monitor import CryptoMonitorReader
+            monitor_reader = CryptoMonitorReader(crypto_monitor_root) if crypto_monitor_root is not None else None
             modules = _equity_only_modules(composition)
             window = MainWindow(
                 composition.bus, composition.state_store, composition.runtime_service,
@@ -277,6 +295,8 @@ def _desktop(root: Path, *, smoke: bool) -> bool:
                 settings=QSettings(str(root / "qt.ini"), QSettings.Format.IniFormat),
                 asset_modules=modules,
                 equity_paper_experiment=composition.equity_paper_experiment,
+                crypto_monitor_reader=monitor_reader,
+                crypto_worker_controls=False,
             )
             if ("EXPERIMENTAL PAPER" not in window.dashboard.entry_admission_notice.text()
                     or window.asset_navigation.modules is not modules
@@ -291,6 +311,8 @@ def _desktop(root: Path, *, smoke: bool) -> bool:
                 print("CONTROLLED_PAPER_PROFILE_ACTIVE=" + str(
                     composition.equity_paper_experiment.active()).upper(), flush=True)
                 print("CONTROLLED_PAPER_EQUITY_ONLY=TRUE", flush=True)
+                print("CRYPTO_MONITOR=" + ("READ_ONLY" if monitor_reader is not None else "ISOLATED"), flush=True)
+                print("CRYPTO_WORKER_MUTATIONS=DENIED", flush=True)
                 if smoke:
                     # No runtime START, broker connection or orders in the smoke.
                     QTimer.singleShot(0, application.quit)
@@ -307,7 +329,8 @@ def _desktop(root: Path, *, smoke: bool) -> bool:
         return return_code == 0 and closed
 
 
-def child(root: Path, *, smoke: bool) -> int:
+def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None) -> int:
+    crypto_monitor_root = _crypto_monitor_root(crypto_monitor_root, smoke=smoke)
     receipt = _claim_fresh_root(root)
     try:
         env = build_environment(os.environ, root, smoke=smoke)
@@ -324,7 +347,7 @@ def child(root: Path, *, smoke: bool) -> int:
         else:
             guard = nullcontext()
         with guard:
-            clean = _desktop(root, smoke=smoke)
+            clean = _desktop(root, smoke=smoke, crypto_monitor_root=crypto_monitor_root)
         _write_receipt(receipt, state="CLOSED" if clean else "CLOSE_UNVERIFIED")
         print("CONTROLLED_PAPER_CLOSE=" + ("CLEAN" if clean else "UNVERIFIED"), flush=True)
         return 0 if clean else 1
@@ -355,10 +378,13 @@ def main(argv=None) -> int:
     mode.add_argument("--child-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--child-smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--credentials-file", type=Path)
+    parser.add_argument("--crypto-monitor-root", type=Path,
+                        help="Optional existing crypto PAPER research directory; RUN read-only, never control workers")
     args = parser.parse_args(argv)
     try:
         if args.child_root is not None:
-            return child(args.child_root, smoke=args.child_smoke)
+            return child(args.child_root, smoke=args.child_smoke, crypto_monitor_root=args.crypto_monitor_root)
+        monitor_root = _crypto_monitor_root(args.crypto_monitor_root, smoke=not args.run)
         if args.credentials_file is None:
             raise ControlledPaperError("EXPLICIT_CREDENTIALS_FILE_REQUIRED")
         source = _source(args.credentials_file)
@@ -374,6 +400,8 @@ def main(argv=None) -> int:
         command = [sys.executable, "-m", MODULE, "--child-root", str(root)]
         if args.smoke:
             command.append("--child-smoke")
+        if monitor_root is not None:
+            command.extend(["--crypto-monitor-root", str(monitor_root)])
         try:
             return subprocess.run(
                 command, cwd=root, env=env, check=False,

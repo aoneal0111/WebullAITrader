@@ -23,7 +23,8 @@ class AssetWorkspace(QWidget):
     """One persistent set of Equity widgets per market; selection never starts it."""
     view_changed = Signal(object)
 
-    def __init__(self, asset, *, reader=None, controller=None, version='0.1.0'):
+    def __init__(self, asset, *, reader=None, controller=None, version='0.1.0',
+                 crypto_worker_controls=True):
         super().__init__()
         self.asset=asset;self.busy=False;self.results=Queue(maxsize=1);self.last_report=None
         self.setObjectName('appRoot')
@@ -38,8 +39,12 @@ class AssetWorkspace(QWidget):
                 from app.asset_modules.options_ledger_view import OptionsLedgerReader
                 reader=OptionsLedgerReader()
         self.reader=reader
+        self.crypto_worker_controls = bool(crypto_worker_controls)
+        if asset is AssetType.CRYPTO and not self.crypto_worker_controls:
+            if controller is not None:
+                raise ValueError('READ_ONLY_CRYPTO_WORKSPACE_REJECTS_CONTROLLER')
         self.controller=controller
-        if asset is AssetType.CRYPTO and controller is None:
+        if asset is AssetType.CRYPTO and controller is None and self.crypto_worker_controls:
             from app.strategy_lab.crypto_monitor import CryptoMonitorReader
             if isinstance(reader,CryptoMonitorReader):
                 from app.strategy_lab.crypto_workspace_control import CryptoWorkspaceControl
@@ -57,6 +62,8 @@ class AssetWorkspace(QWidget):
         root.addLayout(source)
         self.control_message=QLabel('');self.control_message.setWordWrap(True)
         self.control_message.setTextFormat(Qt.TextFormat.PlainText);root.addWidget(self.control_message)
+        if asset is AssetType.CRYPTO and not self.crypto_worker_controls:
+            self.control_message.setText('Read-only monitoring of independent PAPER wallets. Existing workers are not started or stopped by this Atlas session.')
         self.pages=QStackedWidget();root.addWidget(self.pages,1)
         self.dashboard=DashboardPage();ws=self.dashboard.market_workspace
         ws.warrior_enrichment=False
@@ -171,6 +178,11 @@ class AssetWorkspace(QWidget):
         controls.start_button.setEnabled(available and running is False)
         controls.stop_button.setEnabled(available and running is True)
         controls.emergency_stop_button.setEnabled(available)
+        if not self.crypto_worker_controls:
+            for button in (controls.start_button, controls.stop_button, controls.emergency_stop_button):
+                button.setEnabled(False)
+                button.setToolTip('Read-only controlled Atlas session. Manage this independent PAPER worker separately.')
+            return
         controls.start_button.setToolTip('Start the selected existing PAPER container and resume entries in its saved wallet.')
         controls.stop_button.setToolTip('Stop the selected crypto worker and verify Docker stopped it. Holdings retained; exit management stops.')
         controls.emergency_stop_button.setToolTip('Stop all discovered managed crypto PAPER workers. Does not sell holdings or stop equity.')
@@ -236,7 +248,8 @@ class AssetWorkspace(QWidget):
         header.render_portfolio(view.portfolio);header._set('Scanner',view.scanner.scanner_status)
         header._set('Runtime',view.state)
         ws.runtime_controls.set_runtime_status('PAPER',view.state)
-        self.source_label.setText(f'{self.asset.value.title()} · PAPER · {view.state}')
+        mode = ' · READ ONLY' if self.asset is AssetType.CRYPTO and not self.crypto_worker_controls else ''
+        self.source_label.setText(f'{self.asset.value.title()} · PAPER · {view.state}{mode}')
         self.source_label.setToolTip(view.notice)
         self.dashboard.entry_admission_notice.setText(view.notice);self.source_detail.setText(view.notice)
         for panel in (ws.positions_panel,self.positions):

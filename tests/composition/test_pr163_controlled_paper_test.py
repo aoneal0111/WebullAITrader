@@ -259,3 +259,63 @@ def test_observation_only_broker_status_is_not_order_authority():
     assert result.ready
     assert result.paper_trading is TradingProbeState.READ_ONLY
     assert result.paper_trading is not TradingProbeState.ENABLED
+
+
+def test_external_crypto_monitor_requires_explicit_run_and_existing_directory(tmp_path):
+    assert launcher._crypto_monitor_root(None, smoke=True) is None
+    monitor = tmp_path / "AtlasResearch"
+    monitor.mkdir()
+    sentinel = monitor / "wallet.sqlite3"
+    sentinel.write_bytes(b"existing wallet")
+    assert launcher._crypto_monitor_root(monitor, smoke=False) == monitor.resolve()
+    with pytest.raises(launcher.ControlledPaperError, match="RUN_ONLY"):
+        launcher._crypto_monitor_root(monitor, smoke=True)
+    with pytest.raises(launcher.ControlledPaperError, match="DIRECTORY_REQUIRED"):
+        launcher._crypto_monitor_root(tmp_path / "missing", smoke=False)
+    with pytest.raises(launcher.ControlledPaperError, match="DIRECTORY_REQUIRED"):
+        launcher._crypto_monitor_root(sentinel, smoke=False)
+    assert sentinel.read_bytes() == b"existing wallet"
+    assert list(monitor.iterdir()) == [sentinel]
+
+
+def test_controlled_crypto_workspace_displays_wallets_without_worker_commands(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from app.assets import AssetType
+    from app.gui.pages.asset_workspace import AssetWorkspace
+    from app.gui.widgets.asset_navigation import AssetNavigation
+    from app.strategy_lab.crypto_monitor import CryptoMonitorReader
+    from app.strategy_lab import crypto_workspace_control
+    from tests.gui.test_asset_workspace_uniform import report
+
+    app = QApplication.instance() or QApplication([])
+    def forbidden(*args, **kwargs):
+        pytest.fail("Read-only monitor cannot construct a worker controller")
+    monkeypatch.setattr(crypto_workspace_control, "CryptoWorkspaceControl", forbidden)
+    reader = CryptoMonitorReader(tmp_path, container_reader=lambda names: {})
+    page = AssetWorkspace(AssetType.CRYPTO, reader=reader, crypto_worker_controls=False)
+    navigation = AssetNavigation(crypto_worker_controls=False)
+    try:
+        page.results.put((report(), None))
+        page.poll()
+        assert page.reader is reader
+        assert page.controller is None
+        assert page.wallet.count() == 2
+        controls = page.dashboard.market_workspace.runtime_controls
+        for button in (controls.start_button, controls.stop_button, controls.emergency_stop_button):
+            assert not button.isEnabled()
+        page.command("start")
+        page.command("stop")
+        page.command("emergency")
+        assert not page.command_busy
+        assert "READ ONLY" in page.source_label.text()
+        navigation.tabs.setCurrentIndex(navigation.assets.index(AssetType.CRYPTO))
+        assert "READ ONLY" in navigation.status.text()
+        assert "WORKER CONTROLS" not in navigation.status.text()
+    finally:
+        navigation.timer.stop()
+        navigation.close()
+        page.close()
+        page.footer.deleteLater()
+        page.status_bar.deleteLater()
+        page.deleteLater()
+        app.processEvents()

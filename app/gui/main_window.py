@@ -85,11 +85,15 @@ class MainWindow(QMainWindow):
         settings: QSettings | None = None,
         asset_modules=None,
         equity_paper_experiment=None,
+        crypto_monitor_reader=None,
+        crypto_worker_controls: bool = True,
     ) -> None:
         super().__init__()
         _construction_started = monotonic()
         self._asset_modules = asset_modules
         self._equity_paper_experiment = equity_paper_experiment
+        self._crypto_monitor_reader = crypto_monitor_reader
+        self._crypto_worker_controls = crypto_worker_controls
         self._selected_asset = AssetType.EQUITY
         self._bus = bus
         self._state_store = state_store
@@ -217,7 +221,7 @@ class MainWindow(QMainWindow):
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
-        self.asset_navigation = AssetNavigation(self._asset_modules)
+        self.asset_navigation = AssetNavigation(self._asset_modules, crypto_worker_controls=self._crypto_worker_controls)
         content_layout.addWidget(self.asset_navigation)
         _gui_construction_phase(_build_started, "build_asset_navigation_created")
         self.asset_surface = QStackedWidget()
@@ -691,8 +695,10 @@ class MainWindow(QMainWindow):
             return
         if asset not in self._market_pages:
             reader = (getattr(self._asset_modules,'futures_ledger_reader',None) if asset is AssetType.FUTURES
-                      else getattr(self._asset_modules,'options_ledger_reader',None) if asset is AssetType.OPTIONS else None)
-            page=AssetWorkspace(asset,reader=reader,version=_application_version())
+                      else getattr(self._asset_modules,'options_ledger_reader',None) if asset is AssetType.OPTIONS
+                      else self._crypto_monitor_reader if asset is AssetType.CRYPTO else None)
+            page=AssetWorkspace(asset,reader=reader,version=_application_version(),
+                                crypto_worker_controls=self._crypto_worker_controls)
             self._market_pages[asset]=page
             page.view_changed.connect(self._render_market_sidebar)
             self.asset_surface.addWidget(page)
