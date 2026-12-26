@@ -105,6 +105,7 @@ class PaperOrderGateway:
         durable_store: DurablePaperExecutionStore | None = None,
         order_mutations_enabled: bool = True,
         operational_recovery: bool = False,
+        operational_dispatch_barrier: Callable[[], None] | None = None,
         maximum_processing_age_seconds: Decimal = (
             DEFAULT_MAXIMUM_PROCESSING_AGE_SECONDS
         ),
@@ -165,6 +166,12 @@ class PaperOrderGateway:
         if (order_mutations_enabled and durable_store is not None
             and getattr(durable_store, "read_only", False) is True):
             raise RuntimeError("READ_ONLY_PAPER_STORE_CANNOT_MUTATE_GATEWAY")
+        if (operational_dispatch_barrier is not None
+            and not callable(operational_dispatch_barrier)):
+            raise TypeError("operational_dispatch_barrier must be callable")
+        # This is a denial-only integration seam until a trusted, durable
+        # lease authority exists. No diagnostic/simulation is wired here.
+        self._operational_dispatch_barrier = operational_dispatch_barrier
         self._order_mutations_enabled = order_mutations_enabled
         self._durable_store = durable_store
         self._maximum_processing_age_seconds = Decimal(
@@ -1617,6 +1624,11 @@ class PaperOrderGateway:
             raise RuntimeError("PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED")
         try:
             with self._lock:
+                if self._operational_dispatch_barrier is not None:
+                    # Checked with the gateway mutation lock held, before
+                    # any order placement, cancellation, STOP adjustment,
+                    # restored order expiration or quote-driven fill.
+                    self._operational_dispatch_barrier()
                 self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
                 try:
                     yield
