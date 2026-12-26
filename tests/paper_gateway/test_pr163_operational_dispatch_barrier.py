@@ -1,0 +1,63 @@
+"""PR163 real gateway denial seam: no synthetic lease can dispatch orders."""
+from decimal import Decimal
+from datetime import datetime, timezone
+
+import pytest
+
+from app.paper_gateway.gateway import PaperOrderGateway
+from app.paper_gateway.pr163_operational_dispatch_barrier import (
+    UnissuedOperationalMutationBarrier,
+)
+from app.paper_trading.order_book import PaperOrderBook
+from app.paper_gateway.durable_store import DurablePaperExecutionStore
+from tests.test_support.session_clock import create_session_paper_composition
+
+
+def test_unissued_barrier_denies_direct_mutation_and_no_callback_bypass():
+    barrier = UnissuedOperationalMutationBarrier()
+    gateway = PaperOrderGateway(
+        PaperOrderBook(), operational_dispatch_barrier=barrier,
+    )
+    with pytest.raises(RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED"):
+        gateway.reconcile_temporal_validity()
+    with pytest.raises(TypeError, match="ONLY_UNISSUED_OPERATIONAL_BARRIER_SUPPORTED"):
+        PaperOrderGateway(
+            PaperOrderBook(), operational_dispatch_barrier=lambda: None,
+        )
+    assert gateway.order_book.history() == ()
+
+
+def test_disposable_paper_gateway_denies_before_any_recovery_write(tmp_path):
+    path = tmp_path / "test-only-paper.sqlite3"
+    original = DurablePaperExecutionStore(path, account_id="paper-account")
+    original.close()
+    baseline = path.read_bytes()
+    readonly = DurablePaperExecutionStore(
+        path, account_id="paper-account", read_only=True,
+    )
+    try:
+        gateway = PaperOrderGateway(
+            PaperOrderBook(), durable_store=readonly,
+            order_mutations_enabled=False,
+            operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+        )
+        with pytest.raises(RuntimeError, match="PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED"):
+            gateway.reconcile_temporal_validity()
+    finally:
+        readonly.close()
+    assert path.read_bytes() == baseline
+
+
+def test_real_command_composition_with_explicit_barrier_denies_mutations(tmp_path):
+    # Standalone temporary PAPER simulator only. The operational launcher
+    # remains blocked; this test does not authorize actual PAPER trading.
+    path = tmp_path / "test-only-orders.sqlite3"
+    composition = create_session_paper_composition(
+        persistence_path=str(path), order_mutations_enabled=False,
+    )
+    try:
+        assert composition.gateway.order_mutations_enabled is False
+        with pytest.raises(RuntimeError, match="PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED"):
+            composition.gateway.reconcile_temporal_validity()
+    finally:
+        composition.close()
