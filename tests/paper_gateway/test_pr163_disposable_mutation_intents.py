@@ -47,31 +47,28 @@ def test_no_unverified_ack_can_clear_uncertainty(tmp_path):
     ledger = DisposableMutationIntentLedger(ledger_path(tmp_path))
     prepared(ledger)
     ledger.mark_dispatch_uncertain(intent_key="order-1")
-    with pytest.raises(RuntimeError, match="EXTERNAL_ACK_EVIDENCE_REQUIRED"):
+    with pytest.raises(RuntimeError, match="INDEPENDENT_ACK_VERIFIER_NOT_IMPLEMENTED"):
         ledger.acknowledge(intent_key="order-1", reference="claimed")
     assert ledger.inspect(intent_key="order-1")["state"] == "UNCERTAIN"
 
 
-def test_verified_ack_is_durable_and_cannot_replay(tmp_path):
+def test_caller_verified_ack_flag_cannot_clear_uncertainty(tmp_path):
     path = ledger_path(tmp_path)
     ledger = DisposableMutationIntentLedger(path)
     prepared(ledger)
     ledger.mark_dispatch_uncertain(intent_key="order-1")
-    result = ledger.acknowledge(
-        intent_key="order-1", reference="synthetic-evidence",
-        verified_external_evidence=True,
-    )
-    assert result["state"] == "ACKNOWLEDGED"
-    no_authority(result)
-    restarted = DisposableMutationIntentLedger(path)
-    assert restarted.inspect(intent_key="order-1")["ack_reference"] == "synthetic-evidence"
-    with pytest.raises(RuntimeError, match="DISPATCH_REPLAY_FORBIDDEN"):
-        restarted.mark_dispatch_uncertain(intent_key="order-1")
-    with pytest.raises(RuntimeError, match="ACK_TRANSITION_FORBIDDEN"):
-        restarted.acknowledge(
-            intent_key="order-1", reference="duplicate",
+    with pytest.raises(RuntimeError, match="INDEPENDENT_ACK_VERIFIER_NOT_IMPLEMENTED"):
+        ledger.acknowledge(
+            intent_key="order-1", reference="synthetic-evidence",
             verified_external_evidence=True,
         )
+    restarted = DisposableMutationIntentLedger(path)
+    result = restarted.inspect(intent_key="order-1")
+    assert result["state"] == "UNCERTAIN"
+    assert result["ack_reference"] is None
+    no_authority(result)
+    with pytest.raises(RuntimeError, match="DISPATCH_REPLAY_FORBIDDEN"):
+        restarted.mark_dispatch_uncertain(intent_key="order-1")
 
 
 def test_reusing_idempotency_key_for_different_campaign_forbidden(tmp_path):
