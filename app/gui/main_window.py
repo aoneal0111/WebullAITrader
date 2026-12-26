@@ -84,10 +84,12 @@ class MainWindow(QMainWindow):
         warrior_forward_sidecar=None,
         settings: QSettings | None = None,
         asset_modules=None,
+        equity_paper_experiment=None,
     ) -> None:
         super().__init__()
         _construction_started = monotonic()
         self._asset_modules = asset_modules
+        self._equity_paper_experiment = equity_paper_experiment
         self._selected_asset = AssetType.EQUITY
         self._bus = bus
         self._state_store = state_store
@@ -173,6 +175,8 @@ class MainWindow(QMainWindow):
             timer.start()
 
     def _refresh_warrior_paper(self) -> None:
+        # Refresh admission even during idle market sessions with no state changes.
+        self.dashboard.refresh_entry_notice()
         sidecar = self._warrior_forward_sidecar
         if sidecar is None:
             return
@@ -221,7 +225,12 @@ class MainWindow(QMainWindow):
         self._market_pages = {}
         self.pages = QStackedWidget()
         from app.equity_overhaul.paper_experiment import PaperExperiment
-        admission_policy=getattr(self._trading_service,'policy',None)
+        # The controller wraps QualifiedEquityTradingService and does not
+        # expose its policy attribute. Use the actual composed experiment,
+        # not an inference from a service wrapper or a flag.
+        admission_policy = self._equity_paper_experiment
+        if admission_policy is None:
+            admission_policy = getattr(self._trading_service, "policy", None)
         self.dashboard = DashboardPage(
             admission_notice_provider=admission_policy.notice if isinstance(admission_policy,PaperExperiment) else None,
             warrior_observability=(
