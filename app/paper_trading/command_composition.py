@@ -90,8 +90,9 @@ class PaperTradingCommandComposition:
         return None if self.durable_store is None else self.durable_store.active_campaign_id
 
     def close(self) -> None:
-        """Invalidate the local paper command session and authentication."""
+        """Revoke direct gateway mutations before closing the command session."""
 
+        self.gateway.revoke_dispatch()
         if self.session_manager.state().status is SessionStatus.ACTIVE:
             self.session_manager.invalidate()
         if (
