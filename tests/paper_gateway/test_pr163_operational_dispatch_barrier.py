@@ -247,3 +247,55 @@ def test_inspection_only_gateway_without_barrier_never_emits_replay_callbacks(tm
         store.close()
     assert callbacks == []
     assert path.read_bytes() == baseline
+
+
+def test_terminal_command_close_revokes_real_gateway_before_store_shutdown(tmp_path):
+    composition = create_session_paper_composition(
+        persistence_path=str(tmp_path / "terminal-close.sqlite3"),
+    )
+    gateway = composition.gateway
+    assert gateway.order_mutations_enabled is True
+    composition.close()
+    assert gateway.order_mutations_enabled is False
+    with pytest.raises(RuntimeError, match="PAPER_GATEWAY_DISPATCH_REVOKED"):
+        gateway.reconcile_temporal_validity()
+    composition.close()
+
+
+def test_revoked_gateway_never_enters_late_mutations_or_drains_callbacks(monkeypatch):
+    gateway = PaperOrderGateway(PaperOrderBook())
+    gateway.revoke_dispatch()
+    gateway.revoke_dispatch()  # terminal revocation is idempotent
+    invoked = []
+    monkeypatch.setattr(gateway, "_drain_events", lambda: invoked.append("drain"))
+    with pytest.raises(RuntimeError, match="PAPER_GATEWAY_DISPATCH_REVOKED"):
+        with gateway._mutation():
+            invoked.append("mutation")
+    assert invoked == []
+    assert gateway.order_mutations_enabled is False
+
+
+def test_terminal_revocation_serializes_with_inflight_local_mutation():
+    from threading import Event, Thread
+
+    gateway = PaperOrderGateway(PaperOrderBook())
+    requested = Event()
+    revoked = Event()
+
+    def revoke():
+        requested.set()
+        gateway.revoke_dispatch()
+        revoked.set()
+
+    worker = Thread(target=revoke, daemon=True)
+    with gateway._mutation():
+        worker.start()
+        assert requested.wait(2)
+        # Revocation cannot complete while the mutation owns the gateway lock.
+        assert not revoked.is_set()
+    worker.join(2)
+    assert revoked.is_set()
+    assert not worker.is_alive()
+    with pytest.raises(RuntimeError, match="PAPER_GATEWAY_DISPATCH_REVOKED"):
+        with gateway._mutation():
+            pytest.fail("late mutation entered after terminal revocation")
