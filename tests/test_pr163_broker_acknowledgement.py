@@ -1,5 +1,6 @@
 """Regression tests for actual Webull transport and durable journal acknowledgement."""
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -19,6 +20,10 @@ from test_live_execution import NOW, MockBroker, authorize
 from test_webull_transport import Sink, config
 
 D = Decimal
+# Preserve the authorization fixtures' original NOW for journal tests. The
+# transport uses a separate regular-session weekday to exercise AUTO without
+# disabling or bypassing the production market calendar.
+TRANSPORT_NOW = datetime(2026, 7, 20, 15, tzinfo=UTC)
 
 
 def _request():
@@ -33,7 +38,7 @@ def _ack(**fields):
         "order_id": "broker-1",
         "client_order_id": "r1",
         "status": "ACKNOWLEDGED",
-        "updated_timestamp": NOW.isoformat(),
+        "updated_timestamp": TRANSPORT_NOW.isoformat(),
     }
     result.update(fields)
     return result
@@ -60,7 +65,7 @@ class AckHttp:
 def _connected(responses=(), orders=()):
     http = AckHttp(responses, orders)
     transport = WebullBrokerTransport(
-        config(), http, None, StructuredLogger(Sink()), lambda: NOW,
+        config(), http, None, StructuredLogger(Sink()), lambda: TRANSPORT_NOW,
     )
     adapter = WebullAdapter(transport)
     adapter.connect()
@@ -69,7 +74,7 @@ def _connected(responses=(), orders=()):
 
 @pytest.mark.parametrize("response", [
     {},
-    {"updated_timestamp": NOW.isoformat()},
+    {"updated_timestamp": TRANSPORT_NOW.isoformat()},
     {key: value for key, value in _ack().items() if key != "status"},
     {key: value for key, value in _ack().items() if key != "order_id"},
     {key: value for key, value in _ack().items() if key != "client_order_id"},
@@ -144,7 +149,7 @@ def test_replace_mismatched_request_identity_blocked_before_post():
 
 
 def test_replace_invalid_ack_does_not_overwrite_existing_order():
-    adapter, transport, http = _connected([_ack(), {"updated_timestamp": NOW.isoformat()}])
+    adapter, transport, http = _connected([_ack(), {"updated_timestamp": TRANSPORT_NOW.isoformat()}])
     before = adapter.submit_order(_request())
     with pytest.raises(SerializationError):
         adapter.replace_order("r1", replace(_request(), quantity=D("3")))
