@@ -424,13 +424,18 @@ class DurablePaperExecutionStore:
             self._require_open()
             connection = self._open_connection()
             try:
+                # Use the same read transaction/connection for campaign
+                # identity and rows. A separate active_campaign_id connection
+                # could observe an intervening rollover from another process.
+                connection.execute("BEGIN")
+                active_campaign = self._active_campaign_id(connection)
                 rows = connection.execute(
                     "SELECT payload FROM orders ORDER BY order_id"
                 ).fetchall()
                 values = [json.loads(row[0]) for row in rows]
                 return tuple(
                     _order_from_payload(value) for value in values
-                    if _payload_campaign(value) == self.active_campaign_id
+                    if _payload_campaign(value) == active_campaign
                 )
             finally:
                 connection.close()
@@ -440,6 +445,8 @@ class DurablePaperExecutionStore:
             self._require_open()
             connection = self._open_connection()
             try:
+                connection.execute("BEGIN")
+                active_campaign = self._active_campaign_id(connection)
                 rows = connection.execute(
                     "SELECT payload FROM events ORDER BY sequence"
                 ).fetchall()
@@ -450,7 +457,7 @@ class DurablePaperExecutionStore:
                 parsed = tuple(_event_from_payload(value) for value in values)
                 return tuple(
                     event for event, value in zip(parsed, values)
-                    if _payload_campaign(value) == self.active_campaign_id
+                    if _payload_campaign(value) == active_campaign
                 )
             finally:
                 connection.close()
