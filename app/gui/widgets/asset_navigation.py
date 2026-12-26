@@ -31,6 +31,8 @@ class AssetNavigation(QWidget):
         self.modules = modules
         self.assets = (*tuple(AssetType), EngineId.WARRIOR, EngineId.SCALPER)
         self.task = None
+        self._task_asset = None
+        self._task_start = False
         self.last_error = ""
         row = QHBoxLayout(self)
         self.tabs = QTabBar()
@@ -65,14 +67,23 @@ class AssetNavigation(QWidget):
 
     def refresh(self):
         asset = self.assets[self.tabs.currentIndex()]
-        state = ("EQUITY STRATEGY VIEW" if isinstance(asset, EngineId) else
-                 "NOT AVAILABLE" if self.modules is None else self.modules.status(asset))
+        # AssetModules.activate holds its lifecycle lock while the driver factory
+        # constructs. Do not query that driver or its status from the Qt timer
+        # until the background task finishes.
+        if isinstance(asset, EngineId):
+            state = "EQUITY STRATEGY VIEW"
+        elif self.task is not None:
+            state = ("START REQUESTED" if self._task_start else "STOP REQUESTED"
+                     ) if asset is self._task_asset else "LIFECYCLE REQUEST PENDING"
+        else:
+            state = "NOT AVAILABLE" if self.modules is None else self.modules.status(asset)
         if asset is AssetType.CRYPTO:
             state = 'PAPER WORKSPACE · WORKER CONTROLS'
         self.status.setText(self.last_error or f"{asset.value.title()}: {state}")
         self.toggle.setVisible(False)
         self.toggle.setText("Stop market" if state == "ACTIVE" else "Start market")
         self.toggle.setEnabled(state != "NOT AVAILABLE" and self.task is None)
+        self.budget.setEnabled(self.modules is not None and self.task is None)
 
     def _budget_changed(self, index):
         try:
@@ -86,13 +97,16 @@ class AssetNavigation(QWidget):
         self.refresh()
 
     def run_action(self, asset, start):
-        if self.task is not None:
+        if self.task is not None or self.modules is None:
             return
+        self.last_error = ""
+        self._task_asset = asset
+        self._task_start = start
         action = self.modules.activate if start else self.modules.deactivate
         self.task = _LifecycleTask(lambda: action(asset), self)
         self.task.completed.connect(self._result)
         self.task.finished.connect(self._finished)
-        self.toggle.setEnabled(False)
+        self.refresh()
         self.task.start()
 
     def _toggle(self):
@@ -108,6 +122,7 @@ class AssetNavigation(QWidget):
     def _finished(self):
         self.task.deleteLater()
         self.task = None
+        self._task_asset = None
         self.refresh()
 
     def shutdown(self):
