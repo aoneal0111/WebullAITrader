@@ -58,3 +58,26 @@ def test_gui_operational_entrypoint_remains_blocked_before_command_creation(tmp_
             paper_persistence_path=tmp_path / "missing.sqlite3",
         )
     assert not (tmp_path / "missing.sqlite3").exists()
+
+
+@pytest.mark.parametrize("claimed", [True, 1, "true", None, (), 0, ""])
+def test_ambiguous_operational_recovery_values_fail_before_all_side_effects(
+    tmp_path, monkeypatch, claimed,
+):
+    import app.paper_trading.command_composition as composition
+
+    def forbidden_store(*args, **kwargs):
+        raise AssertionError("Store constructed for untrusted recovery claim")
+
+    monkeypatch.setattr(
+        composition, "DurablePaperExecutionStore", forbidden_store,
+    )
+    target = tmp_path / "never-created.sqlite3"
+    with pytest.raises(
+        RuntimeError,
+        match="PR163_OPERATIONAL_PAPER_MUTATION_LEASE_NOT_AUTHORIZED",
+    ):
+        create_paper_trading_command_composition(
+            operational_recovery=claimed, persistence_path=str(target),
+        )
+    assert not target.exists()
