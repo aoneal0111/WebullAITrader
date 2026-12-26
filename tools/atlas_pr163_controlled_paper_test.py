@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+from dataclasses import fields
 from datetime import datetime, timezone
 import json
 import os
@@ -22,6 +23,7 @@ from urllib.parse import urlparse
 MODULE = "tools.atlas_pr163_controlled_paper_test"
 PREFIX = "atlas-pr163-controlled-paper-"
 PROFILE = "CENT_DEFENSE_V4"
+SMOKE_TIMEOUT_SECONDS = 120
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 TRADING_KEYS = (
     "WEBULL_TRADING_ACCOUNT_ID", "WEBULL_TRADING_APP_KEY",
@@ -162,6 +164,14 @@ def validate_configuration(env):
     if production and not all(env.get(k, "").strip() for k in MARKET_KEYS):
         raise ControlledPaperError("SEPARATE_PRODUCTION_DATA_SCOPE_REQUIRED")
     RequestIsolationGuard(trading, data)
+    root = Path(env["EXECUTION_DATABASE_PATH"]).parent.parent.resolve()
+    for field in fields(config):
+        value = getattr(config, field.name)
+        if isinstance(value, Path) and not value.resolve().is_relative_to(root):
+            raise ControlledPaperError("CONFIGURATION_PATH_ESCAPES_TEST_ROOT")
+    diagnostics_root = config.symbol_intelligence_sec_edgar.d3_diagnostics_root
+    if diagnostics_root is not None and not diagnostics_root.resolve().is_relative_to(root):
+        raise ControlledPaperError("SEC_DIAGNOSTICS_PATH_ESCAPES_TEST_ROOT")
     return config
 
 
@@ -246,13 +256,17 @@ def _desktop(root: Path, *, smoke: bool) -> bool:
             )
             window.setWindowTitle("Atlas — CONTROLLED PAPER TEST (LOCAL SIMULATOR)")
             window.show()
-            QTimer.singleShot(0, _record_gui_ready)
-            print("CONTROLLED_PAPER_DESKTOP_READY=TRUE", flush=True)
-            if smoke:
-                # No runtime START, broker connection or orders in the smoke.
-                QTimer.singleShot(0, application.quit)
-            else:
-                print("WEBULL_ORDER_MUTATIONS=DENIED; CLICK_START_FOR_LOCAL_PAPER_TEST", flush=True)
+
+            def on_gui_ready():
+                _record_gui_ready()
+                print("CONTROLLED_PAPER_DESKTOP_READY=TRUE", flush=True)
+                if smoke:
+                    # No runtime START, broker connection or orders in the smoke.
+                    QTimer.singleShot(0, application.quit)
+                else:
+                    print("WEBULL_ORDER_MUTATIONS=DENIED; CLICK_START_FOR_LOCAL_PAPER_TEST", flush=True)
+
+            QTimer.singleShot(0, on_gui_ready)
             if composition.learning_collector is not None:
                 composition.learning_collector.start()
             return_code = application.exec()
@@ -329,7 +343,15 @@ def main(argv=None) -> int:
         command = [sys.executable, "-m", MODULE, "--child-root", str(root)]
         if args.smoke:
             command.append("--child-smoke")
-        return subprocess.run(command, cwd=root, env=env, check=False).returncode
+        try:
+            return subprocess.run(
+                command, cwd=root, env=env, check=False,
+                timeout=SMOKE_TIMEOUT_SECONDS if args.smoke else None,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            # The parent kills the timed-out smoke worker. Its incomplete
+            # receipt remains non-authoritative and the directory cannot resume.
+            raise ControlledPaperError("OFFLINE_DESKTOP_SMOKE_TIMEOUT") from None
     except ControlledPaperError as exc:
         print("CONTROLLED_PAPER_BLOCKED=" + str(exc), file=sys.stderr)
         return 1
