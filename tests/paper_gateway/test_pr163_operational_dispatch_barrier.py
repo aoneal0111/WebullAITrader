@@ -161,8 +161,23 @@ def test_denied_readonly_restoration_never_replays_callbacks(tmp_path):
         persistence_path=str(path),
     )
     try:
-        # Existing command graph may already have durable runtime events.
-        initial.gateway.reconcile_temporal_validity()
+        # Prove there really ARE durable events to replay, not merely an
+        # empty database where callback suppression would be vacuous.
+        from app.strategies.warrior_momentum.autonomous_paper import (
+            AutonomousPaperExecutionBridge,
+        )
+
+        class Entry:
+            symbol = "HISTORY"
+            entry_trigger = Decimal("10")
+            lifecycle_id = "replay-denial-test"
+
+        bridge = AutonomousPaperExecutionBridge(
+            initial.trading_service, initial.order_command_factory,
+            order_book=initial.order_book,
+        )
+        assert bridge.submit_entry(Entry(), 10, Decimal("50"))
+        assert len(initial.durable_store.events()) > 0
     finally:
         initial.close()
     before = path.read_bytes()
