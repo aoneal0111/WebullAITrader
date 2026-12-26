@@ -602,6 +602,10 @@ def create_configured_desktop_broker_driver(
         broker_runtime.execution,
         trading_configuration(configuration),
         market_data_probe,
+        paper_observation_only=(
+            configuration.environment is TradingEnvironment.PAPER
+            and webull_broker_factory is _build_desktop_webull_broker
+        ),
     )
 
     return DesktopBrokerRuntimeDriver(
