@@ -182,6 +182,7 @@ class PaperOrderGateway:
         # lease authority exists. No diagnostic/simulation is wired here.
         self._operational_dispatch_barrier = operational_dispatch_barrier
         self._order_mutations_enabled = order_mutations_enabled
+        self._dispatch_revoked = False
         self._durable_store = durable_store
         self._maximum_processing_age_seconds = Decimal(
             maximum_processing_age_seconds
@@ -216,8 +217,20 @@ class PaperOrderGateway:
 
     @property
     def order_mutations_enabled(self) -> bool:
-        """Expose the immutable dispatch policy for fail-closed inspection gates."""
-        return self._order_mutations_enabled
+        """Expose effective command availability, including terminal shutdown."""
+        with self._lock:
+            return self._order_mutations_enabled and not self._dispatch_revoked
+
+    def revoke_dispatch(self) -> None:
+        """Irreversibly close this gateway instance to new local mutations.
+
+        Serialize revocation with the full mutation body. A mutation already
+        holding the local gateway lock may finish; after revocation returns,
+        no new placement, cancellation, matching or recovery body may enter.
+        This is not an operational lease issuer or a cross-process grant.
+        """
+        with self._lock:
+            self._dispatch_revoked = True
 
     @property
     def order_book(self) -> PaperOrderBook:
@@ -232,6 +245,8 @@ class PaperOrderGateway:
         database transaction while entering this scope.
         """
         with self._lock:
+            if self._dispatch_revoked:
+                raise RuntimeError("PAPER_GATEWAY_DISPATCH_REVOKED")
             self._require_durability()
             if self._durable_store is None or self._durable_store.account_id != account_id:
                 raise ValueError("Controller requires the matching durable PAPER account")
@@ -1639,6 +1654,8 @@ class PaperOrderGateway:
         mutation_entered = False
         try:
             with self._lock:
+                if self._dispatch_revoked:
+                    raise RuntimeError("PAPER_GATEWAY_DISPATCH_REVOKED")
                 barrier_scope = (
                     self._operational_dispatch_barrier.hold()
                     if self._operational_dispatch_barrier is not None
