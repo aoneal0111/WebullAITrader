@@ -13,6 +13,7 @@ from .pr163_one_batch import collect_pr163_batch
 from .pr163_disposable_migration import inspect_disposable_simulator_migration
 from .pr163_simulator_disposition import assess_simulator_disposition
 from .pr163_recovery_protocol import evaluate_recovery_protocol
+from .pr163_integrated_recovery_gate import assess_integrated_recovery_safety
 
 
 def assess_pr163_release_evidence(
@@ -91,6 +92,13 @@ def main(argv=None) -> int:
     result = assess_pr163_release_evidence(batch=batch, migration=migration)
     result["recovery_protocol"] = evaluate_recovery_protocol(
         release=result, journal=batch.get("journal", {}),
+    )
+    result["integrated_recovery"] = assess_integrated_recovery_safety(
+        release=result,
+        protocol=result["recovery_protocol"],
+        journal=batch.get("journal", {}),
+        broker=batch.get("broker", {}),
+        intent=None,  # No independently attested mutation intent exists.
     )
     print(json.dumps(result, sort_keys=True, indent=2))
     # 0 only means evidence inspection completed with verified active isolation.
