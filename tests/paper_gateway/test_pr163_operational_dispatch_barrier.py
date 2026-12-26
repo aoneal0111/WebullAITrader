@@ -85,3 +85,27 @@ def test_command_composition_rejects_untrusted_dispatch_callbacks():
         create_session_paper_composition(
             operational_dispatch_barrier=lambda: None,
         )
+
+
+def test_dispatch_barrier_has_no_yielding_authority():
+    barrier = UnissuedOperationalMutationBarrier()
+    with pytest.raises(
+        RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED",
+    ):
+        with barrier.hold():
+            pytest.fail("unissued barrier yielded mutation authority")
+
+
+def test_barrier_does_not_invoke_mutation_body_even_with_direct_gateway():
+    gateway = PaperOrderGateway(
+        PaperOrderBook(),
+        operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+    )
+    entered = []
+    with pytest.raises(
+        RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED",
+    ):
+        with gateway._mutation():
+            entered.append("side-effect")
+    assert entered == []
+    assert gateway.order_book.history() == ()
