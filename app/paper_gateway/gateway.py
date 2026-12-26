@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1627,16 +1627,20 @@ class PaperOrderGateway:
             raise RuntimeError("PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED")
         try:
             with self._lock:
-                if self._operational_dispatch_barrier is not None:
-                    # Checked with the gateway mutation lock held, before
-                    # any order placement, cancellation, STOP adjustment,
-                    # restored order expiration or quote-driven fill.
-                    self._operational_dispatch_barrier()
-                self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
-                try:
-                    yield
-                finally:
-                    self._mutation_context.depth -= 1
+                barrier_scope = (
+                    self._operational_dispatch_barrier.hold()
+                    if self._operational_dispatch_barrier is not None
+                    else nullcontext()
+                )
+                # A real lease authority must eventually hold one atomic
+                # revocation/dispatch scope for the FULL mutation, not just
+                # inspect a generation before entering this critical section.
+                with barrier_scope:
+                    self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
+                    try:
+                        yield
+                    finally:
+                        self._mutation_context.depth -= 1
         finally:
             if not getattr(self._mutation_context, "depth", 0):
                 self._drain_events()
