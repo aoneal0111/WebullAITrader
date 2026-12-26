@@ -1,0 +1,126 @@
+"""SDK history GET diagnostic rejects missing, inconsistent, and unsafe evidence."""
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+from app.webull.pr163_history_ack_readonly import (
+    inspect_sandbox_history_ack_get_only as inspect,
+)
+
+ENDPOINT = "https://api.sandbox.webull.com"
+
+
+def record():
+    return {
+        "account_id": "paper-account", "client_order_id": "target-1",
+        "order_id": "broker-1", "status": "ACCEPTED",
+        "symbol": "TEST", "side": "SELL", "quantity": "10",
+    }
+
+
+class HistoryClient:
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.calls = []
+
+    def get_order_history(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return self.pages.pop(0)
+
+
+def run(client, **overrides):
+    args = dict(
+        endpoint=ENDPOINT, environment="PAPER",
+        account_id="paper-account", target_client_order_id="target-1",
+        start_date=date(2026, 12, 20), end_date=date(2026, 12, 21),
+        trade_client=SimpleNamespace(order_v3=client),
+    )
+    args.update(overrides)
+    return inspect(**args)
+
+
+def denied(report):
+    for flag in (
+        "broker_source_authenticated", "order_acknowledged",
+        "absence_proven", "automatic_retry_authorized",
+        "order_mutations_authorized", "operational_start_authorized",
+        "paper_entries_authorized", "broker_dispatch_performed",
+    ):
+        assert report[flag] is False
+
+
+def test_consistent_sdk_history_is_never_acknowledgement_authority():
+    client = HistoryClient([[record()], [record()]])
+    report = run(client)
+    assert report["target_record_consistent"] is True
+    assert report["target_record_status"] == "ACCEPTED"
+    assert report["observation_count"] == 2
+    denied(report)
+    assert len(client.calls) == 2
+    assert all(args == ("paper-account",) for args, _ in client.calls)
+    assert all(kwargs["page_size"] == 100 for _, kwargs in client.calls)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("status", "INDETERMINATE"),
+    ("quantity", "-1"),
+    ("quantity", "NaN"),
+    ("account_id", "wrong-account"),
+    ("symbol", ""),
+    ("side", "HOLD"),
+    ("order_id", ""),
+])
+def test_invalid_history_records_never_clear_uncertainty(field, value):
+    item = record()
+    item[field] = value
+    client = HistoryClient([[item], [item]])
+    report = run(client)
+    assert report["target_record_consistent"] is False
+    denied(report)
+
+
+def test_missing_target_first_page_does_not_prove_rejection():
+    report = run(HistoryClient([[], []]))
+    assert report["observation_count"] == 1
+    assert "HISTORY_TARGET_UNVERIFIED_OR_AMBIGUOUS" in report["issues"]
+    denied(report)
+
+
+def test_duplicate_target_not_accepted():
+    report = run(HistoryClient([[record(), record()]]))
+    denied(report)
+
+
+def test_repeat_conflict_fails_closed():
+    changed = record()
+    changed["status"] = "FILLED"
+    report = run(HistoryClient([[record()], [changed]]))
+    assert "HISTORY_REPEATED_OBSERVATIONS_CONFLICT" in report["issues"]
+    denied(report)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"environment": "LIVE"},
+    {"endpoint": "https://api.webull.com"},
+    {"account_id": ""},
+    {"target_client_order_id": ""},
+    {"end_date": date(2026, 12, 30)},
+    {"start_date": date(2026, 12, 22)},
+])
+def test_invalid_scope_blocks_before_broker_call(overrides):
+    client = HistoryClient([[record()]])
+    report = run(client, **overrides)
+    assert client.calls == []
+    assert "SANDBOX_HISTORY_SCOPE_UNVERIFIED" in report["issues"]
+    denied(report)
+
+
+def test_sdk_failure_never_exposes_exception_or_order_details():
+    class Broken:
+        def get_order_history(self, *args, **kwargs):
+            raise RuntimeError("secret-api-token")
+
+    report = run(Broken())
+    assert "secret-api-token" not in str(report)
+    denied(report)
