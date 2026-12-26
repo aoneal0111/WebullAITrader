@@ -154,6 +154,11 @@ class PaperOrderGateway:
         self._source = source.strip()
         if not isinstance(order_mutations_enabled, bool):
             raise TypeError("order_mutations_enabled must be bool")
+        # Defence in depth: direct gateway construction must never bypass
+        # the command-composition inspection firewall.
+        if (order_mutations_enabled and durable_store is not None
+            and durable_store.read_only):
+            raise RuntimeError("READ_ONLY_PAPER_STORE_CANNOT_MUTATE_GATEWAY")
         self._order_mutations_enabled = order_mutations_enabled
         self._durable_store = durable_store
         self._maximum_processing_age_seconds = Decimal(
