@@ -1625,6 +1625,7 @@ class PaperOrderGateway:
         """
         if not self._order_mutations_enabled:
             raise RuntimeError("PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED")
+        mutation_entered = False
         try:
             with self._lock:
                 barrier_scope = (
@@ -1636,13 +1637,16 @@ class PaperOrderGateway:
                 # revocation/dispatch scope for the FULL mutation, not just
                 # inspect a generation before entering this critical section.
                 with barrier_scope:
+                    mutation_entered = True
                     self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
                     try:
                         yield
                     finally:
                         self._mutation_context.depth -= 1
         finally:
-            if not getattr(self._mutation_context, "depth", 0):
+            # No event callback may run because a denied barrier was evaluated.
+            # Successful mutation bodies retain their historical FIFO drain.
+            if mutation_entered and not getattr(self._mutation_context, "depth", 0):
                 self._drain_events()
 
     def _drain_events(self) -> None:
