@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from app.broker_protocol.models import BrokerAccount,BrokerOrder,BrokerOrderStatus as LiveOrderStatus
 from app.webull.configuration import validate_configuration
-from app.webull.errors import WebullTransportError, map_error
+from app.webull.errors import ValidationError, WebullTransportError, map_error
 from app.webull.health import ConnectionHealth, update_health
 from app.webull.serializers import order_request_payload, parse_cash, parse_fill, parse_order, parse_position
 
@@ -60,7 +60,27 @@ class WebullBrokerTransport:
     def get_positions(self):
         self._connected(); values = self.http.get("/openapi/assets/positions", query={"account_id": self.configuration.account_id}); return tuple(sorted((parse_position(item) for item in _items(values)), key=lambda item: item.symbol))
     def get_orders(self):
-        self._connected(); values = self.http.get("/openapi/trade/order/open", query={"account_id": self.configuration.account_id, "page_size": "100"}); result = tuple(sorted((parse_order(item) for item in _items(values)), key=lambda item: item.client_order_id)); self._known.update((item.client_order_id, item) for item in result); return result
+        self._connected()
+        values = self.http.get(
+            "/openapi/trade/order/open",
+            query={"account_id": self.configuration.account_id, "page_size": "100"},
+        )
+        # This legacy single-page path has no cursor-chain proof. Never
+        # silently treat a v3 cursor envelope or a full legacy page as a
+        # complete broker inventory for execution recovery.
+        if isinstance(values, dict) and "pagination_key" in values:
+            raise ValidationError("broker open-order cursor completeness unverified")
+        page = _items(values)
+        if len(page) >= 100:
+            raise ValidationError("broker open-order page may be truncated")
+        result = tuple(sorted(
+            (parse_order(item) for item in page),
+            key=lambda item: item.client_order_id,
+        ))
+        if len({item.client_order_id for item in result}) != len(result):
+            raise ValidationError("duplicate broker open-order identity")
+        self._known.update((item.client_order_id, item) for item in result)
+        return result
     def get_cash(self):
         self._connected(); return parse_cash(self.http.get("/openapi/assets/balance", query={"account_id": self.configuration.account_id}))
     def get_account(self):

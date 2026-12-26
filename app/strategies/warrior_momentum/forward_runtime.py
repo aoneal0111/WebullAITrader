@@ -404,12 +404,14 @@ class WarriorForwardCaptureService:
         paper_entry_reviewer: Callable[..., object] | None = None,
         paper_entry_review_refresher: Callable[..., object] | None = None,
         observer_context_tap: object | None = None,
+        recovery_cancelled: Callable[[], bool] | None = None,
     ) -> None:
         if observer_context_tap is not None:
             from app.asset_modules.grok_observer_runtime_tap import RuntimeContextTap
             if not isinstance(observer_context_tap,RuntimeContextTap):
                 raise TypeError('Passive RuntimeContextTap required')
         self._observer_context_tap = observer_context_tap
+        self._recovery_cancelled = recovery_cancelled
         self.store = store
         self.writer = writer
         self.config = config
@@ -549,6 +551,7 @@ class WarriorForwardCaptureService:
         self._shadow = (
             ShadowOpportunityAnalyzer(
                 store, configuration_fingerprint=configuration_fingerprint,
+                recovery_cancelled=recovery_cancelled,
             )
             if capture_config.shadow_analysis_enabled else None
         )
@@ -7086,8 +7089,63 @@ class WarriorForwardCaptureService:
         ),)
 
     def _recover(self) -> None:
+        # Historical capture can be tens of gigabytes. Keep only evidence
+        # needed for lifecycle recovery, not the complete immutable stream.
+        # Preserve all lifecycle-attributed provenance and authoritative fills.
+        retained: list[tuple[int, CaptureRecord, str | None]] = []
+        latest_transitions: dict[str, tuple[int, CaptureRecord, str | None]] = {}
+        seen_tails: dict[str, list[datetime]] = {}
+        for ordinal, (record, fingerprint) in enumerate(
+            records_with_configuration_fingerprint(
+                self.store.stream_records_for_runtime_recovery(
+                    cancelled=self._recovery_cancelled,
+                )
+            )
+        ):
+            if record.record_type is CaptureRecordType.MINUTE_BAR:
+                if fingerprint == self.configuration_fingerprint:
+                    try:
+                        timestamp = datetime.fromisoformat(
+                            record.payload["bar_timestamp"]
+                        )
+                    except (KeyError, ValueError):
+                        continue
+                    tail = seen_tails.setdefault(record.symbol, [])
+                    if timestamp not in tail:
+                        from bisect import insort
+                        insort(tail, timestamp)
+                        if len(tail) > 120:
+                            del tail[:-120]
+                continue
+            payload = record.payload
+            lifecycle = _persisted_lifecycle_id(record, payload)
+            if record.record_type is CaptureRecordType.STATE_TRANSITION:
+                if fingerprint == self.configuration_fingerprint:
+                    latest_transitions[record.symbol] = (
+                        ordinal, record, fingerprint
+                    )
+            if (
+                lifecycle is not None
+                or record.record_type in {
+                    CaptureRecordType.PAPER_FILL,
+                    CaptureRecordType.MANAGEMENT_CONTEXT,
+                    CaptureRecordType.COUNTERFACTUAL,
+                }
+            ):
+                retained.append((ordinal, record, fingerprint))
+        retained_ordinals = {ordinal for ordinal, _, _ in retained}
+        retained.extend(
+            item for item in latest_transitions.values()
+            if item[0] not in retained_ordinals
+        )
+        retained.sort(key=lambda item: item[0])
         all_attributed = tuple(
-            records_with_configuration_fingerprint(self.store.records())
+            (record, fingerprint) for _, record, fingerprint in retained
+        )
+        self._seen_bars.update(
+            (symbol, timestamp)
+            for symbol, timestamps in seen_tails.items()
+            for timestamp in timestamps
         )
         attributed = all_attributed
         if self.paper_campaign_id is not None:

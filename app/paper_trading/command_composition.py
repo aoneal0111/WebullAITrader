@@ -20,6 +20,9 @@ from app.order_placement.policies import OrderPlacementPolicy
 from app.order_placement.runtime import DeterministicOrderPlacementRuntime
 from app.paper_gateway import PaperOrderGateway
 from app.paper_gateway.durable_store import DurablePaperExecutionStore
+from app.paper_gateway.pr163_operational_dispatch_barrier import (
+    UnissuedOperationalMutationBarrier,
+)
 from app.operations.runtime import RuntimeEventSink
 from app.paper_trading.execution_engine import PaperExecutionEngine
 from app.paper_trading.order_book import PaperOrderBook
@@ -112,8 +115,25 @@ def create_paper_trading_command_composition(
     position_quantity_source: Callable[[str], Decimal] | None = None,
     clock: Callable[[], datetime] | None = None,
     persistence_path: str | None = None,
+    order_mutations_enabled: bool = True,
+    store_read_only: bool = False,
+    operational_recovery: bool = False,
+    operational_dispatch_barrier: UnissuedOperationalMutationBarrier | None = None,
 ) -> PaperTradingCommandComposition:
     """Build an authenticated, active, paper-only trading command graph."""
+
+    # PR163: no independently issued, account-bound recovery mutation lease
+    # exists. Block operational recovery before authentication, persistence,
+    # gateway construction or startup reconciliation. This is independent
+    # of the GUI-level operational_launcher hard block.
+    if operational_recovery is not False:
+        raise RuntimeError(
+            "PR163_OPERATIONAL_PAPER_MUTATION_LEASE_NOT_AUTHORIZED"
+        )
+    if store_read_only and order_mutations_enabled:
+        raise ValueError("READ_ONLY_PAPER_STORE_REQUIRES_DISABLED_MUTATIONS")
+    if store_read_only and persistence_path is None:
+        raise ValueError("READ_ONLY_PAPER_STORE_REQUIRES_EXISTING_PATH")
 
     authentication_service = DeterministicAuthenticationService(
         _PaperCredentialProvider(),
@@ -146,7 +166,9 @@ def create_paper_trading_command_composition(
     durable_store = (
         None
         if persistence_path is None
-        else DurablePaperExecutionStore(persistence_path, account_id=account_id)
+        else DurablePaperExecutionStore(
+            persistence_path, account_id=account_id, read_only=store_read_only,
+        )
     )
     execution_engine = PaperExecutionEngine(shared_order_book)
     gateway_arguments = {
@@ -155,6 +177,8 @@ def create_paper_trading_command_composition(
         "position_average_cost_source": position_average_cost_source,
         "position_quantity_source": position_quantity_source,
         "durable_store": durable_store,
+        "order_mutations_enabled": order_mutations_enabled,
+        "operational_dispatch_barrier": operational_dispatch_barrier,
     }
     if clock is not None:
         gateway_arguments["clock"] = clock

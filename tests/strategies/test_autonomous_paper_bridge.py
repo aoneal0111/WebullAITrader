@@ -875,7 +875,7 @@ def test_triggered_stop_cancels_passive_target_before_protective_replace() -> No
     composition.close()
 
 
-def test_restart_open_position_blocks_duplicate_entry_and_uses_restored_quantity(tmp_path) -> None:
+def test_restart_open_position_blocks_duplicate_entry_and_unproven_stop(tmp_path) -> None:
     path = tmp_path / "paper.sqlite3"
     first = create_paper_trading_command_composition(
         persistence_path=str(path), position_quantity_source=lambda _symbol: Decimal("100"),
@@ -890,8 +890,15 @@ def test_restart_open_position_blocks_duplicate_entry_and_uses_restored_quantity
     recovered = AutonomousPaperExecutionBridge(second.trading_service, second.order_command_factory, order_book=second.order_book, position_quantity_source=lambda _symbol: Decimal("100"))
     assert recovered.reconcile() is AutonomousPaperReadiness.READY
     assert recovered.submit_entry(Signal(), 100, Decimal("50")) is False
-    assert recovered.management_readiness("PMI") is AutonomousManagementReadiness.RECOVERED_READY
-    assert recovered.submit_exit("PMI", 100, Decimal("10.50"), "STOP") is True
+    # Execution ownership survives restart, but there is no corroborating
+    # management context or working protective STOP. Recovery must not
+    # promote incomplete management to READY or dispatch an unguarded STOP.
+    assert recovered.management_readiness("PMI") is AutonomousManagementReadiness.RECONCILIATION_REQUIRED
+    assert recovered.submit_exit("PMI", 100, Decimal("10.50"), "STOP") is False
+    assert not any(
+        order.request.side.value == "SELL"
+        for order in second.order_book.history()
+    )
     second.close()
 
 
@@ -935,7 +942,9 @@ def test_recovered_position_management_uses_durable_lifecycle_without_context(tm
     )
     recovered = AutonomousPaperExecutionBridge(second.trading_service, second.order_command_factory, order_book=second.order_book, position_quantity_source=lambda _symbol: Decimal("100"))
     assert recovered.reconcile() is AutonomousPaperReadiness.READY
-    assert recovered.management_readiness("PMI") is AutonomousManagementReadiness.RECOVERED_READY
+    # Ownership survives, but absent management context and missing STOP
+    # must not be represented as verified recovery readiness.
+    assert recovered.management_readiness("PMI") is AutonomousManagementReadiness.RECONCILIATION_REQUIRED
     second.close()
 
 
@@ -1458,7 +1467,56 @@ def test_full_runner_target_retains_contingent_stop_through_partial_fill_and_res
         composition.close()
 
 
-def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
+
+def test_durable_runner_without_atomic_bracket_port_preserves_working_stop(
+    tmp_path,
+) -> None:
+    """A missing atomic stage port cannot cause cancel-first loss of STOP."""
+    position = {"PMI": Decimal("0")}
+    composition = create_paper_trading_command_composition(
+        persistence_path=str(tmp_path / "no-atomic-bracket.sqlite3"),
+        position_quantity_source=lambda symbol: position[symbol],
+    )
+    try:
+        bridge = AutonomousPaperExecutionBridge(
+            composition.trading_service,
+            composition.order_command_factory,
+            order_book=composition.order_book,
+            durable_store=composition.durable_store,
+            position_quantity_source=lambda symbol: position[symbol],
+            management_context_source=lambda _symbol: "trade-a",
+            protection_amender=composition.gateway.amend_protective_stop,
+            # No correlated bracket stager: fail closed, never cancel-first.
+        )
+        assert bridge.submit_entry(Signal(), 100, Decimal("50"))
+        _paper_quote(composition, 1, "9.99", "10")
+        position["PMI"] = Decimal("100")
+        placed = bridge.ensure_exit(
+            "PMI", 100, Decimal("9.5"), "STOP", "trade-a",
+        )
+        assert placed.protection_active
+        original = composition.order_book.get(placed.order_id)
+        attempted = bridge.ensure_exit(
+            "PMI", 100, Decimal("10.5"), "RUNNER_TARGET", "trade-a",
+        )
+        # WORKING reports that the original STOP remains active; the new
+        # runner target was refused because atomic staging is unavailable.
+        assert attempted.protection_active
+        assert not attempted.requested_order_active
+        assert attempted.failure_reason is not None
+        assert attempted.order_id == original.order_id
+        working = composition.order_book.open_orders_for_symbol("PMI")
+        assert len(working) == 1
+        assert working[0].order_id == original.order_id
+        assert working[0].request.order_type is OrderType.STOP
+        assert not working[0].is_terminal
+        assert len(composition.durable_store.protective_stop_intents()) == 1
+    finally:
+        composition.close()
+
+
+
+def test_durable_runner_target_only_restart_does_not_retry_claimed_stop(
     tmp_path,
 ):
     position = {"PMI": Decimal("0")}
@@ -1473,9 +1531,11 @@ def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
             composition.trading_service,
             composition.order_command_factory,
             order_book=composition.order_book,
+            durable_store=composition.durable_store,
             position_quantity_source=lambda symbol: position[symbol],
             management_context_source=lambda _symbol: "trade-a",
             protection_amender=composition.gateway.amend_protective_stop,
+            correlated_bracket_stager=composition.gateway.stage_correlated_target_with_stop,
         )
         return composition, bridge
 
@@ -1484,11 +1544,16 @@ def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
         assert bridge.submit_entry(Signal(), 100, Decimal("50"))
         _paper_quote(first, 1, "9.99", "10")
         position["PMI"] = Decimal("100")
-        bridge.ensure_exit("PMI", 100, Decimal("9.5"), "STOP", "trade-a")
+        stop_result = bridge.ensure_exit(
+            "PMI", 100, Decimal("9.5"), "STOP", "trade-a",
+        )
+        assert stop_result.protection_active is True
         runner = bridge.ensure_exit(
             "PMI", 100, Decimal("10.5"), "RUNNER_TARGET", "trade-a",
         )
+        assert runner.protection_active is True
         sells = first.order_book.open_orders_for_symbol("PMI")
+        assert len(sells) == 2
         stop_before_restart = next(
             order for order in sells if order.request.order_type is OrderType.STOP
         )
@@ -1509,45 +1574,25 @@ def test_full_runner_bracket_survives_recovery_and_replaces_after_target_cancel(
     second, recovered = build()
     try:
         assert recovered.reconcile() is AutonomousPaperReadiness.READY
-        assert recovered.reconcile_protection() == ("PMI",)
+        # The missing STOP is not evidence of a gateway rejection. The
+        # original durable dispatch claim survives the restart, so recovery
+        # must not create a second STOP.
+        before = tuple(second.order_book.history())
+        claims = second.durable_store.protective_stop_intents()
+        assert len(claims) == 1
+        assert recovered.reconcile_protection() == ()
+        assert recovered.reconcile_protection() == ()
+        assert "PMI" in recovered._management_incomplete
+        assert second.durable_store.protective_stop_intents() == claims
+        assert tuple(second.order_book.history()) == before
         sells = second.order_book.open_orders_for_symbol("PMI")
-        assert {order.request.order_type for order in sells} == {
-            OrderType.LIMIT, OrderType.STOP,
-        }
-        stop = next(order for order in sells if order.request.order_type is OrderType.STOP)
-        target = next(order for order in sells if order.request.order_type is OrderType.LIMIT)
-        assert stop.request.metadata["correlated_target_order_id"] == target.order_id
-        assert stop.order_id != stop_before_restart.order_id
-
-        cancellation = second.gateway.cancel_order(OrderCancellationRequest(
-            request_id="cancel-runner-target",
-            session_id=second.session_id,
-            account_id=second.account_id,
-            broker_order_id=target.order_id,
-            client_order_id=target.request.client_order_id,
-        ))
-        assert cancellation.accepted is True
-        replacement = recovered.ensure_exit(
-            "PMI", 100, Decimal("10.6"), "RUNNER_TARGET", "trade-a",
+        assert len(sells) == 1
+        assert sells[0].order_id == runner.order_id
+        assert sells[0].request.order_type is OrderType.LIMIT
+        assert not any(
+            order.request.order_type is OrderType.STOP
+            for order in sells
         )
-        assert replacement.protection_active is True
-        replaced_sells = second.order_book.open_orders_for_symbol("PMI")
-        assert len(replaced_sells) == 2
-        replacement_target = next(
-            order for order in replaced_sells
-            if order.request.order_type is OrderType.LIMIT
-        )
-        replacement_stop = next(
-            order for order in replaced_sells
-            if order.request.order_type is OrderType.STOP
-        )
-        assert replacement_target.request.limit_price == Decimal("10.6")
-        assert replacement_stop.order_id != stop.order_id
-        assert second.order_book.get(stop.order_id).status.value == "CANCELLED"
-        assert sum(
-            order.remaining_quantity for order in replaced_sells
-            if order.request.metadata.get("reservation_mode") != "CONTINGENT_OCO"
-        ) == position["PMI"]
     finally:
         second.close()
 

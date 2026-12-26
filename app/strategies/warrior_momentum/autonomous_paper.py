@@ -118,6 +118,7 @@ class PaperExitSubmissionFailureReason(StrEnum):
     CANCELLATION_FAILED = "CANCELLATION_FAILED"
     DUPLICATE_OR_CONFLICTING_EXIT = "DUPLICATE_OR_CONFLICTING_EXIT"
     GATEWAY_REJECTED = "GATEWAY_REJECTED"
+    GATEWAY_ACK_UNCERTAIN = "GATEWAY_ACK_UNCERTAIN"
     CORRELATED_PROTECTION_FAILED = "CORRELATED_PROTECTION_FAILED"
 
 
@@ -412,6 +413,12 @@ class AutonomousPaperExecutionBridge:
                             lifecycle_id=active_identity,
                         )
                         return AutonomousManagementReadiness.CONFLICT
+            # A recovered lifecycle can have valid ownership and context
+            # while its protective STOP is still missing, rejected, or
+            # unacknowledged. Ownership evidence alone must never override
+            # an unresolved protection-reconciliation failure.
+            if normalized in self._management_incomplete:
+                return AutonomousManagementReadiness.RECONCILIATION_REQUIRED
             if context_identity == active_identity:
                 return AutonomousManagementReadiness.READY
             if self.order_book is not None:
@@ -676,7 +683,27 @@ class AutonomousPaperExecutionBridge:
                     if self._authoritative_quantity(symbol) > 0 and (
                         recovered_identity is None or context_identity != recovered_identity
                     ):
-                        self._management_incomplete.add(symbol)
+                        # Missing analytical management context alone must
+                        # not block a recovered lifecycle that already has
+                        # one correctly sized, active durable protective STOP.
+                        # Other unresolved or ambiguous protection remains
+                        # fail-closed. Do not mutate the existing order.
+                        covered = (
+                            recovered_identity is not None
+                            and len(stops) == 1
+                            and stops[0].request.strategy_lifecycle_id
+                                == recovered_identity
+                            and not stops[0].is_terminal
+                            and int(stops[0].remaining_quantity)
+                                == int(self._authoritative_quantity(symbol))
+                            and all(
+                                item.request.strategy_lifecycle_id
+                                == recovered_identity
+                                for item in sells
+                            )
+                        )
+                        if not covered:
+                            self._management_incomplete.add(symbol)
                     for sell in sells:
                         sell_identity = sell.request.strategy_lifecycle_id
                         if (
@@ -961,12 +988,37 @@ class AutonomousPaperExecutionBridge:
                     self._management_incomplete.discard(symbol)
                     reconciled.append(symbol)
                     continue
-                result = self._place_exit(
-                    symbol, desired_stop_quantity, stop, "STOP", identity,
-                    contingent_target_order_id=(
-                        None if target is None else target.order_id
-                    ),
-                )
+                # Recovery must never dispatch a new STOP without a durable
+                # pre-dispatch claim. An absent/closed store is NOT a safe
+                # in-memory fallback: the prior process may already have
+                # submitted this order and lost its acknowledgment.
+                if self.durable_store is None:
+                    self._management_incomplete.add(symbol)
+                    continue
+                try:
+                    newly_claimed = self.durable_store.claim_protective_stop_intent(
+                        lifecycle_id=identity, symbol=symbol,
+                    )
+                except Exception:
+                    newly_claimed = False
+                if not newly_claimed:
+                    self._management_incomplete.add(symbol)
+                    continue
+                try:
+                    result = self._place_exit(
+                        symbol, desired_stop_quantity, stop, "STOP", identity,
+                        contingent_target_order_id=(
+                            None if target is None else target.order_id
+                        ),
+                        protective_intent_preclaimed=True,
+                    )
+                except Exception:
+                    # The gateway may have accepted the order before an
+                    # exception or lost acknowledgement. Retain the durable
+                    # claim and the unresolved management state; a subsequent
+                    # reconciliation must not dispatch a duplicate STOP.
+                    self._management_incomplete.add(symbol)
+                    continue
                 if result.protection_active:
                     self._management_incomplete.discard(symbol)
                     performance_diagnostics.record_protection_event(
@@ -2527,9 +2579,33 @@ class AutonomousPaperExecutionBridge:
         reason_key: str, identity: str, *,
         contingent_target_order_id: str | None = None,
         strategy_owner: str | None = None,
+        protective_intent_preclaimed: bool = False,
     ) -> PaperExitSubmissionDecision:
         protective = reason_key in {"STOP", "STOP_LOSS"}
         immediate = reason_key in _MARKET_EXIT_REASONS
+        # All STOP placement routes that carry a durable PAPER store use
+        # the same one-way pre-dispatch claim. Recovery has already claimed
+        # under the bridge lock; it must not attempt a second claim here.
+        # Never infer definitive rejection from a failed gateway response.
+        if protective and self.durable_store is not None:
+            if not protective_intent_preclaimed:
+                try:
+                    claimed = self.durable_store.claim_protective_stop_intent(
+                        lifecycle_id=identity, symbol=normalized,
+                    )
+                except Exception:
+                    claimed = False
+                if not claimed:
+                    self._management_incomplete.add(normalized)
+                    return self._exit_failure(
+                        state=PaperExitSubmissionState.UNAVAILABLE,
+                        symbol=normalized, lifecycle_id=identity,
+                        role=reason_key,
+                        failure_reason=(
+                            PaperExitSubmissionFailureReason
+                            .DUPLICATE_OR_CONFLICTING_EXIT
+                        ),
+                    )
         if protective:
             performance_diagnostics.record_protection_event(
                 state="PROTECTION_SUBMIT_ATTEMPT",
@@ -2588,7 +2664,15 @@ class AutonomousPaperExecutionBridge:
                 )
             raise
         if not result.success:
+            # A gateway exception or lost provider ACK does not prove that
+            # the attempted protective order was rejected or absent.
+            # Do not expose uncertain placement as a confirmed rejection.
+            uncertain = (
+                getattr(result, "decision", None)
+                is OrderPlacementDecision.GATEWAY_FAILURE
+            )
             if protective:
+                self._management_incomplete.add(normalized)
                 performance_diagnostics.record_protection_event(
                     state="PROTECTION_SUBMIT_FAILED",
                     symbol=normalized,
@@ -2601,7 +2685,11 @@ class AutonomousPaperExecutionBridge:
             return self._exit_failure(
                 state=PaperExitSubmissionState.UNAVAILABLE,
                 symbol=normalized, lifecycle_id=identity, role=reason_key,
-                failure_reason=PaperExitSubmissionFailureReason.GATEWAY_REJECTED,
+                failure_reason=(
+                    PaperExitSubmissionFailureReason.GATEWAY_ACK_UNCERTAIN
+                    if uncertain else
+                    PaperExitSubmissionFailureReason.GATEWAY_REJECTED
+                ),
             )
         key = (identity, reason_key)
         self._remember(self._exit_keys, key)
@@ -2833,9 +2921,21 @@ class AutonomousPaperExecutionBridge:
                 normalized, identity, reason_key,
                 target_id, target_order.created_at,
             )
-        # Legacy standalone research bridges without a gateway atomic port
-        # retain their previous behavior. The desktop explicitly injects
-        # the atomic port and never enters this cancel-first fallback.
+        # Never remove a working STOP to enter the legacy cancel-first
+        # replacement path when durable intent tracking is active. The
+        # lifetime claim cannot safely authorize a second STOP dispatch;
+        # require an atomic correlated-bracket port instead.
+        if self.durable_store is not None:
+            self._management_incomplete.add(normalized)
+            return self._exit_failure(
+                state=PaperExitSubmissionState.WORKING,
+                symbol=normalized, lifecycle_id=identity, role=reason_key,
+                failure_reason=PaperExitSubmissionFailureReason.CORRELATED_PROTECTION_FAILED,
+                order_id=protective_order.order_id,
+                activation_timestamp=protective_order.created_at,
+            )
+        # Legacy standalone research bridges without a durable store retain
+        # their previous behavior. Production must inject the atomic port.
         if not self._cancel_working_order(protective_order):
             return self._exit_failure(
                 state=PaperExitSubmissionState.WORKING,

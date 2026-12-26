@@ -16,10 +16,13 @@ from .grok_observer_runtime_tap import RuntimeContextTap
 
 class DailyResearch:
     def __init__(self,configuration,*,root=None,clock=lambda:datetime.now(UTC),seconds=16*3600):
-        from .grok_execution_trial import configured as configured_execution
-        self.grok_execution=configured_execution(configuration,clock=clock)
+        # Research capture must never verify, authenticate, or await Grok.
+        # The old execution lease belongs to the retired model-directed
+        # trading path and is deliberately not constructed by the desktop.
+        self.grok_execution=None
         if (configuration.environment.value!='PAPER' or configuration.live_trading_enabled
-                or (configuration.grok_paper_entries_enabled and self.grok_execution is None)):raise ValueError('DAILY_RESEARCH_REQUIRES_PAPER_OBSERVATION_FLAGS')
+                or configuration.grok_paper_entries_enabled):
+            raise ValueError('DAILY_RESEARCH_REQUIRES_PAPER_OBSERVATION_FLAGS')
         if not 1<=seconds<=16*3600:raise ValueError('BOUNDED_DAILY_DURATION_REQUIRED')
         from .grok_observer_session import configuration_digest,source_manifest
         source=source_manifest(Path(__file__).resolve().parents[2])

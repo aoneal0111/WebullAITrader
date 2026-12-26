@@ -114,14 +114,33 @@ class DurableExecutionJournal:
         return tuple(self.get(row[0]) for row in rows)
 
 
-def reconcile_startup(journal: DurableExecutionJournal, broker, registry, timestamp: datetime):
-    """Reconcile without blind replay; ambiguous dispatched mutations fail closed."""
+def reconcile_startup(
+    journal: DurableExecutionJournal, broker, registry, timestamp: datetime,
+    *, allow_recovery_dispatch: bool = False,
+):
+    """Reconcile matching orders without replay unless explicitly opted in.
+
+    A missing order in an unverified, possibly incomplete broker list is not
+    evidence that submitting, cancelling, or replacing it is safe.
+    """
     _aware(timestamp)
-    broker_orders = {item.client_order_id: item for item in broker.get_orders()}
+    if type(allow_recovery_dispatch) is not bool:
+        raise ValueError("recovery dispatch authorization must be explicit")
+    observed_orders = tuple(broker.get_orders())
+    ids = [item.client_order_id for item in observed_orders]
+    if any(type(order_id) is not str or not order_id for order_id in ids):
+        raise ValueError("broker order identity unavailable")
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate broker order identities")
+    broker_orders = {item.client_order_id: item for item in observed_orders}
     results = []
     for record in journal.pending:
         known = broker_orders.get(record.client_order_id)
         if known is not None:
+            # A shared client ID alone is insufficient evidence that the
+            # intended order reached the correct broker order lifecycle.
+            if not _matching_broker_recovery_order(record, known):
+                raise ValueError("broker recovery order evidence mismatch")
             current = record
             if current.state is MutationState.PREPARED:
                 current = journal.transition(current.mutation_id, current.state, MutationState.AUTHORIZED, timestamp)
@@ -135,6 +154,11 @@ def reconcile_startup(journal: DurableExecutionJournal, broker, registry, timest
             record = journal.transition(record.mutation_id, MutationState.PREPARED,
                                         MutationState.AUTHORIZED, timestamp)
         if record.state is MutationState.AUTHORIZED:
+            if not allow_recovery_dispatch:
+                # No state transition here: an incomplete inventory cannot
+                # establish whether the broker already accepted the command.
+                results.append(record)
+                continue
             dispatching = journal.transition(record.mutation_id, MutationState.AUTHORIZED,
                                              MutationState.DISPATCHING, timestamp)
             response = _dispatch_recovery(broker, dispatching)
@@ -147,6 +171,32 @@ def reconcile_startup(journal: DurableExecutionJournal, broker, registry, timest
         results.append(record)
     return tuple(results)
 
+
+
+def _matching_broker_recovery_order(record, known):
+    """Require a broker identity and, for submissions, matching geometry.
+
+    A CANCEL/REPLACE may legitimately change status or price; those cases
+    still require independently validated lifecycle evidence before granting
+    broader operational authority.
+    """
+    if (not isinstance(getattr(known, "broker_order_id", None), str)
+        or not known.broker_order_id.strip()
+        or getattr(known, "client_order_id", None) != record.client_order_id):
+        return False
+    request = record.request
+    if record.operation == "SUBMIT" and request is not None:
+        return all((
+            known.symbol == request.symbol,
+            known.side == request.side,
+            known.order_type == request.order_type,
+            known.quantity == request.quantity,
+            known.limit_price == request.limit_price,
+            known.stop_price == request.stop_price,
+            known.time_in_force == request.time_in_force,
+        ))
+    # Matching only a client ID cannot attest to a cancel or replacement.
+    return False
 
 def _dispatch_recovery(broker, record):
     if record.operation == "SUBMIT" and record.request is not None:

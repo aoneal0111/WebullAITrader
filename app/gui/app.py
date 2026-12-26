@@ -86,7 +86,10 @@ def main() -> int:
         _startup_phase(started, "qt_application_created")
 
         composition = create_desktop_composition(
-            paper_persistence_path=configured_paper_persistence_path()
+            paper_persistence_path=configured_paper_persistence_path(),
+            # PR163: operator startup is blocked until an independently
+            # reviewed account-authoritative PAPER recovery lease exists.
+            operational_launcher=True,
         )
         _startup_phase(started, "desktop_composition_created")
         application.aboutToQuit.connect(

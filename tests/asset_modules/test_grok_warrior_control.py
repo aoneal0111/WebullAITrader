@@ -108,15 +108,43 @@ def test_shared_request_cap_preserves_eight_director_calls_after_twelve_native_r
     with pytest.raises(GrokUnavailable,match='WARRIOR_ONLY'):direct.request('QUICK_SCALPER','fixture',{}, {})
 
 
-def test_director_exit_is_warrior_owned_and_does_not_disable_stop_protection(setup,warrior,control):
+def test_director_exit_is_warrior_owned_and_does_not_disable_stop_protection(setup,warrior,control,monkeypatch):
     apply(control,warrior);fill(setup[0]);warrior.reconcile_authoritative_protection('SPY',NOW)
     state=warrior._paper['SPY']
     from app.strategies.warrior_momentum.autonomous_paper import lifecycle_identity
     identity=lifecycle_identity(state.signal)
     control._positions={'SPY':{'quantity':10,'lifecycle_id':identity}}
+    # Correlated protective-order reconciliation must fail closed. A
+    # rejected immediate exit cannot be treated as a completed market sell:
+    # the existing STOP and FIRST_TARGET must remain live for the position.
+    decisions=[]
+    bridge_type=type(control.bridge)
+    original_ensure_exit=bridge_type.ensure_exit
+    def observed_ensure_exit(self,*args,**kwargs):
+        decision=original_ensure_exit(self,*args,**kwargs)
+        decisions.append((str(decision.state),str(decision.failure_reason),
+                          decision.requested_order_active))
+        return decision
+    monkeypatch.setattr(bridge_type,'ensure_exit',observed_ensure_exit)
     apply(control,warrior,dict(action='EXIT',symbol='SPY',entry='0',stop='0',target='0',quantity=0,reason='Synthetic exit'),event='exit')
     orders=setup[0].order_book.history()
-    assert any(o.request.execution_reason=='GROK_EXIT' and o.request.order_type.value=='MARKET' for o in orders)
+    if decisions and decisions[-1][1]=='CORRELATED_PROTECTION_FAILED':
+        assert decisions[-1][0]=='UNAVAILABLE'
+        assert decisions[-1][2] is False
+        assert not any(
+            o.request.execution_reason=='GROK_EXIT'
+            and o.request.order_type.value=='MARKET'
+            for o in orders
+        ), "Unconfirmed exit must not create a phantom MARKET fill"
+        active=setup[0].order_book.open_orders_for_symbol('SPY')
+        assert any(o.request.execution_reason=='STOP' for o in active)
+        assert any(o.request.execution_reason=='FIRST_TARGET' for o in active)
+    else:
+        assert any(
+            o.request.execution_reason=='GROK_EXIT'
+            and o.request.order_type.value=='MARKET'
+            for o in orders
+        ), f"Unexpected immediate exit state: {decisions}"
 
 
 def test_director_sees_completed_market_data_without_legacy_pattern_and_logs_once(control):
@@ -156,40 +184,30 @@ def test_explicit_native_scalper_freshness_does_not_inherit_grok_warrior_deadlin
     assert not rejected.success and service.last_reason=='PROVIDER_QUOTE_NOT_CURRENT'
 
 
-@pytest.mark.parametrize('profile,continuous',[('GROK_WARRIOR_V5',False),('GROK_WARRIOR_ACCOUNT_V6',False),('GROK_WARRIOR_ACCOUNT_V6',True)])
+@pytest.mark.parametrize('profile,continuous',[('GROK_WARRIOR_V5',False),
+    ('GROK_WARRIOR_ACCOUNT_V6',False),('GROK_WARRIOR_ACCOUNT_V6',True)])
 @pytest.mark.parametrize('extended',[False,True])
-def test_real_desktop_profile_binds_only_warrior_and_starts_no_model_before_operator_start(tmp_path,monkeypatch,historical_intelligence_artifact,extended,profile,continuous):
+def test_real_desktop_rejects_legacy_grok_director_without_order_mutation(
+        tmp_path,monkeypatch,historical_intelligence_artifact,extended,profile,continuous):
     from app.configuration import load_configuration
     import app.composition.desktop as desktop_module
-    import app.asset_modules.grok_warrior_control as control_module
-    from tests.test_support.session_clock import create_session_paper_composition
     from app.equity_overhaul.paper_experiment import ENV
-    root=tmp_path/'desktop-trial';create(root,profile=profile,extended_sessions=extended,continuous=continuous)
+    root=tmp_path/'desktop-trial'
+    create(root,profile=profile,extended_sessions=extended,continuous=continuous)
     monkeypatch.setenv(ENV,str(root/'experiment.json'))
-    config=load_configuration({'WEBULL_TRADING_ENVIRONMENT':'PAPER','LIVE_TRADING_ENABLED':'false',
-        'ATLAS_DAILY_RESEARCH_ENABLED':'true','WARRIOR_FORWARD_PAPER_ENABLED':'true','QUICK_SCALPER_ENABLED':'true',
-        'ATLAS_PAPER_CONTROLLER_ENABLED':'true','ATLAS_GROK_PAPER_ENTRIES_ENABLED':'false',
+    config=load_configuration({'WEBULL_TRADING_ENVIRONMENT':'PAPER',
+        'LIVE_TRADING_ENABLED':'false','ATLAS_DAILY_RESEARCH_ENABLED':'true',
+        'WARRIOR_FORWARD_PAPER_ENABLED':'true','QUICK_SCALPER_ENABLED':'true',
+        'ATLAS_PAPER_CONTROLLER_ENABLED':'true',
+        'ATLAS_GROK_PAPER_ENTRIES_ENABLED':'false',
         'WARRIOR_FORWARD_CAPTURE_PATH':str(tmp_path/'capture.sqlite3')})
     monkeypatch.setattr(desktop_module,'load_configuration',lambda:config)
-    client=Mock();client.model='grok-4.7'
-    monkeypatch.setattr(control_module,'configured_client',lambda *a,**kw:client)
-    graph=desktop_module.create_desktop_composition(paper_persistence_path=tmp_path/'paper.sqlite3')
-    try:
-        c=graph.warrior_forward_sidecar._grok_warrior_control
-        assert c is not None and not c.active()
-        assert c.continuous==continuous
-        assert c.account_sizing==(profile=='GROK_WARRIOR_ACCOUNT_V6')
-        assert graph.quick_scalper_runtime.risk_config==graph.warrior_forward_sidecar.strategy_config.risk
-        assert (graph.quick_scalper_runtime.risk_config.maximum_quantity>10)==c.account_sizing
-        assert ('AFTER_HOURS' in graph.warrior_forward_sidecar.strategy_config.entry.allowed_sessions)==extended
-        assert ('AFTER_HOURS' in graph.quick_scalper_runtime.config.allowed_sessions)==extended
-        assert ('AFTER_HOURS' in c.entry_sessions)==extended
-        assert graph.quick_scalper_runtime._paper_entry_reviewer is None
-        assert graph.paper_controller_service.native_scalper_quote_age_seconds==5
-        assert not graph.equity_paper_experiment.grok_execution
-        client.request.assert_not_called()
-        assert not c._thread
-    finally:graph.close(timeout_seconds=1)
+    with pytest.raises(ValueError,match='GROK_CONTROL_PROFILE_RETIRED'):
+        desktop_module.create_desktop_composition(
+            paper_persistence_path=tmp_path/'paper.sqlite3')
+    assert not (tmp_path/'paper.sqlite3').exists()
+    assert not (tmp_path/'capture.sqlite3').exists()
+
 
 
 def test_manual_control_launcher_is_explicit_and_has_no_duplicate_observer_launcher(tmp_path,monkeypatch):

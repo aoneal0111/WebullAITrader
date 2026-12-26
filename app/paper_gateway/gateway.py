@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -68,6 +68,9 @@ from app.paper_trading.orders import (
     expire_order as transition_expire_order,
 )
 from app.paper_gateway.durable_store import DurablePaperExecutionStore
+from app.paper_gateway.pr163_operational_dispatch_barrier import (
+    UnissuedOperationalMutationBarrier,
+)
 from app.paper_gateway.order_validity import temporal_terminal_reason
 from app.performance_diagnostics import performance_diagnostics
 
@@ -103,10 +106,18 @@ class PaperOrderGateway:
         clock: Clock = utc_now,
         source: str = "desktop-paper-execution",
         durable_store: DurablePaperExecutionStore | None = None,
+        order_mutations_enabled: bool = True,
+        operational_recovery: bool = False,
+        operational_dispatch_barrier: UnissuedOperationalMutationBarrier | None = None,
         maximum_processing_age_seconds: Decimal = (
             DEFAULT_MAXIMUM_PROCESSING_AGE_SECONDS
         ),
     ) -> None:
+        # Operational recovery is never permitted through a direct gateway
+        # constructor, even if it bypasses desktop/command composition.
+        # The legacy standalone simulator remains a separate test pathway.
+        if operational_recovery is not False:
+            raise RuntimeError("PR163_OPERATIONAL_GATEWAY_MUTATION_LEASE_NOT_AUTHORIZED")
         if not isinstance(order_book, PaperOrderBook):
             raise TypeError("order_book must be PaperOrderBook")
         if execution_engine is not None and (
@@ -151,6 +162,20 @@ class PaperOrderGateway:
         self._position_quantity_source = position_quantity_source
         self._clock = clock
         self._source = source.strip()
+        if not isinstance(order_mutations_enabled, bool):
+            raise TypeError("order_mutations_enabled must be bool")
+        # Defence in depth: direct gateway construction must never bypass
+        # the command-composition inspection firewall.
+        if (order_mutations_enabled and durable_store is not None
+            and getattr(durable_store, "read_only", False) is True):
+            raise RuntimeError("READ_ONLY_PAPER_STORE_CANNOT_MUTATE_GATEWAY")
+        if (operational_dispatch_barrier is not None
+            and type(operational_dispatch_barrier) is not UnissuedOperationalMutationBarrier):
+            raise TypeError("PR163_ONLY_UNISSUED_OPERATIONAL_BARRIER_SUPPORTED")
+        # This is a denial-only integration seam until a trusted, durable
+        # lease authority exists. No diagnostic/simulation is wired here.
+        self._operational_dispatch_barrier = operational_dispatch_barrier
+        self._order_mutations_enabled = order_mutations_enabled
         self._durable_store = durable_store
         self._maximum_processing_age_seconds = Decimal(
             maximum_processing_age_seconds
@@ -175,7 +200,13 @@ class PaperOrderGateway:
                     self._event_sink(event)
             # Startup validity reconciliation is part of gateway construction,
             # before the command graph can expose matching or autonomous entry.
-            self.reconcile_temporal_validity()
+            if self._order_mutations_enabled:
+                self.reconcile_temporal_validity()
+
+    @property
+    def order_mutations_enabled(self) -> bool:
+        """Expose the immutable dispatch policy for fail-closed inspection gates."""
+        return self._order_mutations_enabled
 
     @property
     def order_book(self) -> PaperOrderBook:
@@ -1586,16 +1617,36 @@ class PaperOrderGateway:
 
     @contextmanager
     def _mutation(self):
-        """Commit state under the lock; invoke external observers after release."""
+        """Commit only when this gateway explicitly permits order mutations.
+
+        Inspection-only gateways load orders but categorically reject all
+        mutation transactions, including automatic startup expiration, order
+        dispatch, stop amendment, and market-event matching.
+        """
+        if not self._order_mutations_enabled:
+            raise RuntimeError("PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED")
+        mutation_entered = False
         try:
             with self._lock:
-                self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
-                try:
-                    yield
-                finally:
-                    self._mutation_context.depth -= 1
+                barrier_scope = (
+                    self._operational_dispatch_barrier.hold()
+                    if self._operational_dispatch_barrier is not None
+                    else nullcontext()
+                )
+                # A real lease authority must eventually hold one atomic
+                # revocation/dispatch scope for the FULL mutation, not just
+                # inspect a generation before entering this critical section.
+                with barrier_scope:
+                    mutation_entered = True
+                    self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
+                    try:
+                        yield
+                    finally:
+                        self._mutation_context.depth -= 1
         finally:
-            if not getattr(self._mutation_context, "depth", 0):
+            # No event callback may run because a denied barrier was evaluated.
+            # Successful mutation bodies retain their historical FIFO drain.
+            if mutation_entered and not getattr(self._mutation_context, "depth", 0):
                 self._drain_events()
 
     def _drain_events(self) -> None:

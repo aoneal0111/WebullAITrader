@@ -51,6 +51,11 @@ class DurablePaperExecutionStore:
     def account_id(self) -> str:
         return self._account_id
 
+    @property
+    def read_only(self) -> bool:
+        """Whether every SQLite connection is restricted to inspection."""
+        return self._read_only
+
     def __init__(
         self,
         path: str | Path,
@@ -58,18 +63,39 @@ class DurablePaperExecutionStore:
         account_id: str,
         connection_factory: ConnectionFactory = sqlite3.connect,
         busy_timeout_seconds: float = DEFAULT_BUSY_TIMEOUT_SECONDS,
+        read_only: bool = False,
     ) -> None:
         if not callable(connection_factory):
             raise TypeError("connection_factory must be callable")
         if busy_timeout_seconds < 0:
             raise ValueError("busy timeout must be nonnegative")
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not isinstance(read_only, bool):
+            raise TypeError("read_only must be bool")
+        self._read_only = read_only
+        if read_only:
+            if not self.path.is_file():
+                raise ValueError("read-only PAPER store must already exist")
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._account_id = account_id
         self._connection_factory = connection_factory
         self._busy_timeout_seconds = float(busy_timeout_seconds)
         self._lock = RLock()
         self._closed = False
+        if read_only:
+            with self._lock:
+                connection = self._open_connection()
+                try:
+                    if (self._metadata(connection, "environment") != "PAPER"
+                        or self._metadata(connection, "account_id") != account_id):
+                        raise ValueError("PAPER execution store identity mismatch")
+                    # No CREATE TABLE, PRAGMA WAL, allocator update or backfill.
+                    connection.execute("SELECT 1 FROM orders LIMIT 1")
+                    connection.execute("SELECT 1 FROM events LIMIT 1")
+                finally:
+                    connection.close()
+            return
         with self._lock:
             connection = self._open_connection(initialize=True)
             try:
@@ -95,6 +121,14 @@ class DurablePaperExecutionStore:
                         starting_equity TEXT NOT NULL,
                         starting_cash TEXT NOT NULL,
                         buying_power_multiplier TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS protective_stop_intents(
+                        campaign_id TEXT NOT NULL,
+                        lifecycle_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        claimed_at TEXT NOT NULL,
+                        PRIMARY KEY(campaign_id,lifecycle_id,symbol,role)
                     );
                     CREATE TABLE IF NOT EXISTS consumed_opportunities(
                         opportunity_id TEXT NOT NULL,
@@ -260,6 +294,95 @@ class DurablePaperExecutionStore:
             finally:
                 connection.close()
 
+    def claim_protective_stop_intent(
+        self, *, lifecycle_id: str, symbol: str, role: str = "STOP",
+    ) -> bool:
+        """Persist a one-way STOP intent before dispatch; never auto-release.
+
+        False means a previous attempt may have reached the gateway, even if
+        its acknowledgment was lost. Claim persists across restart. Operator
+        or authoritative reconciliation must explicitly settle its outcome;
+        this method NEVER treats a missing order-book row as proof of absence.
+        """
+        if not all(isinstance(v, str) and v.strip() and v == v.strip()
+                   for v in (lifecycle_id, symbol, role)):
+            raise ValueError("protective intent identity required")
+        if role != "STOP":
+            raise ValueError("only STOP intent supported")
+        with self._lock:
+            self._require_open()
+            connection = self._open_connection()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                campaign = self._active_campaign_id(connection)
+                if campaign is None:
+                    raise RuntimeError("active PAPER campaign required")
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO protective_stop_intents "
+                    "(campaign_id,lifecycle_id,symbol,role,claimed_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (campaign, lifecycle_id, symbol, role,
+                     datetime.now().astimezone().isoformat()),
+                )
+                connection.commit()
+                return cursor.rowcount == 1
+            except Exception:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                connection.close()
+
+    def protective_stop_intents(self) -> tuple[dict[str, str], ...]:
+        """Inspect active-campaign STOP claims without settling or retrying.
+
+        A claim records *possible dispatch*, not confirmed protection.
+        In particular, an absent current order is never interpreted here as
+        evidence of a broker rejection. This accessor makes no mutations.
+        """
+        with self._lock:
+            self._require_open()
+            connection = self._open_connection()
+            try:
+                campaign = self._active_campaign_id(connection)
+                if campaign is None:
+                    return ()
+                rows = connection.execute(
+                    "SELECT campaign_id,lifecycle_id,symbol,role,claimed_at "
+                    "FROM protective_stop_intents WHERE campaign_id=? "
+                    "ORDER BY claimed_at,lifecycle_id,symbol,role",
+                    (campaign,),
+                ).fetchall()
+                return tuple(
+                    {
+                        "campaign_id": row[0],
+                        "lifecycle_id": row[1],
+                        "symbol": row[2],
+                        "role": row[3],
+                        "claimed_at": row[4],
+                    }
+                    for row in rows
+                )
+            finally:
+                connection.close()
+
+    def protective_stop_intent_evidence(self) -> tuple[dict[str, object], ...]:
+        """Read-only local ledger evidence; never settle/retry a STOP claim.
+
+        The two snapshots are diagnostic, not an atomic gateway handshake.
+        Even a matching locally working STOP cannot prove which invocation
+        generated a claim or whether an uncertain prior dispatch settled.
+        """
+        from app.paper_gateway.protective_stop_evidence import (
+            classify_protective_stop_intents,
+        )
+
+        return classify_protective_stop_intents(
+            self.protective_stop_intents(), self.orders(),
+        )
+
     def reserve_event_sequences(self, count: int = 1) -> tuple[int, ...]:
         """Reserve globally unique event sequences in one durable transaction.
 
@@ -306,13 +429,18 @@ class DurablePaperExecutionStore:
             self._require_open()
             connection = self._open_connection()
             try:
+                # Use the same read transaction/connection for campaign
+                # identity and rows. A separate active_campaign_id connection
+                # could observe an intervening rollover from another process.
+                connection.execute("BEGIN")
+                active_campaign = self._active_campaign_id(connection)
                 rows = connection.execute(
                     "SELECT payload FROM orders ORDER BY order_id"
                 ).fetchall()
                 values = [json.loads(row[0]) for row in rows]
                 return tuple(
                     _order_from_payload(value) for value in values
-                    if _payload_campaign(value) == self.active_campaign_id
+                    if _payload_campaign(value) == active_campaign
                 )
             finally:
                 connection.close()
@@ -322,6 +450,8 @@ class DurablePaperExecutionStore:
             self._require_open()
             connection = self._open_connection()
             try:
+                connection.execute("BEGIN")
+                active_campaign = self._active_campaign_id(connection)
                 rows = connection.execute(
                     "SELECT payload FROM events ORDER BY sequence"
                 ).fetchall()
@@ -332,7 +462,7 @@ class DurablePaperExecutionStore:
                 parsed = tuple(_event_from_payload(value) for value in values)
                 return tuple(
                     event for event, value in zip(parsed, values)
-                    if _payload_campaign(value) == self.active_campaign_id
+                    if _payload_campaign(value) == active_campaign
                 )
             finally:
                 connection.close()
@@ -617,6 +747,19 @@ class DurablePaperExecutionStore:
         connection.execute("INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
     def _open_connection(self, *, initialize: bool = False) -> sqlite3.Connection:
+        if self._read_only:
+            from urllib.parse import quote
+            uri = "file:" + quote(str(self.path.resolve()), safe="/:") + "?mode=ro"
+            connection = sqlite3.connect(
+                uri, uri=True, timeout=self._busy_timeout_seconds,
+                isolation_level=None,
+            )
+            try:
+                connection.execute("PRAGMA query_only=ON")
+                return connection
+            except Exception:
+                connection.close()
+                raise
         connection = self._connection_factory(
             str(self.path),
             timeout=self._busy_timeout_seconds,

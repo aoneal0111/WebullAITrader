@@ -1,0 +1,126 @@
+"""PR163 real gateway denial seam: no synthetic lease can dispatch orders."""
+from decimal import Decimal
+from datetime import datetime, timezone
+
+import pytest
+
+from app.paper_gateway.gateway import PaperOrderGateway
+from app.paper_gateway.pr163_operational_dispatch_barrier import (
+    UnissuedOperationalMutationBarrier,
+)
+from app.paper_trading.order_book import PaperOrderBook
+from app.paper_gateway.durable_store import DurablePaperExecutionStore
+from tests.test_support.session_clock import create_session_paper_composition
+
+
+def test_unissued_barrier_denies_direct_mutation_and_no_callback_bypass():
+    barrier = UnissuedOperationalMutationBarrier()
+    gateway = PaperOrderGateway(
+        PaperOrderBook(), operational_dispatch_barrier=barrier,
+    )
+    with pytest.raises(RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED"):
+        gateway.reconcile_temporal_validity()
+    with pytest.raises(TypeError, match="ONLY_UNISSUED_OPERATIONAL_BARRIER_SUPPORTED"):
+        PaperOrderGateway(
+            PaperOrderBook(), operational_dispatch_barrier=lambda: None,
+        )
+    assert gateway.order_book.history() == ()
+
+
+def test_disposable_paper_gateway_denies_before_any_recovery_write(tmp_path):
+    path = tmp_path / "test-only-paper.sqlite3"
+    original = DurablePaperExecutionStore(path, account_id="paper-account")
+    original.close()
+    baseline = path.read_bytes()
+    readonly = DurablePaperExecutionStore(
+        path, account_id="paper-account", read_only=True,
+    )
+    try:
+        gateway = PaperOrderGateway(
+            PaperOrderBook(), durable_store=readonly,
+            order_mutations_enabled=False,
+            operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+        )
+        with pytest.raises(RuntimeError, match="PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED"):
+            gateway.reconcile_temporal_validity()
+    finally:
+        readonly.close()
+    assert path.read_bytes() == baseline
+
+
+def test_real_command_composition_with_explicit_barrier_denies_mutations(tmp_path):
+    # Standalone temporary PAPER simulator only. The operational launcher
+    # remains blocked; this test does not authorize actual PAPER trading.
+    path = tmp_path / "test-only-orders.sqlite3"
+    composition = create_session_paper_composition(
+        persistence_path=str(path), order_mutations_enabled=False,
+    )
+    try:
+        assert composition.gateway.order_mutations_enabled is False
+        with pytest.raises(RuntimeError, match="PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED"):
+            composition.gateway.reconcile_temporal_validity()
+    finally:
+        composition.close()
+
+
+def test_command_composition_uses_locked_pre_mutation_denial_barrier():
+    composition = create_session_paper_composition(
+        operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+        order_mutations_enabled=True,
+    )
+    try:
+        with pytest.raises(
+            RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED",
+        ):
+            composition.gateway.reconcile_temporal_validity()
+        assert composition.order_book.history() == ()
+    finally:
+        composition.close()
+
+
+def test_command_composition_rejects_untrusted_dispatch_callbacks():
+    with pytest.raises(
+        TypeError, match="ONLY_UNISSUED_OPERATIONAL_BARRIER_SUPPORTED",
+    ):
+        create_session_paper_composition(
+            operational_dispatch_barrier=lambda: None,
+        )
+
+
+def test_dispatch_barrier_has_no_yielding_authority():
+    barrier = UnissuedOperationalMutationBarrier()
+    with pytest.raises(
+        RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED",
+    ):
+        with barrier.hold():
+            pytest.fail("unissued barrier yielded mutation authority")
+
+
+def test_barrier_does_not_invoke_mutation_body_even_with_direct_gateway():
+    gateway = PaperOrderGateway(
+        PaperOrderBook(),
+        operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+    )
+    entered = []
+    with pytest.raises(
+        RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED",
+    ):
+        with gateway._mutation():
+            entered.append("side-effect")
+    assert entered == []
+    assert gateway.order_book.history() == ()
+
+
+def test_denied_dispatch_barrier_does_not_drain_queued_callbacks(monkeypatch):
+    gateway = PaperOrderGateway(
+        PaperOrderBook(),
+        operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+    )
+    invoked = []
+    monkeypatch.setattr(gateway, "_drain_events", lambda: invoked.append("drained"))
+    with pytest.raises(
+        RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED",
+    ):
+        with gateway._mutation():
+            pytest.fail("mutation unexpectedly entered")
+    assert invoked == []
