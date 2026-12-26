@@ -20,6 +20,9 @@ from app.order_placement.policies import OrderPlacementPolicy
 from app.order_placement.runtime import DeterministicOrderPlacementRuntime
 from app.paper_gateway import PaperOrderGateway
 from app.paper_gateway.durable_store import DurablePaperExecutionStore
+from app.paper_gateway.pr163_operational_dispatch_barrier import (
+    UnissuedOperationalMutationBarrier,
+)
 from app.operations.runtime import RuntimeEventSink
 from app.paper_trading.execution_engine import PaperExecutionEngine
 from app.paper_trading.order_book import PaperOrderBook
@@ -115,6 +118,7 @@ def create_paper_trading_command_composition(
     order_mutations_enabled: bool = True,
     store_read_only: bool = False,
     operational_recovery: bool = False,
+    operational_dispatch_barrier: UnissuedOperationalMutationBarrier | None = None,
 ) -> PaperTradingCommandComposition:
     """Build an authenticated, active, paper-only trading command graph."""
 
@@ -174,6 +178,7 @@ def create_paper_trading_command_composition(
         "position_quantity_source": position_quantity_source,
         "durable_store": durable_store,
         "order_mutations_enabled": order_mutations_enabled,
+        "operational_dispatch_barrier": operational_dispatch_barrier,
     }
     if clock is not None:
         gateway_arguments["clock"] = clock
