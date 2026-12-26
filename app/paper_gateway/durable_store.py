@@ -51,6 +51,11 @@ class DurablePaperExecutionStore:
     def account_id(self) -> str:
         return self._account_id
 
+    @property
+    def read_only(self) -> bool:
+        """Whether every SQLite connection is restricted to inspection."""
+        return self._read_only
+
     def __init__(
         self,
         path: str | Path,
