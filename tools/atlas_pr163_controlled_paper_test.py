@@ -208,6 +208,27 @@ def _claim_fresh_root(root: Path) -> Path:
     return receipt
 
 
+def _equity_only_modules(composition):
+    """Use the normal background market START controls, without crypto authority."""
+    from decimal import Decimal
+    from app.asset_modules.lifecycle import AssetModules, ModuleAdapter
+    from app.assets import AssetType
+
+    def has_exposure():
+        state = composition.state_store.snapshot()
+        return any(Decimal(row.quantity) != 0 for row in state.positions) or any(
+            row.status.upper() not in {"FILLED", "CANCELLED", "CANCELED", "EXPIRED", "REJECTED"}
+            for row in state.orders
+        ) or bool(composition.paper_order_book and composition.paper_order_book.open_orders())
+
+    service = composition.runtime_service
+    return AssetModules({
+        AssetType.EQUITY: ModuleAdapter(
+            service.start, service.close, lambda: service.is_active, has_exposure,
+        )
+    }, maximum_active=1)
+
+
 def _desktop(root: Path, *, smoke: bool) -> bool:
     # Import the real desktop only after fresh-root/environment validation.
     from app.equity_overhaul.paper_experiment import create
@@ -246,6 +267,7 @@ def _desktop(root: Path, *, smoke: bool) -> bool:
                 lambda: _record_application_quit(composition.runtime_service)
             )
             # No crypto execution module is constructed in this equity-only run.
+            modules = _equity_only_modules(composition)
             window = MainWindow(
                 composition.bus, composition.state_store, composition.runtime_service,
                 composition.trading_service, composition.order_command_factory,
@@ -253,13 +275,22 @@ def _desktop(root: Path, *, smoke: bool) -> bool:
                 chart_default_symbol=composition.chart_default_symbol,
                 warrior_forward_sidecar=composition.warrior_forward_sidecar,
                 settings=QSettings(str(root / "qt.ini"), QSettings.Format.IniFormat),
+                asset_modules=modules,
+                equity_paper_experiment=composition.equity_paper_experiment,
             )
+            if ("EXPERIMENTAL PAPER" not in window.dashboard.entry_admission_notice.text()
+                    or window.asset_navigation.modules is not modules
+                    or window.asset_navigation.status.text() != "Equity: OFF"):
+                raise ControlledPaperError("CONTROLLED_DESKTOP_POLICY_OR_EQUITY_NAVIGATION_INVALID")
             window.setWindowTitle("Atlas — CONTROLLED PAPER TEST (LOCAL SIMULATOR)")
             window.show()
 
             def on_gui_ready():
                 _record_gui_ready()
                 print("CONTROLLED_PAPER_DESKTOP_READY=TRUE", flush=True)
+                print("CONTROLLED_PAPER_PROFILE_ACTIVE=" + str(
+                    composition.equity_paper_experiment.active()).upper(), flush=True)
+                print("CONTROLLED_PAPER_EQUITY_ONLY=TRUE", flush=True)
                 if smoke:
                     # No runtime START, broker connection or orders in the smoke.
                     QTimer.singleShot(0, application.quit)
