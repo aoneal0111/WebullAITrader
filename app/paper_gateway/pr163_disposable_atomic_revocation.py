@@ -34,6 +34,9 @@ class DisposableAtomicRevocationBarrier:
             db.execute(
                 "INSERT OR IGNORE INTO simulated_fence VALUES(1,0,'','','')"
             )
+            # closing() closes the connection without committing. Persist
+            # the seed row so the first revoke works after reopening SQLite.
+            db.commit()
 
     @staticmethod
     def _scope(account_id: str, campaign_id: str, startup_id: str) -> None:
