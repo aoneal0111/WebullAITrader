@@ -49,3 +49,37 @@ def test_direct_inspection_gateway_cannot_mutate_or_reconcile(tmp_path):
     finally:
         store.close()
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("mutations", [True, False])
+def test_explicit_operational_gateway_recovery_blocked_before_store_access(
+    tmp_path, mutations,
+):
+    path, store = readonly(tmp_path)
+    before = path.read_bytes()
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="PR163_OPERATIONAL_GATEWAY_MUTATION_LEASE_NOT_AUTHORIZED",
+        ):
+            PaperOrderGateway(
+                PaperOrderBook(),
+                durable_store=store,
+                order_mutations_enabled=mutations,
+                operational_recovery=True,
+            )
+    finally:
+        store.close()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("claimed", [True, 1, "true", None])
+def test_operational_gateway_cannot_accept_truthy_or_ambiguous_flags(claimed):
+    with pytest.raises(
+        RuntimeError,
+        match="PR163_OPERATIONAL_GATEWAY_MUTATION_LEASE_NOT_AUTHORIZED",
+    ):
+        PaperOrderGateway(
+            PaperOrderBook(),
+            operational_recovery=claimed,
+        )
