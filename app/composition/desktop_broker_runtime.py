@@ -19,7 +19,7 @@ from app.catalysts.discovery import (
 from app.composition.desktop_infrastructure import (
     create_desktop_scanner_infrastructure,
 )
-from app.configuration import OperationalConfiguration, load_configuration
+from app.configuration import OperationalConfiguration, TradingEnvironment, load_configuration
 from app.dynamic_momentum_discovery import (
     DynamicMomentumDiscoveryRuntime,
     ProductionUniverseComparisonTracker,
@@ -136,13 +136,22 @@ class _ResearchFanoutDecisionSink:
             primary_close()
 
 
+def _build_desktop_webull_broker(configuration: OperationalConfiguration):
+    # Desktop PAPER orders are handled by the Atlas simulator. The actual
+    # Webull account driver is observation-only; it is not a recovery issuer.
+    # Enforce the transport AND SDK POST firewall on the default real driver.
+    if configuration.environment is TradingEnvironment.PAPER:
+        return build_webull_broker(configuration, pr163_read_only_recovery=True)
+    return build_webull_broker(configuration)
+
+
 def create_configured_desktop_broker_driver(
     *,
     event_sink: RuntimeEventSink,
     account_snapshot_sink: Callable[[BrokerAccountSnapshot], None],
     configuration_loader: ConfigurationLoader = load_configuration,
     broker_runtime_factory: BrokerRuntimeFactory = create_broker_runtime,
-    webull_broker_factory: Callable[[object], object] = build_webull_broker,
+    webull_broker_factory: Callable[[object], object] = _build_desktop_webull_broker,
     webull_market_data_factory: Callable[
         [object], object
     ] = build_webull_market_data_stream,
