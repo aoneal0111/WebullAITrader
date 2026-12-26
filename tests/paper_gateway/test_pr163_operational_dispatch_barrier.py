@@ -201,3 +201,49 @@ def test_denied_readonly_restoration_never_replays_callbacks(tmp_path):
         reader.close()
     assert called == []
     assert path.read_bytes() == before
+
+
+def test_inspection_only_gateway_without_barrier_never_emits_replay_callbacks(tmp_path):
+    """Read-only diagnostics may not re-drive old subscriber side effects."""
+    from app.strategies.warrior_momentum.autonomous_paper import (
+        AutonomousPaperExecutionBridge,
+    )
+
+    class Entry:
+        symbol = "HISTORY"
+        entry_trigger = Decimal("10")
+        lifecycle_id = "readonly-no-barrier-test"
+
+    path = tmp_path / "inspection-no-barrier.sqlite3"
+    original = create_session_paper_composition(persistence_path=str(path))
+    try:
+        bridge = AutonomousPaperExecutionBridge(
+            original.trading_service, original.order_command_factory,
+            order_book=original.order_book,
+        )
+        assert bridge.submit_entry(Entry(), 10, Decimal("50"))
+        assert len(original.durable_store.events()) > 0
+    finally:
+        original.close()
+
+    baseline = path.read_bytes()
+    store = DurablePaperExecutionStore(
+        path, account_id="paper-account", read_only=True,
+    )
+    callbacks = []
+    try:
+        gateway = PaperOrderGateway(
+            PaperOrderBook(), durable_store=store,
+            order_mutations_enabled=False,
+            event_sink=callbacks.append,
+        )
+        assert gateway.order_mutations_enabled is False
+        assert gateway.order_book.history()
+        with pytest.raises(
+            RuntimeError, match="PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED",
+        ):
+            gateway.reconcile_temporal_validity()
+    finally:
+        store.close()
+    assert callbacks == []
+    assert path.read_bytes() == baseline
