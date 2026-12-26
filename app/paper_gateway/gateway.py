@@ -201,7 +201,11 @@ class PaperOrderGateway:
             # Event identifiers are global to the durable table even though
             # trading-state replay remains isolated to the active campaign.
             self._sequence = self._durable_store.event_sequence_watermark
+            # Inspection-only recovery must never invoke subscriber callbacks
+            # while replaying persisted evidence. A callback could issue
+            # commands or mutate unrelated state despite a read-only store.
             if (self._event_sink is not None
+                and self._order_mutations_enabled
                 and self._operational_dispatch_barrier is None):
                 for event in restored_events:
                     self._event_sink(event)
