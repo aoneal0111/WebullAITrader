@@ -172,6 +172,12 @@ class PaperOrderGateway:
         if (operational_dispatch_barrier is not None
             and type(operational_dispatch_barrier) is not UnissuedOperationalMutationBarrier):
             raise TypeError("PR163_ONLY_UNISSUED_OPERATIONAL_BARRIER_SUPPORTED")
+        # Reject a denied durable startup BEFORE loading history, firing
+        # event callbacks, or reconciling restored orders. An unissued
+        # barrier can never grant startup mutation authority.
+        if (operational_dispatch_barrier is not None
+            and durable_store is not None and order_mutations_enabled):
+            raise RuntimeError("PR163_DURABLE_STARTUP_DISPATCH_LEASE_NOT_ISSUED")
         # This is a denial-only integration seam until a trusted, durable
         # lease authority exists. No diagnostic/simulation is wired here.
         self._operational_dispatch_barrier = operational_dispatch_barrier
@@ -195,7 +201,8 @@ class PaperOrderGateway:
             # Event identifiers are global to the durable table even though
             # trading-state replay remains isolated to the active campaign.
             self._sequence = self._durable_store.event_sequence_watermark
-            if self._event_sink is not None:
+            if (self._event_sink is not None
+                and self._operational_dispatch_barrier is None):
                 for event in restored_events:
                     self._event_sink(event)
             # Startup validity reconciliation is part of gateway construction,
