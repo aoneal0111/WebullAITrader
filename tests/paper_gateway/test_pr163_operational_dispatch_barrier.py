@@ -124,3 +124,65 @@ def test_denied_dispatch_barrier_does_not_drain_queued_callbacks(monkeypatch):
         with gateway._mutation():
             pytest.fail("mutation unexpectedly entered")
     assert invoked == []
+
+
+def test_denial_only_barrier_rejects_durable_startup_before_store_reads(tmp_path, monkeypatch):
+    path = tmp_path / "denied-startup.sqlite3"
+    store = DurablePaperExecutionStore(path, account_id="paper-account")
+    before = path.read_bytes()
+    called = []
+
+    def unexpected_read(*args, **kwargs):
+        called.append("read")
+        raise AssertionError("denied durable startup accessed persisted state")
+
+    monkeypatch.setattr(store, "orders", unexpected_read)
+    monkeypatch.setattr(store, "events", unexpected_read)
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="PR163_DURABLE_STARTUP_DISPATCH_LEASE_NOT_ISSUED",
+        ):
+            PaperOrderGateway(
+                PaperOrderBook(), durable_store=store,
+                event_sink=lambda event: called.append("callback"),
+                order_mutations_enabled=True,
+                operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+            )
+    finally:
+        store.close()
+    assert called == []
+    assert path.read_bytes() == before
+
+
+def test_denied_readonly_restoration_never_replays_callbacks(tmp_path):
+    path = tmp_path / "readonly-replay.sqlite3"
+    initial = create_session_paper_composition(
+        persistence_path=str(path),
+    )
+    try:
+        # Existing command graph may already have durable runtime events.
+        initial.gateway.reconcile_temporal_validity()
+    finally:
+        initial.close()
+    before = path.read_bytes()
+    reader = DurablePaperExecutionStore(
+        path, account_id="paper-account", read_only=True,
+    )
+    called = []
+    try:
+        restored = PaperOrderGateway(
+            PaperOrderBook(), durable_store=reader,
+            order_mutations_enabled=False,
+            event_sink=lambda event: called.append(event),
+            operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+        )
+        assert restored.order_mutations_enabled is False
+        with pytest.raises(
+            RuntimeError, match="PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED",
+        ):
+            restored.reconcile_temporal_validity()
+    finally:
+        reader.close()
+    assert called == []
+    assert path.read_bytes() == before
