@@ -124,7 +124,6 @@ def test_operational_start_remains_blocked(tmp_path):
         create_paper_trading_command_composition,
     )
     ledger = DisposableMutationIntentLedger(ledger_path(tmp_path))
-    ledger.mark_dispatch_uncertain(intent_key="order-1") if False else None
     target = tmp_path / "paper-execution.sqlite3"
     with pytest.raises(RuntimeError, match="PR163_OPERATIONAL_PAPER_MUTATION_LEASE_NOT_AUTHORIZED"):
         create_paper_trading_command_composition(
