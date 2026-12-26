@@ -109,3 +109,18 @@ def test_barrier_does_not_invoke_mutation_body_even_with_direct_gateway():
             entered.append("side-effect")
     assert entered == []
     assert gateway.order_book.history() == ()
+
+
+def test_denied_dispatch_barrier_does_not_drain_queued_callbacks(monkeypatch):
+    gateway = PaperOrderGateway(
+        PaperOrderBook(),
+        operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+    )
+    invoked = []
+    monkeypatch.setattr(gateway, "_drain_events", lambda: invoked.append("drained"))
+    with pytest.raises(
+        RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED",
+    ):
+        with gateway._mutation():
+            pytest.fail("mutation unexpectedly entered")
+    assert invoked == []
