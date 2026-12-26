@@ -201,3 +201,42 @@ def test_duplicate_history_row_rejected_across_full_page_boundary():
     report = run(HistoryClient([first, [first[-1], record()]]))
     assert "HISTORY_DUPLICATE_CLIENT_ORDER_ID" in report["issues"]
     denied(report)
+
+
+def test_unrelated_order_change_breaks_whole_account_history_consistency():
+    other = {**record(), "client_order_id": "other-1", "order_id": "other-broker"}
+    changed = {**other, "status": "FILLED"}
+    report = run(HistoryClient([
+        [record(), other],
+        [record(), changed],
+    ]))
+    assert "HISTORY_ACCOUNT_SNAPSHOT_CHANGED" in report["issues"]
+    assert report["target_record_consistent"] is False
+    denied(report)
+
+
+def test_missing_identity_on_unrelated_order_blocks_snapshot_proof():
+    other = {**record(), "client_order_id": "other-1", "order_id": None}
+    report = run(HistoryClient([[record(), other]]))
+    assert "HISTORY_ROW_IDENTITY_UNVERIFIED" in report["issues"]
+    denied(report)
+
+
+def test_history_order_reordering_does_not_fake_snapshot_change():
+    other = {**record(), "client_order_id": "other-1", "order_id": "other-broker"}
+    report = run(HistoryClient([
+        [record(), other],
+        [other, record()],
+    ]))
+    assert report["target_record_consistent"] is True
+    denied(report)
+
+
+def test_unrelated_order_missing_in_second_observation_is_inconsistent():
+    other = {**record(), "client_order_id": "other-1", "order_id": "other-broker"}
+    report = run(HistoryClient([
+        [record(), other],
+        [record()],
+    ]))
+    assert "HISTORY_ACCOUNT_SNAPSHOT_CHANGED" in report["issues"]
+    denied(report)
