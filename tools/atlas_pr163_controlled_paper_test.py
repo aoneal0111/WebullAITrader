@@ -1,0 +1,345 @@
+"""Explicit fresh Atlas equity PAPER test; never authorizes broker mutations.
+
+Run from a reviewed checkout. The parent passes only scoped broker credentials
+and selected read-only data settings to a child whose cwd and writable paths
+are new. The old account/campaign, normal launcher and release gate are not
+used or altered. Webull account and market-data access are observation-only;
+orders/fills in this test belong to the Atlas local simulator.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlparse
+
+MODULE = "tools.atlas_pr163_controlled_paper_test"
+PREFIX = "atlas-pr163-controlled-paper-"
+PROFILE = "CENT_DEFENSE_V4"
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+TRADING_KEYS = (
+    "WEBULL_TRADING_ACCOUNT_ID", "WEBULL_TRADING_APP_KEY",
+    "WEBULL_TRADING_APP_SECRET", "WEBULL_TRADING_API_BASE_URL",
+    "WEBULL_TRADING_STREAM_URL",
+)
+MARKET_KEYS = (
+    "WEBULL_MARKET_DATA_APP_KEY", "WEBULL_MARKET_DATA_APP_SECRET",
+    "WEBULL_MARKET_DATA_API_BASE_URL", "WEBULL_MARKET_DATA_STREAM_URL",
+)
+CREDENTIAL_KEYS = frozenset(TRADING_KEYS + MARKET_KEYS + (
+    "WEBULL_ACCOUNT_ID", "WEBULL_API_KEY", "WEBULL_API_SECRET",
+    "WEBULL_API_BASE_URL", "WEBULL_STREAM_URL", "WEBULL_TRADING_ENVIRONMENT",
+    "TRADING_ENVIRONMENT", "WEBULL_MARKET_DATA_ENVIRONMENT",
+    "MARKET_DATA_ENVIRONMENT", "MARKET_DATA_SYMBOLS",
+    "SEC_EDGAR_USER_AGENT", "ATLAS_SEC_EDGAR_USER_AGENT",
+    "NASDAQ_TRADE_HALTS_ENABLED",
+))
+OS_KEYS = frozenset((
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
+    "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "LANG", "LC_ALL",
+    "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+))
+PATHS = {
+    "AUTHORIZATION_DATABASE_PATH": "db/authorization.sqlite3",
+    "EXECUTION_DATABASE_PATH": "db/execution.sqlite3",
+    "MARKET_EVENT_DATABASE_PATH": "db/market-events.sqlite3",
+    "EMERGENCY_STOP_DATABASE_PATH": "db/emergency-stop.sqlite3",
+    "WARRIOR_FORWARD_CAPTURE_PATH": "db/forward-capture.sqlite3",
+    "TRADE_INTELLIGENCE_PATH": "db/experiences.sqlite3",
+    "ENTRY_OPPORTUNITY_VALUE_PATH": "research/entry-opportunity.jsonl",
+    "ADAPTIVE_ENTRY_RESEARCH_PATH": "research/adaptive-entry.jsonl",
+    "SCANNER_UNIVERSE_OBSERVABILITY_PATH": "research/scanner-universe.jsonl",
+    "DYNAMIC_MOMENTUM_DISCOVERY_PATH": "research/dynamic-momentum.jsonl",
+    "ATLAS_MEMORY_OBSERVABILITY_PATH": "research/memory.jsonl",
+    "CRYPTO_DISCOVERY_PATH": "research/crypto.jsonl",
+    "ATLAS_HISTORICAL_ENTRY_EXPERIMENT_PATH": "db/historical-experiment.sqlite3",
+    "ATLAS_LEARNING_OUTCOME_JOURNAL_PATH": "db/learning.sqlite3",
+    "ATLAS_EQUITY_PAPER_EXPERIMENT": "experiment/experiment.json",
+}
+FIXED = {
+    "BROKER_PROVIDER": "webull",
+    "TRADING_ENVIRONMENT": "PAPER",
+    "WEBULL_TRADING_ENVIRONMENT": "PAPER",
+    "LIVE_TRADING_ENABLED": "false",
+    "GROK_MODE": "OFF",
+    "ATLAS_GROK_PAPER_ENTRIES_ENABLED": "false",
+    "WARRIOR_FORWARD_PAPER_ENABLED": "true",
+    "QUICK_SCALPER_ENABLED": "true",
+    "ATLAS_DAILY_RESEARCH_ENABLED": "true",
+    "ATLAS_PAPER_CONTROLLER_ENABLED": "true",
+    "PAPER_SYMBOL_AUTHORIZATION_MODE": "DYNAMIC_WARRIOR_AND_QUICK_SCALPER",
+    "MARKET_DATA_STREAMING_ENABLED": "true",
+    "ATLAS_CRYPTO_SHARED_ALLOCATION_ENABLED": "false",
+    "ATLAS_CRYPTO_NATIVE_OBSERVER_ENABLED": "false",
+    "ATLAS_HISTORICAL_ENTRY_EXPERIMENT_ENABLED": "false",
+    "MAX_ORDER_NOTIONAL": "100",
+    "MAX_DAILY_NOTIONAL": "5000",
+    "MAX_QUANTITY_PER_SYMBOL": "10",
+    "MAX_OPEN_POSITIONS": "1",
+    "MAX_OPEN_ORDERS": "8",
+    "MAX_ORDER_RATE": "5",
+    "PYTHONNOUSERSITE": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+
+
+class ControlledPaperError(ValueError):
+    """Fixed, non-secret diagnostic code."""
+
+
+def build_environment(source, root: Path, *, smoke: bool = False) -> dict[str, str]:
+    """Do not inherit production paths, Grok credentials, or arbitrary flags."""
+    source = {str(k).upper(): str(v) for k, v in source.items() if v is not None}
+    trading = (source.get("WEBULL_TRADING_ENVIRONMENT", "").strip()
+               or source.get("TRADING_ENVIRONMENT", "").strip()).upper()
+    if trading != "PAPER" or source.get("LIVE_TRADING_ENABLED", "false").strip().lower() != "false":
+        raise ControlledPaperError("EXPLICIT_PAPER_AND_LIVE_OFF_REQUIRED")
+    if any(source.get(k, "").strip().upper() not in ("", "PAPER")
+           for k in ("TRADING_ENVIRONMENT", "WEBULL_TRADING_ENVIRONMENT")):
+        raise ControlledPaperError("CONFLICTING_TRADING_ENVIRONMENT")
+    root = root.resolve()
+    env = {k: v for k, v in source.items() if k in CREDENTIAL_KEYS | OS_KEYS}
+    env.update(FIXED)
+    env.update({k: str(root / v) for k, v in PATHS.items()})
+    env.update({k: str(root / v) for k, v in {
+        "HOME": "home", "USERPROFILE": "home", "APPDATA": "appdata",
+        "LOCALAPPDATA": "localappdata", "XDG_CONFIG_HOME": "config",
+        "XDG_CACHE_HOME": "cache", "TMP": "tmp", "TEMP": "tmp", "TMPDIR": "tmp",
+    }.items()})
+    env["PYTHONPATH"] = str(SOURCE_ROOT)
+    if smoke:
+        # The Python network-denial guard is for credential-free workers.
+        # Preserve scope shape but never supply real account IDs or secrets.
+        for key in ("WEBULL_ACCOUNT_ID", "WEBULL_API_KEY", "WEBULL_API_SECRET",
+                    "WEBULL_TRADING_ACCOUNT_ID", "WEBULL_TRADING_APP_KEY",
+                    "WEBULL_TRADING_APP_SECRET", "WEBULL_MARKET_DATA_APP_KEY",
+                    "WEBULL_MARKET_DATA_APP_SECRET"):
+            if env.get(key, "").strip():
+                env[key] = "offline-smoke-" + key.lower()
+        env.pop("SEC_EDGAR_USER_AGENT", None)
+        env.pop("ATLAS_SEC_EDGAR_USER_AGENT", None)
+        env["QT_QPA_PLATFORM"] = "offscreen"
+    return env
+
+
+def validate_configuration(env):
+    from app.configuration import load_configuration
+    from app.webull.client_factories import trading_configuration, market_data_configuration
+    from app.webull.request_audit import RequestIsolationGuard
+
+    config = load_configuration(env=env)
+    trading = trading_configuration(config)
+    data = market_data_configuration(config)
+    if (config.environment.value != "PAPER" or trading.environment.value != "PAPER"
+            or config.live_trading_enabled or config.broker_provider != "webull"
+            or config.grok_paper_entries_enabled or not config.daily_research_enabled
+            or not config.warrior_forward_paper_enabled or not config.quick_scalper_enabled
+            or not config.paper_controller_enabled or not config.market_data_streaming_enabled
+            or config.crypto_native_observer_enabled or config.crypto_shared_allocation_enabled):
+        raise ControlledPaperError("UNSAFE_CONTROLLED_CONFIGURATION")
+    if not all(str(v).strip() for v in (trading.account_id, trading.api_key, trading.api_secret,
+                                        data.api_key, data.api_secret)):
+        raise ControlledPaperError("WEBULL_READ_ONLY_CREDENTIALS_REQUIRED")
+    if trading.api_base_url.rstrip("/") != "https://api.sandbox.webull.com":
+        raise ControlledPaperError("TRADING_SANDBOX_ENDPOINT_REQUIRED")
+    if (urlparse(trading.stream_url).hostname != "data-api.sandbox.webull.com"
+            or urlparse(trading.stream_url).scheme not in {"wss", "mqtts"}):
+        raise ControlledPaperError("TRADING_SANDBOX_STREAM_REQUIRED")
+    sandbox = data.environment.value in {"TEST", "PAPER", "SANDBOX"}
+    production = data.environment.value in {"LIVE", "PRODUCTION"}
+    expected_api = "https://api.sandbox.webull.com" if sandbox else "https://api.webull.com"
+    expected_stream = "data-api.sandbox.webull.com" if sandbox else "data-api.webull.com"
+    if (not (sandbox or production) or data.api_base_url.rstrip("/") != expected_api
+            or urlparse(data.stream_url).hostname != expected_stream
+            or urlparse(data.stream_url).scheme not in {"wss", "mqtts"}):
+        raise ControlledPaperError("MARKET_DATA_SCOPE_ENDPOINT_MISMATCH")
+    if production and not all(env.get(k, "").strip() for k in MARKET_KEYS):
+        raise ControlledPaperError("SEPARATE_PRODUCTION_DATA_SCOPE_REQUIRED")
+    RequestIsolationGuard(trading, data)
+    return config
+
+
+def _write_receipt(path: Path, *, state: str, exclusive: bool = False) -> None:
+    payload = {
+        "scope": "FRESH_LOCAL_SIMULATOR_ONLY",
+        "state": state, "profile": PROFILE,
+        "broker_order_mutations_authorized": False,
+        "historical_recovery_authorized": False,
+        "operational_start_authorized": False,
+        "pid": os.getpid(), "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if exclusive:
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+    else:
+        temporary = path.with_suffix(".tmp")
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+
+
+def _claim_fresh_root(root: Path) -> Path:
+    if (root.is_symlink() or root.resolve() != root.absolute()
+            or not root.is_dir() or not root.name.startswith(PREFIX)
+            or Path.cwd().resolve() != root.resolve() or any(root.iterdir())):
+        raise ControlledPaperError("FRESH_SINGLE_USE_TEST_ROOT_REQUIRED")
+    receipt = root / "test-session.json"
+    _write_receipt(receipt, state="PREPARING", exclusive=True)
+    return receipt
+
+
+def _desktop(root: Path, *, smoke: bool) -> bool:
+    # Import the real desktop only after fresh-root/environment validation.
+    from app.equity_overhaul.paper_experiment import create
+    from app.composition.desktop import create_desktop_composition
+    from app.gui.runtime_ownership import acquire_runtime_ownership
+    from app.gui.app import _record_application_quit, _record_gui_ready
+    from app.gui.main_window import MainWindow
+    from app.logging_config import configure_logging
+    from PySide6.QtCore import QSettings, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    ownership = acquire_runtime_ownership(root / "test-runtime.lock")
+    if ownership is None:
+        raise ControlledPaperError("TEST_RUNTIME_ALREADY_OWNED")
+    with ownership:
+        create(root / "experiment", profile=PROFILE)
+        configure_logging()
+        application = QApplication([MODULE])
+        application.setApplicationName("Atlas Controlled PAPER Test")
+        application.setOrganizationName("Atlas Controlled PAPER Test")
+        composition = None
+        closed = False
+        try:
+            db = root / "db" / "paper-execution.sqlite3"
+            if db.exists() or db.is_symlink():
+                raise ControlledPaperError("EXISTING_TEST_LEDGER_REJECTED")
+            composition = create_desktop_composition(
+                paper_persistence_path=db,
+                operational_launcher=False,
+            )
+            if (composition.paper_trading_commands is None
+                    or composition.equity_paper_experiment is None
+                    or composition.daily_research is None):
+                raise ControlledPaperError("NATIVE_TEST_CAPTURE_OR_COMMANDS_MISSING")
+            application.aboutToQuit.connect(
+                lambda: _record_application_quit(composition.runtime_service)
+            )
+            # No crypto execution module is constructed in this equity-only run.
+            window = MainWindow(
+                composition.bus, composition.state_store, composition.runtime_service,
+                composition.trading_service, composition.order_command_factory,
+                chart_market_data_service=composition.chart_market_data_service,
+                chart_default_symbol=composition.chart_default_symbol,
+                warrior_forward_sidecar=composition.warrior_forward_sidecar,
+                settings=QSettings(str(root / "qt.ini"), QSettings.Format.IniFormat),
+            )
+            window.setWindowTitle("Atlas — CONTROLLED PAPER TEST (LOCAL SIMULATOR)")
+            window.show()
+            QTimer.singleShot(0, _record_gui_ready)
+            print("CONTROLLED_PAPER_DESKTOP_READY=TRUE", flush=True)
+            if smoke:
+                # No runtime START, broker connection or orders in the smoke.
+                QTimer.singleShot(0, application.quit)
+            else:
+                print("WEBULL_ORDER_MUTATIONS=DENIED; CLICK_START_FOR_LOCAL_PAPER_TEST", flush=True)
+            if composition.learning_collector is not None:
+                composition.learning_collector.start()
+            return_code = application.exec()
+        finally:
+            if composition is not None:
+                closed = bool(composition.close())
+        return return_code == 0 and closed
+
+
+def child(root: Path, *, smoke: bool) -> int:
+    receipt = _claim_fresh_root(root)
+    try:
+        env = build_environment(os.environ, root, smoke=smoke)
+        # A direct child invocation cannot smuggle arbitrary paths/options.
+        os.environ.clear()
+        os.environ.update(env)
+        for name in ("home", "appdata", "localappdata", "config", "cache", "tmp", "db", "research"):
+            (root / name).mkdir()
+        validate_configuration(env)
+        _write_receipt(receipt, state="SMOKE" if smoke else "ACTIVE")
+        if smoke:
+            from tools.atlas_pr161_offline_network_guard import deny_python_network
+            guard = deny_python_network()
+        else:
+            guard = nullcontext()
+        with guard:
+            clean = _desktop(root, smoke=smoke)
+        _write_receipt(receipt, state="CLOSED" if clean else "CLOSE_UNVERIFIED")
+        print("CONTROLLED_PAPER_CLOSE=" + ("CLEAN" if clean else "UNVERIFIED"), flush=True)
+        return 0 if clean else 1
+    except BaseException:
+        _write_receipt(receipt, state="FAILED")
+        raise
+
+
+def _source(credentials_file: Path) -> dict[str, str]:
+    from dotenv import dotenv_values
+    from app.configuration.environment import duplicate_dotenv_keys
+    if not credentials_file.is_file():
+        raise ControlledPaperError("EXPLICIT_CREDENTIALS_FILE_REQUIRED")
+    duplicates = duplicate_dotenv_keys(credentials_file)
+    if set(duplicates).intersection(CREDENTIAL_KEYS | {"LIVE_TRADING_ENABLED"}):
+        raise ControlledPaperError("DUPLICATE_SCOPED_CREDENTIAL_SETTINGS")
+    values = dotenv_values(credentials_file, interpolate=False)
+    # Process settings explicitly override the selected file, never another .env.
+    return {**{k: v for k, v in values.items() if v is not None}, **os.environ}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="Validate settings only; no broker or GUI")
+    mode.add_argument("--smoke", action="store_true", help="Offline real desktop open/close; never START")
+    mode.add_argument("--run", action="store_true", help="Open fresh local PAPER test GUI; START is manual")
+    mode.add_argument("--child-root", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--child-smoke", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--credentials-file", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.child_root is not None:
+            return child(args.child_root, smoke=args.child_smoke)
+        if args.credentials_file is None:
+            raise ControlledPaperError("EXPLICIT_CREDENTIALS_FILE_REQUIRED")
+        source = _source(args.credentials_file)
+        if args.check:
+            with tempfile.TemporaryDirectory(prefix=PREFIX) as name:
+                validate_configuration(build_environment(source, Path(name)))
+            print("CONTROLLED_PAPER_CONFIGURATION_VALIDATED")
+            return 0
+        root = Path(tempfile.mkdtemp(prefix=PREFIX)).resolve()
+        validate_configuration(build_environment(source, root))
+        env = build_environment(source, root, smoke=args.smoke)
+        print("CONTROLLED_PAPER_TEST_ROOT=" + str(root), flush=True)
+        command = [sys.executable, "-m", MODULE, "--child-root", str(root)]
+        if args.smoke:
+            command.append("--child-smoke")
+        return subprocess.run(command, cwd=root, env=env, check=False).returncode
+    except ControlledPaperError as exc:
+        print("CONTROLLED_PAPER_BLOCKED=" + str(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        # Never print credential payloads, SDK responses or arbitrary input.
+        print("CONTROLLED_PAPER_FAILED=" + type(exc).__name__, file=sys.stderr)
+        return 1
+    finally:
+        print("OPERATIONAL_START=NOT_AUTHORIZED", flush=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
