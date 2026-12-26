@@ -61,3 +61,27 @@ def test_real_command_composition_with_explicit_barrier_denies_mutations(tmp_pat
             composition.gateway.reconcile_temporal_validity()
     finally:
         composition.close()
+
+
+def test_command_composition_uses_locked_pre_mutation_denial_barrier():
+    composition = create_session_paper_composition(
+        operational_dispatch_barrier=UnissuedOperationalMutationBarrier(),
+        order_mutations_enabled=True,
+    )
+    try:
+        with pytest.raises(
+            RuntimeError, match="PR163_OPERATIONAL_DISPATCH_LEASE_NOT_ISSUED",
+        ):
+            composition.gateway.reconcile_temporal_validity()
+        assert composition.order_book.history() == ()
+    finally:
+        composition.close()
+
+
+def test_command_composition_rejects_untrusted_dispatch_callbacks():
+    with pytest.raises(
+        TypeError, match="ONLY_UNISSUED_OPERATIONAL_BARRIER_SUPPORTED",
+    ):
+        create_session_paper_composition(
+            operational_dispatch_barrier=lambda: None,
+        )
