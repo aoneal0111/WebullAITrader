@@ -104,10 +104,16 @@ class PaperOrderGateway:
         source: str = "desktop-paper-execution",
         durable_store: DurablePaperExecutionStore | None = None,
         order_mutations_enabled: bool = True,
+        operational_recovery: bool = False,
         maximum_processing_age_seconds: Decimal = (
             DEFAULT_MAXIMUM_PROCESSING_AGE_SECONDS
         ),
     ) -> None:
+        # Operational recovery is never permitted through a direct gateway
+        # constructor, even if it bypasses desktop/command composition.
+        # The legacy standalone simulator remains a separate test pathway.
+        if operational_recovery is not False:
+            raise RuntimeError("PR163_OPERATIONAL_GATEWAY_MUTATION_LEASE_NOT_AUTHORIZED")
         if not isinstance(order_book, PaperOrderBook):
             raise TypeError("order_book must be PaperOrderBook")
         if execution_engine is not None and (
