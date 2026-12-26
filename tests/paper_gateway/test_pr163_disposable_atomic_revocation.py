@@ -99,3 +99,39 @@ def test_production_paper_database_cannot_be_used(tmp_path):
     with pytest.raises(ValueError, match="DISPOSABLE_LEASE_FENCE_PATH_REQUIRED"):
         DisposableAtomicRevocationBarrier(candidate)
     assert not candidate.exists()
+
+
+def test_seed_generation_persists_after_connection_close_and_reopen(tmp_path):
+    directory = tmp_path / "atlas-pr163-lease-persist"
+    directory.mkdir()
+    path = directory / "lease-test.sqlite3"
+
+    DisposableAtomicRevocationBarrier(path)
+    with sqlite3.connect(path) as reader:
+        assert reader.execute(
+            "SELECT generation,account_id,campaign_id,startup_id "
+            "FROM simulated_fence WHERE id=1"
+        ).fetchone() == (0, "", "", "")
+
+    restarted = DisposableAtomicRevocationBarrier(path)
+    generation = restarted.revoke(
+        account_id="account-a", campaign_id="campaign-a",
+        startup_id="startup-a",
+    )
+    assert generation == 1
+    with sqlite3.connect(path) as reader:
+        assert reader.execute(
+            "SELECT generation,account_id,campaign_id,startup_id "
+            "FROM simulated_fence WHERE id=1"
+        ).fetchone() == (1, "account-a", "campaign-a", "startup-a")
+
+
+def test_reopening_disposable_fence_does_not_reset_generation(tmp_path):
+    barrier, scope = make(tmp_path)
+    restarted = DisposableAtomicRevocationBarrier(barrier.path)
+    with restarted.hold_hypothetical_dispatch(**scope) as report:
+        assert report["order_mutations_authorized"] is False
+    assert restarted.revoke(
+        account_id="account-a", campaign_id="campaign-b",
+        startup_id="startup-b",
+    ) == scope["generation"] + 1
