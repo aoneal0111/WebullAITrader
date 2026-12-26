@@ -122,7 +122,7 @@ def create_paper_trading_command_composition(
     # exists. Block operational recovery before authentication, persistence,
     # gateway construction or startup reconciliation. This is independent
     # of the GUI-level operational_launcher hard block.
-    if operational_recovery:
+    if operational_recovery is not False:
         raise RuntimeError(
             "PR163_OPERATIONAL_PAPER_MUTATION_LEASE_NOT_AUTHORIZED"
         )
