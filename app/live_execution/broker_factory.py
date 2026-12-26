@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from urllib.parse import urlparse
 
+from app.configuration.models import TradingEnvironment
 from app.live_execution.webull_adapter import WebullAdapter
 from app.live_scanner.transport import ReceiveTransportAdapter
 from app.webull.configuration import (
@@ -63,13 +64,32 @@ def _cfg(section, legacy):
 
 
 def build_webull_broker(
-    configuration, *, request_guard: RequestIsolationGuard | None = None
+    configuration,
+    *,
+    request_guard: RequestIsolationGuard | None = None,
+    pr163_read_only_recovery: bool = False,
 ) -> WebullAdapter:
-    """Build the existing Webull execution broker."""
+    """Build the existing execution broker, or an explicitly GET-only PAPER diagnostic.
+
+    Recovery inspection must not create or imply a production mutation lease.
+    The opt-in boundary is enforced at both transport dispatch and SDK POST.
+    """
+
+    if type(pr163_read_only_recovery) is not bool:
+        raise ValueError("PR163 recovery transport mode must be boolean")
+    trading = trading_configuration(configuration)
+    if pr163_read_only_recovery and (
+        configuration.environment is not TradingEnvironment.PAPER
+        or trading.environment is not TradingEnvironment.PAPER
+        or getattr(configuration, "live_trading_enabled", None) is not False
+        or trading.api_base_url.rstrip("/") != "https://api.sandbox.webull.com"
+    ):
+        raise ValueError("PR163_READ_ONLY_RECOVERY_REQUIRES_PAPER_SANDBOX")
+    recovery_options = (
+        {"pr163_read_only_recovery": True} if pr163_read_only_recovery else {}
+    )
 
     transport_logger = StructuredLogger(ConsoleSink())
-
-    trading = trading_configuration(configuration)
     isolation = request_guard or RequestIsolationGuard(
         trading, market_data_configuration(configuration)
     )
@@ -114,6 +134,7 @@ def build_webull_broker(
         request_guard=isolation,
         request_identity=isolation.identity(RequestService.TRADING),
         endpoint=trading.api_base_url,
+        **recovery_options,
     )
 
     transport = WebullBrokerTransport(
@@ -122,6 +143,7 @@ def build_webull_broker(
         None,
         transport_logger,
         utc_now,
+        **recovery_options,
     )
 
     return WebullAdapter(transport)
