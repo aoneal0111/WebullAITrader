@@ -7,7 +7,10 @@ from app.webull.health import ConnectionHealth, update_health
 from app.webull.serializers import order_request_payload, parse_cash, parse_fill, parse_order, parse_position
 
 class WebullBrokerTransport:
-    def __init__(self, configuration, http_client, auth, logger, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(self, configuration, http_client, auth, logger, clock=lambda: datetime.now(timezone.utc), *, pr163_read_only_recovery=False):
+        if type(pr163_read_only_recovery) is not bool:
+            raise ValidationError("PR163 recovery transport mode must be boolean")
+        self._pr163_read_only_recovery = pr163_read_only_recovery
         self.configuration = validate_configuration(configuration); self.http = http_client
         self.logger, self.clock = logger, clock; self.health = ConnectionHealth(); self._known = {}; self.__mutation_capability = None
     def bind_mutation_capability(self, capability):
@@ -92,6 +95,10 @@ class WebullBrokerTransport:
     def _connected(self):
         if not self.health.connected or not self.health.authenticated: raise map_error(ValueError("Webull transport is not connected"))
     def _authorize_mutation(self, capability):
+        # A bound adapter capability is not operational recovery authority.
+        # Deny before payload construction, connection checks, or SDK dispatch.
+        if self._pr163_read_only_recovery:
+            raise RuntimeError("PR163_BROKER_ORDER_MUTATIONS_NOT_AUTHORIZED")
         if self.__mutation_capability is None or capability is not self.__mutation_capability: raise PermissionError("execution mutation capability is required")
 def _items(value):
     if isinstance(value, list): return value
