@@ -68,6 +68,9 @@ from app.paper_trading.orders import (
     expire_order as transition_expire_order,
 )
 from app.paper_gateway.durable_store import DurablePaperExecutionStore
+from app.paper_gateway.pr163_operational_dispatch_barrier import (
+    UnissuedOperationalMutationBarrier,
+)
 from app.paper_gateway.order_validity import temporal_terminal_reason
 from app.performance_diagnostics import performance_diagnostics
 
@@ -105,7 +108,7 @@ class PaperOrderGateway:
         durable_store: DurablePaperExecutionStore | None = None,
         order_mutations_enabled: bool = True,
         operational_recovery: bool = False,
-        operational_dispatch_barrier: Callable[[], None] | None = None,
+        operational_dispatch_barrier: UnissuedOperationalMutationBarrier | None = None,
         maximum_processing_age_seconds: Decimal = (
             DEFAULT_MAXIMUM_PROCESSING_AGE_SECONDS
         ),
@@ -167,8 +170,8 @@ class PaperOrderGateway:
             and getattr(durable_store, "read_only", False) is True):
             raise RuntimeError("READ_ONLY_PAPER_STORE_CANNOT_MUTATE_GATEWAY")
         if (operational_dispatch_barrier is not None
-            and not callable(operational_dispatch_barrier)):
-            raise TypeError("operational_dispatch_barrier must be callable")
+            and type(operational_dispatch_barrier) is not UnissuedOperationalMutationBarrier):
+            raise TypeError("PR163_ONLY_UNISSUED_OPERATIONAL_BARRIER_SUPPORTED")
         # This is a denial-only integration seam until a trusted, durable
         # lease authority exists. No diagnostic/simulation is wired here.
         self._operational_dispatch_barrier = operational_dispatch_barrier
