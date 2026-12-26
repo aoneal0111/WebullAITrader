@@ -30,6 +30,9 @@ class PremarketProfilePriority(IntEnum):
     BACKGROUND = 3
 
 
+MIN_DISTINCT_NEGATIVE_CAPABILITY_PROBES = 3
+
+
 class PremarketHistoryCapability(StrEnum):
     UNKNOWN = "UNKNOWN"
     AVAILABLE = "AVAILABLE"
@@ -416,6 +419,7 @@ class ChartPremarketHistorySource:
         self._capability = PremarketHistoryCapability.UNKNOWN
         self._capability_reason: str | None = None
         self._capability_probe_attempts = 0
+        self._negative_capability_symbols: set[str] = set()
         self._capability_unavailable_latched = 0
         self._requests_suppressed_due_to_capability = 0
         self._profiles_unavailable = 0
@@ -484,10 +488,7 @@ class ChartPremarketHistorySource:
             status = PremarketVolumeProfileStatus.PROVIDER_UNAVAILABLE
         elif unique and not sessions:
             status = PremarketVolumeProfileStatus.EXTENDED_HOURS_HISTORY_UNAVAILABLE
-            self._set_capability(
-                PremarketHistoryCapability.UNAVAILABLE,
-                reason="successful M1 history contained no 04:00-09:29 ET bars",
-            )
+            self._observe_missing_premarket(normalized)
         else:
             status = PremarketVolumeProfileStatus.INSUFFICIENT_HISTORY
         if sessions:
@@ -516,21 +517,37 @@ class ChartPremarketHistorySource:
             self._profiles_unavailable += 1
         return self._capability_unavailable_result(normalized)
 
-    def _set_capability(
-        self, status: PremarketHistoryCapability, *, reason: str | None = None,
-    ) -> None:
-        changed = False
+    def _observe_missing_premarket(self, symbol: str) -> None:
+        """A sparse symbol is not evidence that the provider lacks this feature.
+
+        Stop probing after a bounded number of distinct nonempty negative
+        samples only while support is unknown. Observed extended-hours bars
+        establish support for this provider/runtime; later sparse symbols
+        cannot undo that evidence. No unavailable result authorizes an entry.
+        """
+        latched = False
         with self._lock:
-            if (
-                status is PremarketHistoryCapability.UNAVAILABLE
-                and self._capability is not PremarketHistoryCapability.UNAVAILABLE
-            ):
-                self._capability_unavailable_latched += 1
-                changed = True
-            elif status is not self._capability:
-                changed = True
+            if self._capability is PremarketHistoryCapability.UNKNOWN:
+                self._negative_capability_symbols.add(symbol)
+                if len(self._negative_capability_symbols) >= MIN_DISTINCT_NEGATIVE_CAPABILITY_PROBES:
+                    self._capability = PremarketHistoryCapability.UNAVAILABLE
+                    self._capability_reason = (
+                        f"bounded M1 history contained no 04:00-09:29 ET bars "
+                        f"across {MIN_DISTINCT_NEGATIVE_CAPABILITY_PROBES} distinct symbols"
+                    )
+                    self._capability_unavailable_latched += 1
+                    latched = True
+        if latched:
+            self._emit_capability()
+
+    def _set_capability(self, status: PremarketHistoryCapability) -> None:
+        # Only positive observed evidence calls this method. A positive result
+        # already in flight may also supersede an earlier negative latch.
+        with self._lock:
+            changed = status is not self._capability
             self._capability = status
-            self._capability_reason = reason
+            self._capability_reason = None
+            self._negative_capability_symbols.clear()
         if changed:
             self._emit_capability()
 

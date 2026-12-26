@@ -292,7 +292,7 @@ def test_extended_hours_missing_is_not_misrepresented_as_history():
     assert not result.extended_hours_detected
 
 
-def test_extended_hours_capability_latches_and_suppresses_second_symbol():
+def test_extended_hours_capability_latches_only_after_distinct_negative_samples():
     regular = Bar(
         "TEST", datetime(2026, 9, 24, 9, 30, tzinfo=ET), Decimal(100),
     )
@@ -301,21 +301,61 @@ def test_extended_hours_capability_latches_and_suppresses_second_symbol():
         service, request_counts=(120,), clock=lambda: AS_OF,
         provider_identity="WEBULL:paper:session-1",
     )
-    first = source("FIRST")
-    calls_after_probe = len(service.calls)
-    second = source("SECOND")
-    assert first.status is (
+    for symbol in ("FIRST", "first", "SECOND"):
+        assert source(symbol).status is (
+            PremarketVolumeProfileStatus.EXTENDED_HOURS_HISTORY_UNAVAILABLE
+        )
+        assert source.capability_status is PremarketHistoryCapability.UNKNOWN
+    assert source("THIRD").status is (
         PremarketVolumeProfileStatus.EXTENDED_HOURS_HISTORY_UNAVAILABLE
     )
-    assert second.status is (
+    calls_after_probe = len(service.calls)
+    assert source("FOURTH").status is (
         PremarketVolumeProfileStatus.EXTENDED_HOURS_HISTORY_UNAVAILABLE
     )
     assert source.capability_status is PremarketHistoryCapability.UNAVAILABLE
-    assert len(service.calls) == calls_after_probe
+    assert len(service.calls) == calls_after_probe == 4
     metrics = source.capability_metrics()
-    assert metrics.capability_probe_attempts == 1
+    assert metrics.capability_probe_attempts == 4
     assert metrics.capability_unavailable_latched == 1
     assert metrics.requests_suppressed_due_to_capability == 1
+    assert "3 distinct symbols" in metrics.reason
+
+
+def test_sparse_symbols_do_not_hide_available_history_or_erase_positive_evidence():
+    regular = Bar(
+        "TEST", datetime(2026, 9, 24, 9, 30, tzinfo=ET), Decimal(100),
+    )
+
+    class MixedHistory:
+        def load_historical_bars_strict(self, symbol, timeframe, *, count):
+            if symbol == "RICH":
+                return tuple(history())
+            if symbol == "ERROR":
+                raise RuntimeError("synthetic failure")
+            if symbol == "EMPTY":
+                return ()
+            return (regular,)
+
+    source = ChartPremarketHistorySource(
+        MixedHistory(), request_counts=(120,), clock=lambda: AS_OF,
+    )
+    assert source("SPARSE").status is (
+        PremarketVolumeProfileStatus.EXTENDED_HOURS_HISTORY_UNAVAILABLE
+    )
+    assert source("ERROR").status is PremarketVolumeProfileStatus.PROVIDER_UNAVAILABLE
+    assert source("EMPTY").status is PremarketVolumeProfileStatus.INSUFFICIENT_HISTORY
+    assert source.capability_status is PremarketHistoryCapability.UNKNOWN
+    assert source("RICH").status is PremarketVolumeProfileStatus.AVAILABLE
+    assert source.capability_status is PremarketHistoryCapability.AVAILABLE
+    for symbol in ("ONE", "TWO", "THREE", "FOUR"):
+        assert source(symbol).status is (
+            PremarketVolumeProfileStatus.EXTENDED_HOURS_HISTORY_UNAVAILABLE
+        )
+        assert source.capability_status is PremarketHistoryCapability.AVAILABLE
+    assert source("RICH").status is PremarketVolumeProfileStatus.AVAILABLE
+    assert source.capability_metrics().capability_unavailable_latched == 0
+    assert source.capability_metrics().requests_suppressed_due_to_capability == 0
 
 
 def test_new_provider_runtime_generation_may_probe_again():
@@ -327,7 +367,8 @@ def test_new_provider_runtime_generation_may_probe_again():
         first_service, request_counts=(120,), clock=lambda: AS_OF,
         provider_identity="WEBULL:paper:generation-1",
     )
-    first("TEST")
+    for symbol in ("TEST", "SECOND", "THIRD"):
+        first(symbol)
     assert first.capability_status is PremarketHistoryCapability.UNAVAILABLE
 
     second_service = PagedHistoryService(_session_pages())
@@ -350,7 +391,8 @@ def test_worker_does_not_queue_or_call_provider_after_capability_latch():
     source = ChartPremarketHistorySource(
         service, request_counts=(120,), clock=lambda: AS_OF,
     )
-    source("PROBE")
+    for symbol in ("PROBE", "NEXT", "FINAL"):
+        source(symbol)
     calls_after_probe = len(service.calls)
     shadow = PremarketRvolShadow()
     worker = PremarketProfileWorker(
