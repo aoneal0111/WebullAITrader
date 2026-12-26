@@ -157,7 +157,7 @@ class PaperOrderGateway:
         # Defence in depth: direct gateway construction must never bypass
         # the command-composition inspection firewall.
         if (order_mutations_enabled and durable_store is not None
-            and durable_store.read_only):
+            and getattr(durable_store, "read_only", False) is True):
             raise RuntimeError("READ_ONLY_PAPER_STORE_CANNOT_MUTATE_GATEWAY")
         self._order_mutations_enabled = order_mutations_enabled
         self._durable_store = durable_store
