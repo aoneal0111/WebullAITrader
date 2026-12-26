@@ -124,3 +124,80 @@ def test_sdk_failure_never_exposes_exception_or_order_details():
     report = run(Broken())
     assert "secret-api-token" not in str(report)
     denied(report)
+
+
+def test_bounded_pagination_finds_target_beyond_first_history_page():
+    first = [
+        {
+            **record(), "client_order_id": f"other-{index}",
+            "order_id": f"broker-{index}",
+        }
+        for index in range(100)
+    ]
+    client = HistoryClient([first, [record()], first, [record()]])
+    report = run(client, expected_order={
+        "client_order_id": "target-1", "symbol": "TEST",
+        "side": "SELL", "quantity": "10",
+    })
+    assert report["target_record_consistent"] is True
+    assert report["page_count"] == 4
+    assert len(client.calls) == 4
+    assert client.calls[1][1]["last_client_order_id"] == "other-99"
+    assert client.calls[3][1]["last_client_order_id"] == "other-99"
+    denied(report)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("symbol", "OTHER"), ("side", "BUY"),
+    ("quantity", "11"), ("quantity", "NaN"),
+])
+def test_expected_order_mismatch_never_attests_ack(field, value):
+    expected = {
+        "client_order_id": "target-1", "symbol": "TEST",
+        "side": "SELL", "quantity": "10",
+    }
+    if field == "quantity" and value == "NaN":
+        expected["quantity"] = value
+    else:
+        incorrect = record()
+        incorrect[field] = value
+        report = run(HistoryClient([[incorrect]]), expected_order=expected)
+        assert "HISTORY_EXPECTED_ORDER_MISMATCH" in report["issues"]
+        denied(report)
+        return
+    client = HistoryClient([[record()]])
+    report = run(client, expected_order=expected)
+    assert client.calls == []
+    assert "SANDBOX_HISTORY_SCOPE_UNVERIFIED" in report["issues"]
+    denied(report)
+
+
+def test_full_page_without_terminal_confirmation_never_proves_ack():
+    first = [
+        {**record(), "client_order_id": f"other-{index}"}
+        for index in range(100)
+    ]
+    # Even a valid target on the initial full page cannot be treated as
+    # a complete history observation when subsequent pagination is absent.
+    first[0] = record()
+    report = run(HistoryClient([first, RuntimeError("missing page")]))
+    assert report["target_record_consistent"] is False
+    denied(report)
+
+
+def test_cross_account_unrelated_history_row_blocks_comparison():
+    unrelated = {**record(), "client_order_id": "other-1",
+                 "account_id": "different-account"}
+    report = run(HistoryClient([[unrelated, record()]]))
+    assert "HISTORY_ROW_ACCOUNT_UNVERIFIED" in report["issues"]
+    denied(report)
+
+
+def test_duplicate_history_row_rejected_across_full_page_boundary():
+    first = [
+        {**record(), "client_order_id": f"other-{index}"}
+        for index in range(100)
+    ]
+    report = run(HistoryClient([first, [first[-1], record()]]))
+    assert "HISTORY_DUPLICATE_CLIENT_ORDER_ID" in report["issues"]
+    denied(report)
