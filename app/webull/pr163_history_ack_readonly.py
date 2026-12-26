@@ -59,7 +59,7 @@ def _records(raw: object) -> list[object] | None:
 def _inspect_page(
     records: list[object], *, account_id: str, target_id: str,
     expected_order: Mapping[str, object] | None,
-    seen: set[str],
+    seen: set[str], page_fingerprints: list[str],
 ) -> tuple[tuple[str, str] | None, str | None, str | None]:
     """Return candidate, last cursor, issue; reject all duplicates and cross-account rows."""
     candidate = None
@@ -75,6 +75,28 @@ def _inspect_page(
         if client_id in seen:
             return None, None, "HISTORY_DUPLICATE_CLIENT_ORDER_ID"
         seen.add(client_id)
+        # Record a sanitized, stable account-snapshot fingerprint for every
+        # row, including unrelated orders; never return order identities.
+        # If the SDK returns an unstable/missing row shape, refuse comparison.
+        if (not isinstance(item.get("order_id"), str)
+            or not item["order_id"].strip()
+            or item.get("status") not in (
+                "ACCEPTED", "FILLED", "PARTIALLY_FILLED", "CANCELLED",
+                "CANCELED", "REJECTED", "EXPIRED",
+            )
+            or not isinstance(item.get("symbol"), str)
+            or not item["symbol"].strip()
+            or item.get("side") not in ("BUY", "SELL")
+            or _quantity(item.get("quantity")) is None):
+            return None, None, "HISTORY_ROW_IDENTITY_UNVERIFIED"
+        page_fingerprints.append(json.dumps({
+            "client_order_id": client_id,
+            "order_id": item["order_id"],
+            "status": item["status"],
+            "symbol": item["symbol"],
+            "side": item["side"],
+            "quantity": str(_quantity(item["quantity"])),
+        }, sort_keys=True))
         cursor = client_id
         if client_id != target_id:
             continue
@@ -141,6 +163,7 @@ def inspect_sandbox_history_ack_get_only(
         cursor = None
         seen: set[str] = set()
         target = None
+        page_fingerprints: list[str] = []
         for page in range(_MAX_PAGES):
             try:
                 raw = history(
@@ -166,6 +189,7 @@ def inspect_sandbox_history_ack_get_only(
                 records, account_id=account_id,
                 target_id=target_client_order_id,
                 expected_order=expected_order, seen=seen,
+                page_fingerprints=page_fingerprints,
             )
             if issue:
                 return _blocked(issue, observation_count=observation + 1, page_count=total_pages)
@@ -179,7 +203,10 @@ def inspect_sandbox_history_ack_get_only(
                 if target is None:
                     return _blocked("HISTORY_TARGET_UNVERIFIED_OR_AMBIGUOUS",
                                     observation_count=observation + 1, page_count=total_pages)
-                observations.append(target)
+                account_digest = hashlib.sha256(
+                    json.dumps(sorted(page_fingerprints)).encode("utf-8"),
+                ).hexdigest()
+                observations.append((target, account_digest))
                 break
             if not last_id or last_id == cursor:
                 return _blocked("HISTORY_CURSOR_UNVERIFIED",
@@ -188,15 +215,18 @@ def inspect_sandbox_history_ack_get_only(
         else:
             return _blocked("HISTORY_PAGE_BOUND_REACHED",
                             observation_count=observation + 1, page_count=total_pages)
-    if observations[0] != observations[1]:
+    if observations[0][0] != observations[1][0]:
         return _blocked("HISTORY_REPEATED_OBSERVATIONS_CONFLICT",
+                        observation_count=2, page_count=total_pages)
+    if observations[0][1] != observations[1][1]:
+        return _blocked("HISTORY_ACCOUNT_SNAPSHOT_CHANGED",
                         observation_count=2, page_count=total_pages)
     report = _blocked("HISTORY_CONSISTENT_NOT_BROKER_ATTESTATION",
                       observation_count=2, page_count=total_pages)
     return {
         **report,
         "target_record_consistent": True,
-        "target_record_status": observations[0][1],
+        "target_record_status": observations[0][0][1],
         "broker_source_authenticated": False,
         "order_acknowledged": False,
     }
