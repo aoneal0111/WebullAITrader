@@ -149,3 +149,113 @@ def test_actual_desktop_default_factory_is_readonly_for_paper(monkeypatch):
     other = SimpleNamespace(environment=TradingEnvironment.TEST)
     assert factory(other) == "broker"
     assert calls[-1] == (other, {})
+
+
+def test_controlled_equity_navigation_uses_a_real_equity_adapter():
+    from app.assets import AssetType
+
+    class Runtime:
+        is_active = False
+
+        def start(self):
+            self.is_active = True
+            return True
+
+        def close(self):
+            self.is_active = False
+            return True
+
+    runtime = Runtime()
+    composition = SimpleNamespace(
+        runtime_service=runtime,
+        state_store=SimpleNamespace(snapshot=lambda: SimpleNamespace(positions=(), orders=())),
+        paper_order_book=None,
+    )
+    modules = launcher._equity_only_modules(composition)
+    assert set(modules.adapters) == {AssetType.EQUITY}
+    assert modules.maximum_active == 1
+    assert modules.status(AssetType.EQUITY) == "OFF"
+    assert modules.status(AssetType.CRYPTO) == "NOT AVAILABLE"
+    modules.activate(AssetType.EQUITY)
+    assert modules.status(AssetType.EQUITY) == "ACTIVE"
+    modules.deactivate(AssetType.EQUITY)
+    assert modules.status(AssetType.EQUITY) == "OFF"
+
+
+def test_asset_navigation_does_not_read_lifecycle_status_during_start():
+    from PySide6.QtWidgets import QApplication
+    from app.assets import AssetType
+    from app.gui.widgets.asset_navigation import AssetNavigation
+
+    app = QApplication.instance() or QApplication([])
+    reads = []
+
+    def status(asset):
+        reads.append(asset)
+        return "OFF"
+
+    modules = SimpleNamespace(maximum_active=1, status=status)
+    navigation = AssetNavigation(modules)
+    try:
+        assert navigation.status.text() == "Equity: OFF"
+        navigation.task = object()
+        navigation._task_asset = AssetType.EQUITY
+        navigation._task_start = True
+        reads.clear()
+        navigation.refresh()
+        assert reads == []
+        assert navigation.status.text() == "Equity: START REQUESTED"
+        assert not navigation.budget.isEnabled()
+    finally:
+        navigation.task = None
+        navigation.timer.stop()
+        navigation.close()
+
+
+def test_idle_qt_heartbeat_measures_each_timer_tick(monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from app.gui import state_bridge
+    from app.operations_core import OperationsBus, ApplicationStateStore
+
+    app = QApplication.instance() or QApplication([])
+    clock = [100.0]
+    monkeypatch.setattr(state_bridge, "perf_counter", lambda: clock[0])
+    recorded = []
+    diagnostics = SimpleNamespace(
+        record_component_duration=lambda name, duration, **kwargs: recorded.append((name, duration)),
+        set_pending_gui_updates=lambda value: None,
+        record_gui_refresh=lambda *args: None,
+    )
+    store = ApplicationStateStore(OperationsBus())
+    bridge = state_bridge.QtStateBridge(store, diagnostics=diagnostics)
+    try:
+        # No changes to the read model; the GUI timer still runs.
+        for _ in range(4):
+            clock[0] += 0.25
+            bridge._flush()
+        heartbeat = [duration for name, duration in recorded if name == "gui.event_loop_heartbeat"]
+        assert heartbeat == [250.0] * 4
+    finally:
+        bridge.close()
+        store.close()
+
+
+def test_observation_only_broker_status_is_not_order_authority():
+    from app.configuration import TradingEnvironment
+    from app.webull.startup_validation import RuntimeStartupValidator, TradingProbeState
+
+    configuration = SimpleNamespace(
+        environment=TradingEnvironment.PAPER, api_key="fake-key", api_secret="fake-secret",
+    )
+    broker = SimpleNamespace(
+        get_account=lambda: SimpleNamespace(status="ACTIVE"),
+        get_cash=lambda: SimpleNamespace(buying_power=100),
+        get_positions=lambda: (),
+    )
+    validator = RuntimeStartupValidator(
+        broker, configuration, None, paper_observation_only=True,
+    )
+    result = validator._validate_trading()
+    assert result.ready
+    assert result.paper_trading is TradingProbeState.READ_ONLY
+    assert result.paper_trading is not TradingProbeState.ENABLED
