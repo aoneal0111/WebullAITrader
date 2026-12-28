@@ -856,6 +856,8 @@ class PaperOrderGateway:
             available_volume=available_volume,
             timestamp=event.timestamp,
             last_trade_price=None,
+            bid_volume=payload.bid_size,
+            ask_volume=payload.ask_size,
         )
 
         with self._mutation():

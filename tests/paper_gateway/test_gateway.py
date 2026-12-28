@@ -203,3 +203,21 @@ def test_cancellation_rereads_fill_that_arrived_while_waiting_for_lock():
     assert order.filled_quantity == 3
     assert order.remaining_quantity == 7
     assert len(order.fills) == 1
+
+
+def test_gateway_buy_fill_uses_ask_size_even_when_bid_size_is_small():
+    book = PaperOrderBook()
+    gateway = PaperOrderGateway(book, clock=lambda: NOW)
+    placement = gateway.place_order(placement_request())
+    event = MarketEvent(
+        1, NOW, "AAPL", "webull", MarketEventType.QUOTE,
+        QuotePayload(bid=Decimal("99"), ask=Decimal("100"),
+                     bid_size=Decimal("1"), ask_size=Decimal("10")),
+        received_timestamp=NOW,
+    )
+    reports = gateway.process_market_event(event)
+    assert reports and reports[0].fills
+    order = book.get(placement.broker_order_id)
+    assert order.status is OrderStatus.FILLED
+    assert order.filled_quantity == Decimal("10")
+    assert order.average_fill_price == Decimal("100")

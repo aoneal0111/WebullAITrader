@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import datetime
+from decimal import Decimal, DecimalException
 from pathlib import Path
 import json
 import sqlite3
@@ -66,12 +67,16 @@ def audit(root: Path) -> dict:
             fill_at = _stamp(fill["timestamp"])
             fills.append(dict(time=fill_at.isoformat(), quantity=fill["quantity"],
                               price=fill["price"], commission=fill.get("commission"),
+                              slippage=fill.get("slippage"),
                               create_to_fill_ms=round((fill_at-at).total_seconds()*1000, 3)))
         groups[lifecycle].append(dict(order_id=order["order_id"], symbol=req["symbol"],
             strategy=meta.get("strategy_owner") or str(lifecycle).split("|")[0],
             strategy_family=meta.get("strategy_family"),
             side=req["side"], status=order["status"], reason=req.get("execution_reason") or meta.get("reason"),
             quantity=req["quantity"], filled_quantity=order["filled_quantity"],
+            order_type=req.get("order_type"), limit_price=req.get("limit_price"),
+            stop_price=req.get("stop_price"), structural_stop_price=req.get("structural_stop_price"),
+            recorded_risk_dollars=meta.get("risk_dollars"), stop_triggered=meta.get("stop_triggered"),
             created_at=at.isoformat(), updated_at=updated.isoformat(),
             average_fill_price=order.get("average_fill_price"), fills=fills))
     lifecycles = []
@@ -81,16 +86,44 @@ def audit(root: Path) -> dict:
         sells = [_stamp(fill["time"]) for item in orders if item["side"] == "SELL" for fill in item["fills"]]
         first_buy, first_sell = min(buys, default=None), min(sells, default=None)
         elapsed = round((first_sell-first_buy).total_seconds()*1000,3) if first_buy and first_sell else None
+        stop_fills = sorted(
+            (fill for item in orders if item["side"] == "SELL"
+             and (item["order_type"] == "STOP" or item["reason"] == "STOP")
+             for fill in item["fills"]),
+            key=lambda fill: _stamp(fill["time"]),
+        )
+        first_stop = _stamp(stop_fills[0]["time"]) if stop_fills else None
+        last_stop = _stamp(stop_fills[-1]["time"]) if stop_fills else None
+        # Quantity is actual net inventory within this lifecycle, not order size.
+        # Aggregate all fills at the same timestamp rather than inventing ordering.
+        remaining_after_first_stop = None
+        if first_stop is not None and not identity.startswith("UNATTRIBUTED:"):
+            remaining_after_first_stop = sum(
+                (Decimal(fill["quantity"]) * (1 if item["side"] == "BUY" else -1)
+                 for item in orders for fill in item["fills"]
+                 if _stamp(fill["time"]) <= first_stop), Decimal("0"))
+        stop_slippage = (
+            sum((Decimal(fill["slippage"]) * Decimal(fill["quantity"]) for fill in stop_fills),
+                Decimal("0"))
+            if stop_fills and all(fill["slippage"] is not None for fill in stop_fills)
+            else None
+        )
         lifecycles.append(dict(lifecycle_id=identity, symbol=orders[0]["symbol"], strategy=orders[0]["strategy"],
             first_buy_fill=first_buy.isoformat() if first_buy else None,
             first_sell_fill=first_sell.isoformat() if first_sell else None,
             first_buy_to_first_sell_ms=elapsed,
+            stop_fill_count=len(stop_fills),
+            first_stop_fill=first_stop.isoformat() if first_stop else None,
+            last_stop_fill=last_stop.isoformat() if last_stop else None,
+            first_stop_fill_to_last_stop_fill_ms=round((last_stop-first_stop).total_seconds()*1000,3) if first_stop and last_stop else None,
+            recorded_net_quantity_after_first_stop_timestamp=str(remaining_after_first_stop) if remaining_after_first_stop is not None else None,
+            recorded_stop_slippage_usd=str(stop_slippage) if stop_slippage is not None else None,
             chronology="NEGATIVE_INTERVAL" if elapsed is not None and elapsed < 0 else
                 "EXACT_SAME_LEDGER_TIME" if elapsed == 0 else "DISTINCT_LEDGER_TIMES" if elapsed is not None else "INCOMPLETE_PAIR",
             orders=orders))
     return dict(scope="CONTROLLED_LOCAL_PAPER_FILL_TIMING_V1", orders=len(payloads),
         lifecycle_count=len(lifecycles), timelines=lifecycles,
-        note="Recorded simulator fill times; no assertion of real market execution or decision timing.",
+        note="Recorded simulator fills; stop slippage is signed recorded per-share slippage times fill quantity, not a reconstruction from the final order request. Net quantity at first STOP timestamp includes all simultaneous fills. No assertion of real market execution or decision timing.",
         broker_order_mutations_authorized=False, operational_start_authorized=False)
 
 
@@ -101,7 +134,7 @@ def main():
     try:
         print(json.dumps(audit(args.root), indent=2))
         return 0
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+    except (OSError, ValueError, TypeError, KeyError, DecimalException, sqlite3.Error) as exc:
         print("CONTROLLED_FILL_AUDIT_UNVERIFIED=" + type(exc).__name__)
         return 1
 

@@ -26,6 +26,8 @@ class MarketQuote:
     available_volume: Decimal
     timestamp: datetime
     last_trade_price: Decimal | None = None
+    bid_volume: Decimal | None = None
+    ask_volume: Decimal | None = None
 
     def __post_init__(self) -> None:
         normalized_symbol = str(self.symbol).strip().upper()
@@ -51,6 +53,14 @@ class MarketQuote:
         if self.available_volume < ZERO:
             raise MatchingError("available_volume cannot be negative")
 
+        if (self.bid_volume is None) != (self.ask_volume is None):
+            raise MatchingError("both side volumes are required together")
+        if self.bid_volume is not None and any(
+            not value.is_finite() or value < ZERO
+            for value in (self.bid_volume, self.ask_volume)
+        ):
+            raise MatchingError("side volumes must be finite and nonnegative")
+
         if self.timestamp.tzinfo is None:
             raise MatchingError("timestamp must be timezone-aware")
 
@@ -61,6 +71,15 @@ class MarketQuote:
             raise MatchingError(
                 "last_trade_price must be positive when provided"
             )
+
+    def volume_for(self, side: OrderSide) -> Decimal:
+        """A sell consumes the bid, a buy the ask; legacy quotes share volume."""
+        if self.bid_volume is None:
+            return self.available_volume
+        if side is OrderSide.SELL:
+            return self.bid_volume
+        assert self.ask_volume is not None
+        return self.ask_volume
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +125,8 @@ def match_order(
     if remaining <= ZERO:
         raise MatchingError("order has no remaining quantity")
 
-    if quote.available_volume == ZERO:
+    available = quote.volume_for(order.request.side)
+    if available == ZERO:
         return _no_match(
             order,
             quote,
@@ -124,7 +144,7 @@ def match_order(
 
     filled_quantity = min(
         remaining,
-        quote.available_volume,
+        available,
     )
 
     reference_price = _reference_price(order, quote)

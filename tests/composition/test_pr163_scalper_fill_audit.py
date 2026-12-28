@@ -56,3 +56,30 @@ def test_audit_refuses_nonclosed_or_nonpaper_ledger(tmp_path):
     with sqlite3.connect(path) as db:db.execute("UPDATE metadata SET value='LIVE'")
     with pytest.raises(ValueError,match='PAPER_LEDGER'):
         audit(root)
+
+
+def test_audit_reports_partial_stop_duration_and_recorded_slippage(tmp_path):
+    root, path, _ = fixture(tmp_path)
+    with sqlite3.connect(path) as db:
+        buy = json.loads(db.execute("SELECT payload FROM orders WHERE order_id='b'").fetchone()[0])
+        buy["request"]["metadata"]["risk_dollars"] = "10"
+        buy["request"]["structural_stop_price"] = "9.50"
+        db.execute("UPDATE orders SET payload=? WHERE order_id='b'", (json.dumps(buy),))
+        sell = json.loads(db.execute("SELECT payload FROM orders WHERE order_id='s'").fetchone()[0])
+        sell["request"].update(order_type="STOP", stop_price="9.50")
+        first_at = datetime.fromisoformat(sell["fills"][0]["timestamp"])
+        sell["fills"] = [
+            dict(quantity="2", price="9.40", timestamp=first_at.isoformat(), slippage="0.10"),
+            dict(quantity="8", price="9.00", timestamp=(first_at+timedelta(seconds=60)).isoformat(), slippage="0.50"),
+        ]
+        sell["updated_at"] = sell["fills"][-1]["timestamp"]
+        db.execute("UPDATE orders SET payload=? WHERE order_id='s'", (json.dumps(sell),))
+    original = path.read_bytes()
+    cycle = audit(root)["timelines"][0]
+    assert cycle["first_stop_fill_to_last_stop_fill_ms"] == 60000
+    assert cycle["recorded_net_quantity_after_first_stop_timestamp"] == "8"
+    assert cycle["recorded_stop_slippage_usd"] == "4.20"
+    assert cycle["stop_fill_count"] == 2
+    assert next(o for o in cycle["orders"] if o["side"] == "BUY")["recorded_risk_dollars"] == "10"
+    assert next(o for o in cycle["orders"] if o["side"] == "SELL")["stop_price"] == "9.50"
+    assert path.read_bytes() == original
