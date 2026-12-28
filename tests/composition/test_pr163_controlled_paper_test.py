@@ -378,3 +378,24 @@ def test_unclean_close_does_not_claim_flat_or_complete_and_never_grants_authorit
     assert report["process_close"]=="UNVERIFIED"
     assert all(report[key] is False for key in report if key.endswith("_authorized"))
     assert json.loads((tmp_path/"controlled-session-summary.json").read_text())==report
+
+
+def test_native_sizing_launcher_is_explicit_bounded_and_rejects_untrusted_overrides(tmp_path):
+    from decimal import Decimal
+    source=settings(MAX_QUANTITY_PER_SYMBOL="999999",MAX_ORDER_NOTIONAL="999999999",
+                    MAX_DAILY_NOTIONAL="999999999",MAX_OPEN_POSITIONS="100")
+    old=launcher.build_environment(source,tmp_path)
+    assert old["MAX_QUANTITY_PER_SYMBOL"]=="10"
+    native=launcher.build_environment(source,tmp_path,native_sizing=True)
+    config=launcher.validate_configuration(native,native_sizing=True)
+    assert config.max_quantity_per_symbol==Decimal(10000)
+    assert config.max_order_notional==Decimal(25000)
+    assert config.max_daily_notional==Decimal(50000)
+    assert config.max_open_positions==1
+    assert not config.live_trading_enabled and not config.grok_paper_entries_enabled
+    with pytest.raises(launcher.ControlledPaperError,match="SIZING_LIMITS"):
+        launcher.validate_configuration(native)
+    with pytest.raises(launcher.ControlledPaperError,match="SIZING_LIMITS"):
+        launcher.validate_configuration({**native,"MAX_OPEN_POSITIONS":"2"},native_sizing=True)
+    with pytest.raises(launcher.ControlledPaperError):
+        launcher.build_environment(settings(LIVE_TRADING_ENABLED="true"),tmp_path,native_sizing=True)

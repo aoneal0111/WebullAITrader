@@ -94,11 +94,18 @@ FIXED = {
 }
 
 
+NATIVE_SIZING_ENV = {
+    'MAX_ORDER_NOTIONAL': '25000',
+    'MAX_DAILY_NOTIONAL': '50000',
+    'MAX_QUANTITY_PER_SYMBOL': '10000',
+}
+
+
 class ControlledPaperError(ValueError):
     """Fixed, non-secret diagnostic code."""
 
 
-def build_environment(source, root: Path, *, smoke: bool = False) -> dict[str, str]:
+def build_environment(source, root: Path, *, smoke: bool = False, native_sizing: bool = False) -> dict[str, str]:
     """Do not inherit production paths, Grok credentials, or arbitrary flags."""
     source = {str(k).upper(): str(v) for k, v in source.items() if v is not None}
     trading = (source.get("WEBULL_TRADING_ENVIRONMENT", "").strip()
@@ -111,6 +118,8 @@ def build_environment(source, root: Path, *, smoke: bool = False) -> dict[str, s
     root = root.resolve()
     env = {k: v for k, v in source.items() if k in CREDENTIAL_KEYS | OS_KEYS}
     env.update(FIXED)
+    if native_sizing:
+        env.update(NATIVE_SIZING_ENV)
     env.update({k: str(root / v) for k, v in PATHS.items()})
     env.update({k: str(root / v) for k, v in {
         "HOME": "home", "USERPROFILE": "home", "APPDATA": "appdata",
@@ -133,7 +142,7 @@ def build_environment(source, root: Path, *, smoke: bool = False) -> dict[str, s
     return env
 
 
-def validate_configuration(env):
+def validate_configuration(env, *, native_sizing: bool = False):
     from app.configuration import load_configuration
     from app.webull.client_factories import trading_configuration, market_data_configuration
     from app.webull.request_audit import RequestIsolationGuard
@@ -141,6 +150,11 @@ def validate_configuration(env):
     config = load_configuration(env=env)
     trading = trading_configuration(config)
     data = market_data_configuration(config)
+    expected = {**FIXED, **(NATIVE_SIZING_ENV if native_sizing else {})}
+    if any(getattr(config, key.lower()) != Decimal(expected[key]) for key in
+           ('MAX_ORDER_NOTIONAL', 'MAX_DAILY_NOTIONAL', 'MAX_QUANTITY_PER_SYMBOL',
+            'MAX_OPEN_POSITIONS', 'MAX_OPEN_ORDERS', 'MAX_ORDER_RATE')):
+        raise ControlledPaperError('CONTROLLED_SIZING_LIMITS_MISMATCH')
     if (config.environment.value != "PAPER" or trading.environment.value != "PAPER"
             or config.live_trading_enabled or config.broker_provider != "webull"
             or config.grok_paper_entries_enabled or not config.daily_research_enabled
@@ -178,10 +192,11 @@ def validate_configuration(env):
     return config
 
 
-def _write_receipt(path: Path, *, state: str, exclusive: bool = False) -> None:
+def _write_receipt(path: Path, *, state: str, exclusive: bool = False, native_sizing: bool = False) -> None:
     payload = {
         "scope": "FRESH_LOCAL_SIMULATOR_ONLY",
         "state": state, "profile": PROFILE,
+        "sizing_policy": "NATIVE_ACCOUNT_BOUNDED" if native_sizing else "TEN_SHARE_SAFETY_TRIAL",
         "broker_order_mutations_authorized": False,
         "historical_recovery_authorized": False,
         "operational_start_authorized": False,
@@ -201,13 +216,13 @@ def _write_receipt(path: Path, *, state: str, exclusive: bool = False) -> None:
         temporary.replace(path)
 
 
-def _claim_fresh_root(root: Path) -> Path:
+def _claim_fresh_root(root: Path, *, native_sizing: bool = False) -> Path:
     if (root.is_symlink() or root.resolve() != root.absolute()
             or not root.is_dir() or not root.name.startswith(PREFIX)
             or Path.cwd().resolve() != root.resolve() or any(root.iterdir())):
         raise ControlledPaperError("FRESH_SINGLE_USE_TEST_ROOT_REQUIRED")
     receipt = root / "test-session.json"
-    _write_receipt(receipt, state="PREPARING", exclusive=True)
+    _write_receipt(receipt, state="PREPARING", exclusive=True, native_sizing=native_sizing)
     return receipt
 
 
@@ -341,7 +356,7 @@ def _write_end_evidence(root: Path, composition, *, clean: bool, smoke: bool) ->
 
 
 def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
-             full_session: bool = False) -> bool:
+             full_session: bool = False, native_sizing: bool = False) -> bool:
     # Import the real desktop only after fresh-root/environment validation.
     from app.equity_overhaul.paper_experiment import create, CONTROLLED_FULL_SESSION_HOURS
     from app.composition.desktop import create_desktop_composition
@@ -358,7 +373,7 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
     with ownership:
         spec = create(root / "experiment", profile=PROFILE,
                       hours=CONTROLLED_FULL_SESSION_HOURS if full_session else 8,
-                      controlled_full_session=full_session)
+                      controlled_full_session=full_session, controlled_native_sizing=native_sizing)
         configure_logging()
         application = QApplication([MODULE])
         application.setApplicationName("Atlas Controlled PAPER Test")
@@ -409,6 +424,7 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
                 print("CONTROLLED_PAPER_PROFILE_ACTIVE=" + str(
                     composition.equity_paper_experiment.active()).upper(), flush=True)
                 print("CONTROLLED_PAPER_EQUITY_ONLY=TRUE", flush=True)
+                print("CONTROLLED_PAPER_SIZING=" + ("NATIVE_ACCOUNT_BOUNDED" if native_sizing else "TEN_SHARE_SAFETY_TRIAL"), flush=True)
                 print("CONTROLLED_PAPER_SESSION_HOURS=" + str(spec["limits"]["hours"]), flush=True)
                 print("CONTROLLED_PAPER_SESSION_EXPIRES_AT=" + spec["expires_at"], flush=True)
                 print("CRYPTO_MONITOR=" + ("READ_ONLY" if monitor_reader is not None else "ISOLATED"), flush=True)
@@ -433,18 +449,18 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
 
 
 def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
-          full_session: bool = False) -> int:
+          full_session: bool = False, native_sizing: bool = False) -> int:
     crypto_monitor_root = _crypto_monitor_root(crypto_monitor_root, smoke=smoke)
-    receipt = _claim_fresh_root(root)
+    receipt = _claim_fresh_root(root, native_sizing=native_sizing)
     try:
-        env = build_environment(os.environ, root, smoke=smoke)
+        env = build_environment(os.environ, root, smoke=smoke, native_sizing=native_sizing)
         # A direct child invocation cannot smuggle arbitrary paths/options.
         os.environ.clear()
         os.environ.update(env)
         for name in ("home", "appdata", "localappdata", "config", "cache", "tmp", "db", "research"):
             (root / name).mkdir()
-        validate_configuration(env)
-        _write_receipt(receipt, state="SMOKE" if smoke else "ACTIVE")
+        validate_configuration(env, native_sizing=native_sizing)
+        _write_receipt(receipt, state="SMOKE" if smoke else "ACTIVE", native_sizing=native_sizing)
         if smoke:
             from tools.atlas_pr161_offline_network_guard import deny_python_network
             guard = deny_python_network()
@@ -452,12 +468,12 @@ def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
             guard = nullcontext()
         with guard:
             clean = _desktop(root, smoke=smoke, crypto_monitor_root=crypto_monitor_root,
-                             full_session=full_session)
-        _write_receipt(receipt, state="CLOSED" if clean else "CLOSE_UNVERIFIED")
+                             full_session=full_session, native_sizing=native_sizing)
+        _write_receipt(receipt, state="CLOSED" if clean else "CLOSE_UNVERIFIED", native_sizing=native_sizing)
         print("CONTROLLED_PAPER_CLOSE=" + ("CLEAN" if clean else "UNVERIFIED"), flush=True)
         return 0 if clean else 1
     except BaseException:
-        _write_receipt(receipt, state="FAILED")
+        _write_receipt(receipt, state="FAILED", native_sizing=native_sizing)
         raise
 
 
@@ -485,31 +501,37 @@ def main(argv=None) -> int:
     parser.add_argument("--credentials-file", type=Path)
     parser.add_argument("--full-session", action="store_true",
                         help="Explicit 13-hour local PAPER session; existing risk and attempt limits unchanged")
+    parser.add_argument("--native-sizing", action="store_true",
+                        help="Separate bounded simulator trial using native account-based sizing; never authorizes broker orders")
     parser.add_argument("--crypto-monitor-root", type=Path,
                         help="Optional existing crypto PAPER research directory; RUN read-only, never control workers")
     args = parser.parse_args(argv)
     try:
         if args.child_root is not None:
             return child(args.child_root, smoke=args.child_smoke, crypto_monitor_root=args.crypto_monitor_root,
-                         full_session=args.full_session)
+                         full_session=args.full_session, native_sizing=args.native_sizing)
         monitor_root = _crypto_monitor_root(args.crypto_monitor_root, smoke=not args.run)
         if args.credentials_file is None:
             raise ControlledPaperError("EXPLICIT_CREDENTIALS_FILE_REQUIRED")
         source = _source(args.credentials_file)
         if args.check:
             with tempfile.TemporaryDirectory(prefix=PREFIX) as name:
-                validate_configuration(build_environment(source, Path(name)))
+                validate_configuration(build_environment(source, Path(name), native_sizing=args.native_sizing),
+                                       native_sizing=args.native_sizing)
             print("CONTROLLED_PAPER_CONFIGURATION_VALIDATED")
             return 0
         root = Path(tempfile.mkdtemp(prefix=PREFIX)).resolve()
-        validate_configuration(build_environment(source, root))
-        env = build_environment(source, root, smoke=args.smoke)
+        validate_configuration(build_environment(source, root, native_sizing=args.native_sizing),
+                               native_sizing=args.native_sizing)
+        env = build_environment(source, root, smoke=args.smoke, native_sizing=args.native_sizing)
         print("CONTROLLED_PAPER_TEST_ROOT=" + str(root), flush=True)
         command = [sys.executable, "-m", MODULE, "--child-root", str(root)]
         if args.smoke:
             command.append("--child-smoke")
         if args.full_session:
             command.append("--full-session")
+        if args.native_sizing:
+            command.append("--native-sizing")
         if monitor_root is not None:
             command.extend(["--crypto-monitor-root", str(monitor_root)])
         try:

@@ -36,6 +36,7 @@ class DecisionsPanel(QWidget):
                 "Outcome",
             )
         )
+        self._table.setColumnWidth(0, 130)
         self._table.set_empty_state(
             "No trading decisions",
             "Strategy decisions will appear here.",
@@ -67,13 +68,21 @@ class DecisionsPanel(QWidget):
         layout.addWidget(splitter)
         self._table.itemSelectionChanged.connect(self._emit_selection)
 
+    def set_crypto_evidence_mode(self) -> None:
+        self._table.set_empty_state(
+            'No dated crypto evidence',
+            'Worker signal observations and native paper ledger records appear here when available.',
+            icon='\u2726',
+        )
+        self._table.setToolTip('Worker snapshots and ledger timestamps; a signal is not an executed order.')
+
     def render(self, snapshot: DecisionsSnapshot) -> None:
         self._table.blockSignals(True)
         self._table.setRowCount(len(snapshot.rows))
         selected_row = None
         for row_index, row in enumerate(snapshot.rows):
             values = (
-                row.timestamp.astimezone().strftime("%H:%M:%S"),
+                row.timestamp.astimezone().strftime("%H:%M:%S.%f")[:-3],
                 row.strategy,
                 row.symbol,
                 row.action,
@@ -83,6 +92,9 @@ class DecisionsPanel(QWidget):
             for column_index, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setData(Qt.ItemDataRole.UserRole, row.decision_id)
+                if column_index == 0:
+                    item.setToolTip(row.timestamp.astimezone().isoformat(timespec='microseconds') +
+                                    ' · Recorded decision or evidence time, not necessarily fill time.')
                 if column_index in (3, 5):
                     item.setForeground(
                         QBrush(QColor(_decision_color(value)))

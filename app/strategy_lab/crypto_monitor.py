@@ -62,6 +62,20 @@ def read_ledger(path):
             open_positions=db.execute('SELECT COUNT(*) FROM trades WHERE is_open=1').fetchone()[0],
             open_lifecycle_realized_usd=finite(db.execute('SELECT COALESCE(SUM(realized_profit),0) FROM trades WHERE is_open=1').fetchone()[0]) if 'realized_profit' in columns else None,
             unrealized_usd=None,open_positions_counted_as_wins=False)
+        gross_win,gross_loss=db.execute(
+            'SELECT COALESCE(SUM(CASE WHEN close_profit_abs>0 THEN close_profit_abs ELSE 0 END),0),'
+            'COALESCE(SUM(CASE WHEN close_profit_abs<0 THEN -close_profit_abs ELSE 0 END),0)'
+            ' FROM trades WHERE is_open=0').fetchone()
+        result.update(closed_gross_win_usd=finite(gross_win),closed_gross_loss_usd=finite(gross_loss),
+            closed_profit_factor=finite(gross_win/gross_loss) if gross_loss>0 else None,
+            average_closed_win_usd=finite(gross_win/wins) if wins else None,
+            average_closed_loss_usd=finite(-gross_loss/losses) if losses else None,
+            closed_expectancy_usd=finite(net/count) if count else None)
+        if 'exit_reason' in columns:
+            result['closed_exit_reasons']=[dict(reason=str(reason or 'UNREPORTED')[:80],count=n,net_usd=finite(pnl))
+                for reason,n,pnl in db.execute(
+                    'SELECT exit_reason,COUNT(*),COALESCE(SUM(close_profit_abs),0)'
+                    ' FROM trades WHERE is_open=0 GROUP BY exit_reason ORDER BY COUNT(*) DESC LIMIT 30')]
         fields=[n for n in ('id','pair','amount','open_rate','close_rate','open_date','close_date',
                            'close_profit_abs','exit_reason','realized_profit','stop_loss','initial_stop_loss',
                            'stake_amount','enter_tag') if n in columns]

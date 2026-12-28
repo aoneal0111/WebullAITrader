@@ -99,9 +99,10 @@ def test_configuration_requires_recording_and_paper_with_live_and_grok_orders_of
     with pytest.raises(ValueError):configured(c,'LIVE')
 
 
-def test_real_desktop_wiring_caps_both_engines_and_capture(monkeypatch,tmp_path,historical_intelligence_artifact):
+@pytest.mark.parametrize('native_sizing',[False,True])
+def test_real_desktop_wiring_caps_both_engines_and_capture(monkeypatch,tmp_path,historical_intelligence_artifact,native_sizing):
     import app.composition.desktop as module
-    create(tmp_path/'trial');monkeypatch.setenv(ENV,str(tmp_path/'trial/experiment.json'))
+    create(tmp_path/'trial',profile='CENT_DEFENSE_V4' if native_sizing else 'LEGACY_V1',controlled_native_sizing=native_sizing);monkeypatch.setenv(ENV,str(tmp_path/'trial/experiment.json'))
     c=load_configuration({'WEBULL_TRADING_ENVIRONMENT':'PAPER','ATLAS_DAILY_RESEARCH_ENABLED':'true',
         'WARRIOR_FORWARD_PAPER_ENABLED':'true','QUICK_SCALPER_ENABLED':'true',
         'WARRIOR_FORWARD_CAPTURE_PATH':str(tmp_path/'capture.sqlite3'),'ALLOWED_SYMBOLS':'XYZ'})
@@ -110,8 +111,9 @@ def test_real_desktop_wiring_caps_both_engines_and_capture(monkeypatch,tmp_path,
     try:
         trial=graph.equity_paper_experiment
         assert trial.active()
-        assert graph.quick_scalper_runtime.risk_config.maximum_quantity==10
-        assert graph.warrior_forward_sidecar.strategy_config.risk.maximum_position_dollars==D(100)
+        assert trial.controlled_native_sizing is native_sizing
+        assert graph.quick_scalper_runtime.risk_config.maximum_quantity==(10000 if native_sizing else 10)
+        assert graph.warrior_forward_sidecar.strategy_config.risk.maximum_position_dollars==D(25000 if native_sizing else 100)
         assert graph.daily_research.journal.max_bytes==4*1024**3
         assert (tmp_path/'trial/recording-session.json').exists()
         assert graph.autonomous_paper_bridge.entry_qualification is not None
@@ -192,5 +194,60 @@ def test_controlled_full_session_manifest_tampering_is_rejected(tmp_path,mutatio
     elif mutation=='replace_marker':spec['controlled_full_session_policy']='UNKNOWN'
     elif mutation=='increase_attempts':spec['limits']['maximum_entry_attempts']=51
     else:spec['limits']['hours']=24
+    path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError):load(path,lambda:NOW)
+
+
+def test_explicit_native_sizing_retains_bounded_claims_and_old_profile(tmp_path):
+    from app.equity_overhaul.paper_experiment import CONTROLLED_NATIVE_LIMITS
+    from app.strategies.warrior_momentum.risk import size_execution_position
+    from app.strategies.warrior_momentum.configuration import RiskConfig
+
+    def setup(directory, native):
+        create(directory,lambda:NOW,profile='CENT_DEFENSE_V4',hours=13,
+               controlled_full_session=True,controlled_native_sizing=native)
+        path,spec=load(directory/'experiment.json',lambda:NOW)
+        p=PaperExperiment(path,spec,clock=lambda:NOW,timer=lambda:0)
+        p.capture_ready=lambda:True
+        p.bind(SimpleNamespace(_code={'WARRIOR_MOMENTUM_V1':'a'*64,'QUICK_SCALPER':'c'*64},
+            _configuration={'WARRIOR_MOMENTUM_V1':'b'*64,'QUICK_SCALPER':'d'*64}))
+        return p
+
+    native=setup(tmp_path/'native',True);bounded=setup(tmp_path/'small',False)
+    assert native.spec['limits']=={**CONTROLLED_NATIVE_LIMITS,'hours':13}
+    assert not native.account_sizing and native.controlled_native_sizing
+    size=size_execution_position(symbol='PMI',reference_price=D(10),risk_per_share=D('.05'),
+        account_equity=D(10000),buying_power=D(10000),allowed_symbols=frozenset({'PMI'}),config=RiskConfig())
+    assert size.approved and size.shares>10
+    graph=create_session_paper_composition()
+    try:
+        def order(p,qty,risk,scalper=False):
+            m={**metadata(p),'strategy_family':'MICRO_PULLBACK','risk_dollars':str(risk)}
+            if scalper:
+                m.update(strategy_owner='QUICK_SCALPER',strategy_family='QUICK_SCALP_STREAM',
+                    strategy_code_fingerprint='c'*64,strategy_configuration_fingerprint='d'*64)
+            req=placement(graph.order_command_factory,metadata=m)
+            return replace(req,order=replace(req.order,quantity=D(qty)))
+        assert not bounded.claim_order(order(bounded,100,5))
+        assert native.claim_order(order(native,100,5))
+        assert native.claim_order(order(native,100,5,scalper=True))
+        assert not native.claim_order(order(native,100,4))
+        assert not native.claim_order(order(native,10001,100))
+        assert not native.claim_order(order(native,100,101))
+        # Cumulative ledger stays bounded: 2 x $1k already reserved.
+        for _ in range(24):
+            assert native.claim_order(order(native,200,10))
+        assert not native.claim_order(order(native,100,5))
+    finally:graph.close()
+
+
+@pytest.mark.parametrize('mutation',['remove_marker','wrong_marker','larger_limit','grok_profile'])
+def test_native_sizing_manifest_requires_exact_opt_in_and_limits(tmp_path,mutation):
+    create(tmp_path,lambda:NOW,profile='CENT_DEFENSE_V4',controlled_native_sizing=True)
+    path=tmp_path/'experiment.json'; spec=json.loads(path.read_text())
+    if mutation=='remove_marker':spec.pop('controlled_native_sizing_policy')
+    elif mutation=='wrong_marker':spec['controlled_native_sizing_policy']='UNKNOWN'
+    elif mutation=='larger_limit':spec['limits']['maximum_quantity']=10001
+    else:spec['profile']='GROK_WARRIOR_V5'
     path.write_text(json.dumps(spec))
     with pytest.raises(ValueError):load(path,lambda:NOW)

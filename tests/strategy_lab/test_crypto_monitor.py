@@ -31,6 +31,8 @@ def test_independent_wallets_and_no_open_wins(tmp_path):
     for row in report['engines']:
         assert row['closed_trades']==2 and row['closed_win_rate']==.5
         assert row['closed_lifecycle_net_usd']==9 and row['open_lifecycle_realized_usd']==2
+        assert row['closed_profit_factor']==4 and row['closed_expectancy_usd']==4.5
+        assert row['average_closed_win_usd']==12 and row['average_closed_loss_usd']==-3
         assert row['open_positions']==1 and row['unrealized_usd'] is None
         assert row['working_orders']==1
     assert report['orders_sent']==0

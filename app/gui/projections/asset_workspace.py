@@ -4,7 +4,8 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
 from app.gui.models import (ActivityEntry, ActivitySnapshot, PositionsSnapshot, PositionManagementRow,
-    OrdersSnapshot, PortfolioDashboardSnapshot, WatchlistSnapshot, WatchlistRow)
+    OrdersSnapshot, PortfolioDashboardSnapshot, WatchlistSnapshot, WatchlistRow,
+    DecisionRow, DecisionDetail, DecisionsSnapshot)
 from app.read_models.orders import OrderReadModel, OrdersReadModelSnapshot
 
 
@@ -54,6 +55,8 @@ class MarketView:
     activity:ActivitySnapshot=ActivitySnapshot(())
     scanner:WatchlistSnapshot=WatchlistSnapshot(empty_title='Scanner unavailable',
         empty_detail='No market quote source attached.',scanner_status='NOT CONNECTED')
+    decisions:DecisionsSnapshot=DecisionsSnapshot()
+    decision_details:tuple[DecisionDetail,...]=()
 
 
 def portfolio(*,cash=None,realized=None,positions=None,orders=None):
@@ -63,6 +66,79 @@ def portfolio(*,cash=None,realized=None,positions=None,orders=None):
         ('Equity','--'),('Cash',money(cash)),('Buying Power','--'),
         ('Unrealized P/L','--'),('Realized P/L',money(realized,signed=True)),
         ('Open Positions',text(positions)),('Exposure','--'),('Working Orders',text(orders)))),())
+
+
+def crypto_decision_evidence(bot, telemetry, checked_at, *, available):
+    """Dated worker observations and ledger lifecycle evidence, not inferred orders.
+
+    Source signals are snapshots (not proof of dispatch); open/closed rows are
+    ledger records (not invented model confidence or execution timestamps).
+    """
+    if not available:
+        return (), ()
+    rows, details = [], []
+    wallet = text(bot.get('work') or bot.get('label'))
+    label = text(bot.get('label'))
+
+    def add(identity, at, symbol, action, reasoning, outcome, *, qty='--',
+            order_id='--', risk='--', lifecycle=()):
+        if at is None or not symbol or symbol == '--':
+            return
+        if any(row.decision_id == identity for row in rows):
+            return
+        rows.append(DecisionRow(at, label, symbol, action, '--', reasoning,
+                                risk, qty, order_id, outcome, identity))
+        details.append(DecisionDetail(identity, f'{action} {symbol}', '--', reasoning,
+                                      risk, qty, order_id, lifecycle, outcome))
+
+    for item in bot.get('holdings', ()):
+        at = stamp(item.get('open_date'))
+        symbol = text(item.get('pair'))
+        identity = f'{wallet}:open:{item.get("id", symbol)}:{at}'
+        add(identity, at, symbol, 'POSITION OPEN',
+            f'Native paper ledger records an open lifecycle. Entry tag: {text(item.get("enter_tag"))}; '
+            f'entry price: {price(item.get("open_rate"))}. Open date is a ledger timestamp, not a fill timestamp.',
+            'LEDGER OPEN', qty=text(item.get('amount')),
+            risk=f'Stored stop: {price(item.get("stop_loss"))}',
+            lifecycle=('Open ledger record', 'Position still recorded as open'))
+    for item in bot.get('closed', ()):
+        at = stamp(item.get('close_date'))
+        symbol = text(item.get('pair'))
+        identity = f'{wallet}:closed:{item.get("id", symbol)}:{at}'
+        add(identity, at, symbol, 'POSITION CLOSED',
+            f'Native paper ledger exit reason: {text(item.get("exit_reason"))}; '
+            f'net P/L: {money(item.get("close_profit_abs"), signed=True)}.',
+            'LEDGER CLOSED', qty=text(item.get('amount')),
+            lifecycle=('Closed ledger record', 'Historical lifecycle only'))
+    for item in bot.get('orders', ()):
+        at = stamp(item.get('order_date'))
+        symbol = text(item.get('symbol'))
+        oid = text(item.get('order_id'))
+        if oid == '--':
+            continue
+        add(f'{wallet}:order:{oid}', at, symbol, text(item.get('ft_order_side')).upper()+' ORDER',
+            f'Native paper ledger working order; type: {text(item.get("order_type"))}; '
+            f'filled: {text(item.get("filled"))}; remaining: {text(item.get("remaining"))}.',
+            'WORKING', qty=text(item.get('amount')), order_id=oid,
+            lifecycle=('Observed working order',))
+    observed = stamp(telemetry.get('updated_at'))
+    checked = stamp(checked_at)
+    if observed is not None and checked is not None and 0 <= (checked-observed).total_seconds() <= 90:
+        for pair, market in telemetry.get('markets', {}).items():
+            source = market.get('source') or {}
+            reason = text(source.get('state'))
+            if reason == '--':
+                continue
+            ready = market.get('ready') is True
+            action = ('BUY SIGNAL' if source.get('buy') == 1 else 'NO BUY SIGNAL' if source.get('buy') == 0 else 'SOURCE STATE') if ready else 'NOT READY'
+            add(f'{wallet}:source:{pair}', observed, text(pair), action,
+                f'Worker source state: {reason}. Completed candle: {text(market.get("candle_closed_at"))}. '
+                f'Entry tag: {text(source.get("enter_tag"))}. Indicators: {text(source.get("entry_inputs"))}. '
+                'This is the latest worker observation, not an order or a fill.',
+                'SIGNAL OBSERVED' if ready else 'NOT READY',
+                lifecycle=('Worker snapshot', 'Dispatch not inferred'))
+    rows.sort(key=lambda row: (row.timestamp, row.decision_id), reverse=True)
+    return tuple(rows), tuple(details)
 
 
 def crypto_view(bot,checked_at):
@@ -166,13 +242,15 @@ def crypto_view(bot,checked_at):
         notice=(f'{label} · PAPER · {health}. Selected wallet. Native balances; marks may be completed-candle estimates. '
             'Stop retains holdings and stops exit management. '+('Entries paused.' if bot.get('pause_new_entries') else 'Entries not paused.'))
     else:notice+=' Worker display telemetry: '+text(bot.get('workspace_telemetry_state','UNAVAILABLE'))+'.'
+    decision_rows, decision_details = crypto_decision_evidence(bot, telemetry, checked_at, available=available)
     return MarketView(notice,state,'WORKER MARKS' if telemetry else 'RECENT CANDLES' if live else health,'PAPER SIMULATOR',
         PortfolioDashboardSnapshot(tuple(metrics.items()),()),
         PositionsSnapshot(tuple(rows),tuple(management),tuple(closed)),OrdersSnapshot(tuple(order_rows),updated_at=tuple(updates)),
         OrdersReadModelSnapshot(tuple(models)),ActivitySnapshot(tuple(events)),
         WatchlistSnapshot(rows=tuple(scanner_rows),empty_title='Worker display telemetry unavailable',
             empty_detail=f"Fresh pairs: {text(bot.get('fresh_ready_pairs'))}. {conditions or 'No source-condition snapshot.'}",
-            scanner_status=health,candidate_count=len(scanner_rows)))
+            scanner_status=health,candidate_count=len(scanner_rows)),
+        decisions=DecisionsSnapshot(decision_rows), decision_details=decision_details)
 
 
 

@@ -294,7 +294,7 @@ def create_desktop_composition(
             status=daily_research.journal.status()
             return status['writer_alive'] and status['evidence_complete'] and not status['closed']
         equity_experiment.capture_ready=capture_ready
-        if not equity_experiment.account_sizing:
+        if not (equity_experiment.account_sizing or equity_experiment.controlled_native_sizing):
             warrior_strategy_config = replace(warrior_strategy_config, risk=replace(warrior_strategy_config.risk,
                 configured_per_trade_risk=min(warrior_strategy_config.risk.configured_per_trade_risk, Decimal('1')),
                 maximum_quantity=min(warrior_strategy_config.risk.maximum_quantity, 10),

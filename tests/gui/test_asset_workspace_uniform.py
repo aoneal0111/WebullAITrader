@@ -124,3 +124,43 @@ def test_crypto_price_precision_is_preserved_in_shared_orders_and_positions(appl
         assert page.view.positions.management[0].current_stop=='$0.000019'
         assert page.orders._orders_table.item(0,6).text()=='0.00003'
     finally:page.close();page.footer.deleteLater();page.status_bar.deleteLater();page.deleteLater()
+
+
+def test_crypto_decisions_are_wallet_scoped_dated_evidence_not_fabricated_orders(application):
+    data=report()
+    a=data['engines'][0]
+    a['workspace_telemetry']={
+        'updated_at':data['checked_at'],
+        'markets':{'BTC/USD':{'ready':True,'source':{'state':'SOURCE_BUY_SIGNAL','buy':1,
+            'entry_inputs':{'rsi':20}}},'ETH/USD':{'ready':True,'source':{'state':'NO_SOURCE_BUY_SIGNAL','buy':0}},
+            'SOL/USD':{'ready':False,'source':{'state':'WARMUP','buy':1}}}
+    }
+    page=AssetWorkspace(AssetType.CRYPTO,reader=Reader(),crypto_worker_controls=False)
+    try:
+        page.results.put((data,None));page.poll()
+        rows=page.view.decisions.rows
+        assert {r.action for r in rows}=={'POSITION OPEN','POSITION CLOSED','SELL ORDER','BUY SIGNAL','NO BUY SIGNAL','NOT READY'}
+        assert all(r.confidence=='--' for r in rows)
+        signal=next(r for r in rows if r.action=='BUY SIGNAL')
+        assert signal.order_id=='--' and signal.outcome=='SIGNAL OBSERVED'
+        page.select_market_decision(signal.decision_id)
+        assert 'not an order or a fill' in page.decisions._reasoning.text()
+        assert page.decisions._table.rowCount()==len(rows)==page.dashboard.decisions_panel._table.rowCount()
+        page.render_cached()
+        assert page._selected_market_decision==signal.decision_id
+        page.wallet.setCurrentIndex(1)
+        assert page.decisions._table.rowCount()==0 and page._selected_market_decision is None
+        assert page.controller is None
+    finally:page.close();page.footer.deleteLater();page.status_bar.deleteLater();page.deleteLater()
+
+
+def test_crypto_stale_worker_telemetry_never_creates_current_decisions():
+    data=report();a=data['engines'][0]
+    a['workspace_telemetry']={'updated_at':'2026-11-13T10:00:00+00:00',
+        'markets':{'BTC/USD':{'ready':True,'source':{'state':'SOURCE_BUY_SIGNAL','buy':1}}}}
+    view=crypto_view(a,data['checked_at'])
+    assert all(r.action!='BUY SIGNAL' for r in view.decisions.rows)
+    a['workspace_telemetry']['updated_at']=data['checked_at'];a['container_running']=False
+    stopped=crypto_view(a,data['checked_at'])
+    assert {r.action for r in stopped.decisions.rows}=={'POSITION OPEN','POSITION CLOSED','SELL ORDER'}
+    assert not crypto_view({**a,'read_error':'ValueError'},data['checked_at']).decisions.rows

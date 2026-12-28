@@ -14,7 +14,7 @@ from app.gui.widgets.activity_panel import ActivityPanel
 from app.gui.widgets.decisions_panel import DecisionsPanel
 from app.gui.widgets.watchlist_panel import WatchlistPanel
 from app.gui.widgets.global_status_bar import GlobalStatusBar
-from app.gui.models import RuntimeSnapshot, DecisionsSnapshot
+from app.gui.models import RuntimeSnapshot
 from app.gui.models.runtime import RuntimeState
 from app.gui.projections.asset_workspace import crypto_view, derivative_view, text
 
@@ -85,6 +85,11 @@ class AssetWorkspace(QWidget):
         self.positions=PositionsPanel();self.orders=OrdersPage(
             price_formatter=(lambda value:price(value,currency=False)) if asset is AssetType.CRYPTO else None)
         self.activity=ActivityPanel();self.decisions=DecisionsPanel();self.scanner=WatchlistPanel();self.replay=ReplayPage()
+        self._selected_market_decision=None
+        for panel in (self.decisions,self.dashboard.decisions_panel):
+            panel.decision_selected.connect(self.select_market_decision)
+            if asset is AssetType.CRYPTO:
+                panel.set_crypto_evidence_mode()
         if asset is AssetType.CRYPTO:
             self.scanner._table.setColumnWidth(1,110);self.scanner._table.setColumnWidth(3,130)
         self.settings=QWidget();settings_layout=QVBoxLayout(self.settings)
@@ -233,7 +238,14 @@ class AssetWorkspace(QWidget):
         if self.asset is AssetType.CRYPTO and 0<=index<len(bots):
             import json
             settings=(bots[index].get('workspace_telemetry') or {}).get('strategy_settings',{})
-            self.source_detail.setText(view.notice+'\n\nNative strategy settings:\n'+json.dumps(settings,indent=2,default=str))
+            bot=bots[index]
+            performance={key:bot.get(key) for key in ('closed_trades','closed_win_rate','closed_profit_factor',
+                'average_closed_win_usd','average_closed_loss_usd','closed_expectancy_usd','closed_exit_reasons')}
+            health={key:bot.get(key) for key in ('checkpoint_age_seconds','workspace_telemetry_state',
+                'fresh_ready_pairs','source_states','entry_reviews')}
+            self.source_detail.setText(view.notice+'\n\nWorker health:\n'+json.dumps(health,indent=2,default=str)
+                +'\n\nClosed trade performance (native ledger):\n'+json.dumps(performance,indent=2,default=str)
+                +'\n\nNative strategy settings:\n'+json.dumps(settings,indent=2,default=str))
 
     def render_view(self,view):
         if view is None:
@@ -260,7 +272,7 @@ class AssetWorkspace(QWidget):
         self.activity.render(view.activity);self.dashboard.operations_activity_panel.render(view.activity)
         self.operator.positions.render(view.positions);self.operator.orders.render(view.orders)
         self.operator.portfolio_intelligence.render(view.portfolio)
-        self.decisions.render(DecisionsSnapshot());self.dashboard.decisions_panel.render(DecisionsSnapshot())
+        self.render_market_decisions()
         self.scanner.render(view.scanner);ws.render(view.scanner)
         ws.trade_intelligence._lifecycle_empty.setText(view.notice)
         selected=ws.positions_panel.selected_symbol
@@ -281,6 +293,22 @@ class AssetWorkspace(QWidget):
                 panel._protection_detail.setText('No account inventory snapshot available')
         if self.asset is AssetType.CRYPTO:self.update_controls()
         self.view_changed.emit(view)
+
+    def select_market_decision(self, decision_id):
+        self._selected_market_decision=decision_id
+        self.render_market_decisions()
+
+    def render_market_decisions(self):
+        from dataclasses import replace
+        snapshot=self.view.decisions
+        details={item.decision_id:item for item in self.view.decision_details}
+        selected=details.get(self._selected_market_decision)
+        if selected is None and snapshot.rows:
+            selected=details.get(snapshot.rows[0].decision_id)
+        self._selected_market_decision=selected.decision_id if selected else None
+        snapshot=replace(snapshot,selected=selected)
+        for panel in (self.decisions,self.dashboard.decisions_panel):
+            panel.render(snapshot)
 
     def show_position(self,symbol):
         if not hasattr(self,'view'):return
