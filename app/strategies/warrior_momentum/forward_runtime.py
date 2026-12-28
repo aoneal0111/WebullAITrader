@@ -340,6 +340,7 @@ class _PaperState:
     profit_harvest_stage: int = 0
     pending_profit_harvest_role: str | None = None
     entry_fill_recorded: bool = False
+    position_strategy_observed_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -875,6 +876,7 @@ class WarriorForwardCaptureService:
         downstream_clear_reason: str | None = None
         prebridge_reasons: tuple[str, ...] = ()
         competition_evidence = None
+        position_strategy_evidence = {}
         self._remember_latest_observation(symbol, value, account)
         with _service_stage("execution_price_path", symbol=symbol):
             self._observe_execution_price_path(value)
@@ -959,8 +961,20 @@ class WarriorForwardCaptureService:
                         runtime=self.runtime, completed=completed)
                     candidate = _bind_decision_generation(candidate, value)
                 else:
-                    selected = self._taxonomy_execution_bridge.select_paper_candidate(
-                        value, candidate, self.capture_config.quote_stale_after_seconds)
+                    if self.config.taxonomy_paper_competition_enabled and symbol in self._paper:
+                        # The original native manager remains the sole order
+                        # owner. Sample evidence from the same discovery pass.
+                        def observe_position(batch, context):
+                            evidence = self._position_strategy_snapshot(
+                                symbol, candidate, batch, context.decision_cutoff)
+                            if evidence is not None:
+                                position_strategy_evidence.update(evidence)
+                        selected = self._taxonomy_execution_bridge.select_paper_candidate(
+                            value, candidate, self.capture_config.quote_stale_after_seconds,
+                            position_observer=observe_position)
+                    else:
+                        selected = self._taxonomy_execution_bridge.select_paper_candidate(
+                            value, candidate, self.capture_config.quote_stale_after_seconds)
                     if self.runtime.technical_entry_signal(candidate) is None:
                         candidate = selected
             except Exception:
@@ -1649,7 +1663,8 @@ class WarriorForwardCaptureService:
         records.extend(self._evidence_records(value))
         records.append(_discovery_record(value, assessed))
         decision_record = _decision_record(value, assessed, completed, features,
-            competition_evidence=competition_evidence)
+            competition_evidence=competition_evidence,
+            position_strategy_evidence=position_strategy_evidence or None)
         records.append(decision_record)
         if create_latched_shadow and self._latched_shadow is not None:
             records.extend(self._latched_shadow.create(
@@ -4916,6 +4931,33 @@ class WarriorForwardCaptureService:
             # Diagnostics are strictly observational and cannot affect exits.
             return
 
+    def _position_strategy_snapshot(self, symbol, candidate, batch, cutoff):
+        """Read contemporary evidence only; never change trade ownership.
+
+        Sample at most once per five seconds per lifecycle. An explicit
+        current quantity is required: remembered remaining shares alone may
+        be stale after a stop fill or while an entry is still working.
+        """
+        state = self._paper.get(symbol)
+        if (state is None or not state.authoritative_position_seen
+                or state.remaining <= 0 or cutoff < state.signal.timestamp
+                or self._paper_position_quantity_source is None):
+            return None
+        previous = state.position_strategy_observed_at
+        if previous is not None and cutoff < previous + timedelta(seconds=5):
+            return None
+        state.position_strategy_observed_at = cutoff
+        if self._paper_position_quantity_source(symbol) != state.remaining:
+            return None
+        from .position_strategy_review import build_position_strategy_snapshot
+        return build_position_strategy_snapshot(
+            symbol=symbol, lifecycle_id=lifecycle_identity(state.signal),
+            signal=state.signal, entry_price=state.entry_price,
+            remaining=state.remaining, current_stop=state.stop, cutoff=cutoff,
+            exit_evidence=state.latest_exit_evidence,
+            native_setup=candidate.setup if candidate.timestamp <= cutoff else None,
+            batch=batch)
+
     def _capture_exit_evidence(
         self, state: _PaperState, value: PointInTimeObservation,
     ) -> None:
@@ -7901,7 +7943,8 @@ def _bounded_reason(value: str) -> str:
     return "OTHER"
 
 
-def _decision_record(value, candidate, completed, features, *, competition_evidence=None) -> CaptureRecord:
+def _decision_record(value, candidate, completed, features, *, competition_evidence=None,
+                     position_strategy_evidence=None) -> CaptureRecord:
     from .setup_diagnostics import production_setup_diagnostics
 
     observation = value.observation
@@ -7982,6 +8025,8 @@ def _decision_record(value, candidate, completed, features, *, competition_evide
     }
     if competition_evidence is not None:
         payload["strategy_competition"] = competition_evidence
+    if position_strategy_evidence is not None:
+        payload["position_strategy_observation"] = position_strategy_evidence
     return CaptureRecord.create(CaptureRecordType.DECISION, candidate.symbol,
                                 candidate.timestamp, payload)
 

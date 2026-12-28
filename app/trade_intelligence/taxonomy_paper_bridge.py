@@ -25,7 +25,7 @@ class TaxonomyPaperExecutionBridge:
         self.discovery = MultiStrategyDiscoveryEngine()
         self.discovery._taxonomy_episodes.restore(recovery)
 
-    def select_paper_candidate(self, value, candidate, stale_after):
+    def select_paper_candidate(self, value, candidate, stale_after, *, position_observer=None):
         """Select implemented geometry, without claiming an order or cached quote.
 
         Rule completion uses the native 90/65 triggered/forming score scale.
@@ -37,6 +37,13 @@ class TaxonomyPaperExecutionBridge:
         context, premarket = _discovery_context(value)
         _record_premarket_context(value, premarket)
         batch = self.discovery.observe(context)
+        # Share the same point-in-time discovery pass. Observation failures
+        # must never change the existing candidate selection.
+        if position_observer is not None:
+            try:
+                position_observer(batch, context)
+            except Exception:
+                pass
         # Re-evaluate only current detections; a previous DETECTED membership
         # retained for research overlap history must never authorize a new buy.
         current = normalize_detections(tuple(item for item in batch.lifecycle_detections

@@ -19,7 +19,7 @@ PRE_ENTRY = timedelta(seconds=60)
 POST_EXIT = timedelta(minutes=5)
 
 
-def _read_capture(root):
+def _read_capture(root, rows=()):
     path = root / "db" / "forward-capture.sqlite3"
     if not path.is_file():
         return {"status": "UNAVAILABLE", "generic_deferrals": None}
@@ -32,6 +32,12 @@ def _read_capture(root):
     direct_reasons = Counter()
     competitions = Counter()
     family_competition = defaultdict(Counter)
+    position_findings = Counter()
+    position_coverage = defaultdict(Counter)
+    position_matches = 0
+    position_unmatched = 0
+    positions = {(row["lifecycle_id"], row["symbol"]): row for row in rows
+                 if row["status"] == "CLOSED"}
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25)) as db:
         db.execute("PRAGMA query_only=ON")
         for i, (kind, symbol, timestamp, raw) in enumerate(db.execute(
@@ -43,6 +49,27 @@ def _read_capture(root):
             p = json.loads(raw)
             key = (symbol, timestamp)
             if kind == "DECISION":
+                position = p.get("position_strategy_observation")
+                if position and position.get("authority") == "OBSERVATION_ONLY":
+                    at = _stamp(position["cutoff"])
+                    finding = str(position["finding"])
+                    position_findings[finding] += 1
+                    for detector in position.get("detector_coverage", ()):
+                        position_coverage[str(detector["strategy"])][str(detector["state"])] += 1
+                    row = positions.get((position["lifecycle_id"], symbol))
+                    if (row is not None and position["symbol"] == symbol
+                            and _stamp(row["first_buy"]) <= at <= _stamp(row["last_sell"])):
+                        context = row["evidence"].setdefault("position_strategy_observations",
+                            dict(count=0, findings={}, supportive_families={}, tighter_structure_families={}))
+                        context["count"] += 1
+                        counts = context["findings"]
+                        counts[finding] = counts.get(finding, 0) + 1
+                        for key in ("supportive_families", "tighter_structure_families"):
+                            for family in set(position.get(key, ())):
+                                context[key][family] = context[key].get(family, 0) + 1
+                        position_matches += 1
+                    else:
+                        position_unmatched += 1
                 competition = p.get("strategy_competition")
                 if not competition:
                     continue
@@ -92,6 +119,10 @@ def _read_capture(root):
         direct_prebridge_stages=dict(stages.most_common()),
         direct_prebridge_reasons=dict(direct_reasons.most_common()),
         geometry_competitions=dict(competitions),
+        open_position_findings=dict(position_findings),
+        open_position_detector_coverage={family:dict(counts) for family, counts in sorted(position_coverage.items())},
+        position_observations_matched_to_closed_lifecycle=position_matches,
+        position_observations_unmatched=position_unmatched,
         competition_by_family={family:dict(counts) for family,counts in sorted(family_competition.items())},
         note="Exact symbol/timestamp shadow matches are contextual reasons, not proof of the final authorization cause.")
 
@@ -131,6 +162,9 @@ def _trade_rows(timing):
             bought_quantity=str(bqty), sold_quantity=str(sqty),
             first_buy=first.isoformat(), last_sell=end.isoformat() if end else None,
             volume_weighted_entry=str(cost/bqty),
+            volume_weighted_exit=str(proceeds/sqty) if closed else None,
+            holding_seconds=(end-first).total_seconds() if closed else None,
+            entry_fill_count=len(buys), exit_fill_count=len(sells),
             gross_pnl=str(proceeds-cost) if closed else None,
             recorded_commissions=str(fees) if fees is not None else None,
             net_pnl=str(proceeds-cost-fees) if closed and fees is not None else None,
@@ -191,6 +225,21 @@ def _observe_quotes(root, rows):
                 "best":str(D(held["max"])-entry),"worst":str(D(held["min"])-entry)}
         else:
             row["observed_bid_excursion_per_share"]=None
+        # Price comparisons are retrospective diagnostics only. Neither an
+        # observed bid nor a prior ask establishes a possible fill, especially
+        # with partial exits, multi-fill entries or sparse journal coverage.
+        if row["status"] == "CLOSED":
+            entry = D(row["volume_weighted_entry"])
+            exit_price = D(row["volume_weighted_exit"])
+            pre = row["evidence"].get("pre_entry_ask")
+            post = row["evidence"].get("post_exit_bid")
+            row["timing_review"] = dict(
+                first_buy_to_last_sell_seconds=row["holding_seconds"],
+                entry_minus_lowest_observed_prior_ask=str(entry-D(pre["min"])) if pre else None,
+                highest_holding_bid_minus_average_exit=str(D(held["max"])-exit_price) if held else None,
+                highest_post_exit_bid_minus_average_exit=str(D(post["max"])-exit_price) if post else None,
+                observed_holding_bid_above_entry=(D(held["max"]) > entry) if held else None,
+                scope="OBSERVED_PRICE_COMPARISONS_NOT_EXECUTABLE_COUNTERFACTUALS")
     return dict(journal_files=len(paths), relevant_quote_events=quotes, malformed_records=malformed,
                 status="PARTIAL_OR_UNAVAILABLE" if not paths or malformed else "RECORDED_QUOTES_ONLY")
 
@@ -198,12 +247,12 @@ def _observe_quotes(root, rows):
 def review(root: Path, *, warrior_only=False) -> dict:
     root=root.resolve(strict=True)
     timing=audit(root)  # Enforce clean closed controlled PAPER ledger before any research read.
-    blocks=_read_capture(root)
+    rows=[] if warrior_only else _trade_rows(timing)
+    blocks=_read_capture(root, rows)
     report=dict(scope="CONTROLLED_NATIVE_STRATEGY_REVIEW_V1",
         warrior_entry_diagnostics=blocks, execution_authorized=False, policy_changes_applied=False)
     if warrior_only:
         return report
-    rows=_trade_rows(timing)
     coverage=_observe_quotes(root,rows)
     groups=defaultdict(list)
     for row in rows:
@@ -219,6 +268,7 @@ def review(root: Path, *, warrior_only=False) -> dict:
         for key,items in sorted(groups.items())],
         limitations=["Quote extrema are observed prices, not hypothetical executable fills or promised profit.",
             "Bid excursions use weighted entry and do not model changing quantity or queue priority.",
+            "Position observations require an exact lifecycle, symbol and holding interval match; unmatched rows remain unassigned.",
             "Missing recorded commissions or missing quote windows remain unknown; no policy is trained or promoted."])
     return report
 

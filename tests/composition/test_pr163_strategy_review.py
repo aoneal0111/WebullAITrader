@@ -86,3 +86,30 @@ def test_review_counts_exact_prebridge_and_competition_evidence(tmp_path):
     assert diagnostics["competition_by_family"]["FIRST_PULLBACK"]["ranked_wins"]==1
     assert diagnostics["competition_by_family"]["MICRO_PULLBACK"]=={"proposals":1}
     assert result["execution_authorized"] is False
+
+
+def test_position_observations_only_join_exact_closed_trade_and_interval(tmp_path):
+    root,_,_=fixture(tmp_path)
+    forward=root/"db"/"forward-capture.sqlite3"
+    at=datetime(2026,12,28,14,30,tzinfo=UTC)
+    with sqlite3.connect(forward) as db:
+        db.execute("CREATE TABLE capture_records(record_type,symbol,timestamp,payload_json)")
+        for lifecycle,ms in [("QUICK_SCALPER|TEST|x",20),("another",20),("QUICK_SCALPER|TEST|x",200)]:
+            stamp=(at+timedelta(milliseconds=ms)).isoformat()
+            position=dict(authority="OBSERVATION_ONLY",lifecycle_id=lifecycle,symbol="TEST",
+                cutoff=stamp,finding="TIGHTER_STRUCTURE_OBSERVED",
+                detector_coverage=[dict(strategy="FIRST_PULLBACK",state="DETECTED")],
+                supportive_families=["FIRST_PULLBACK"],tighter_structure_families=["FIRST_PULLBACK"])
+            db.execute("INSERT INTO capture_records VALUES (?,?,?,?)",
+                ("DECISION","TEST",stamp,json.dumps({"position_strategy_observation":position})))
+    before=forward.read_bytes()
+    result=review(root)
+    diag=result["warrior_entry_diagnostics"]
+    assert diag["position_observations_matched_to_closed_lifecycle"]==1
+    assert diag["position_observations_unmatched"]==2
+    assert diag["open_position_detector_coverage"]["FIRST_PULLBACK"]=={"DETECTED":3}
+    trade=result["trades"][0]
+    assert trade["evidence"]["position_strategy_observations"]["count"]==1
+    assert trade["timing_review"]["first_buy_to_last_sell_seconds"]==.14
+    assert trade["timing_review"]["highest_holding_bid_minus_average_exit"] is None
+    assert forward.read_bytes()==before
