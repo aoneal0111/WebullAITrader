@@ -39,6 +39,8 @@ def test_alternatives_preserve_owner_and_existing_stop():
     assert result["finding"]=="TIGHTER_STRUCTURE_OBSERVED"
     assert result["tighter_structure_families"]==("OTHER",)
     assert len(result["detector_coverage"])==2
+    assert result["research_trail_proposal"]["reference"]=="10.00"
+    assert result["research_trail_proposal"]["authority"]=="OBSERVATION_ONLY"
 
 
 def test_absence_and_different_episode_cannot_invalidate_original():

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from tools.atlas_pr163_scalper_fill_audit import _stamp
 from tools.atlas_pr163_strategy_review import review
+from tools.atlas_pr163_position_exit_replay import summarize_replays
 
 MAX_SESSIONS = 32
 
@@ -80,6 +81,10 @@ def build_baseline(sessions, *, configured_warrior_families):
         holdout_sessions=[item[2] for item in holdout], empty_sessions=empty,
         incomplete_lifecycles_excluded=incomplete,
         configured_warrior_family_count=len(set(configured_warrior_families)),
+        exit_reference_replay_development=summarize_replays(
+            row for *_,rows in development for row in rows),
+        exit_reference_replay_holdout=summarize_replays(
+            row for *_,rows in holdout for row in rows),
         strategies=[dict(strategy=key[0],family=key[1],development=_metrics(before[key]),
                           holdout=_metrics(after[key])) for key in sorted(keys)],
         learning_status="DESCRIPTIVE_BASELINE_ONLY",

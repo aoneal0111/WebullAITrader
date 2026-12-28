@@ -73,7 +73,7 @@ def build_position_strategy_snapshot(*, symbol, lifecycle_id, signal, entry_pric
         finding = "CURRENT_CONTINUATION_EVIDENCE"
     else:
         finding = "NO_CURRENT_CONTINUATION_EVIDENCE"
-    return dict(policy="POSITION_STRATEGY_OBSERVATION_V1", authority="OBSERVATION_ONLY",
+    snapshot = dict(policy="POSITION_STRATEGY_OBSERVATION_V1", authority="OBSERVATION_ONLY",
         lifecycle_id=lifecycle_id, symbol=symbol, cutoff=cutoff,
         entry_family=entry_family, entry_anchor=entry_anchor,
         entry_signal_timestamp=signal.timestamp, confirmed_quantity=remaining,
@@ -87,3 +87,63 @@ def build_position_strategy_snapshot(*, symbol, lifecycle_id, signal, entry_pric
         current_structures=tuple(structures), original_invalidation_observed=invalidated,
         supportive_families=tuple(sorted(set(supportive))),
         tighter_structure_families=tuple(sorted(set(tighter))))
+    snapshot["research_trail_proposal"] = select_research_trail_reference(snapshot)
+    return snapshot
+
+
+def _price(value):
+    """Accept exact serialized decimal prices and reject missing/non-finite data."""
+    if isinstance(value, (str, Decimal, int)) and not isinstance(value, bool):
+        try:
+            price = Decimal(value)
+        except ArithmeticError:
+            return None
+        if _positive(price):
+            return price
+    return None
+
+
+def select_research_trail_reference(snapshot):
+    """Predeclared, observation-only gross-profit protection reference.
+
+    Compare contemporaneous structures, not historical winners. A reference
+    must improve the existing stop, be at or above recorded entry, and leave
+    at least one observed spread (or one cent) below the executable bid.
+    No quote, order, gateway, or stop mutation is performed here.
+    """
+    if (snapshot.get("policy") != "POSITION_STRATEGY_OBSERVATION_V1"
+            or snapshot.get("authority") != "OBSERVATION_ONLY"
+            or snapshot.get("quote_fresh") is not True
+            or snapshot.get("finding") != "TIGHTER_STRUCTURE_OBSERVED"
+            or snapshot.get("original_invalidation_observed") is not False):
+        return None
+    entry, existing, bid, ask = (_price(snapshot.get(key)) for key in
+                                 ("average_entry", "existing_stop", "bid", "ask"))
+    if any(value is None for value in (entry, existing, bid, ask)) or bid > ask:
+        return None
+    buffer = max(Decimal("0.01"), ask-bid)
+    rows = snapshot.get("current_structures", ())
+    if not isinstance(rows, (list, tuple)) or len(rows) > 64:
+        return None
+    eligible = []
+    for item in rows:
+        if (item.get("state") not in {"DETECTED", "STRENGTHENING"}
+                or item.get("bid_confirmed") is not True
+                or item.get("tighter_structure_observed") is not True):
+            continue
+        stop, trigger = _price(item.get("structural_stop")), _price(item.get("trigger"))
+        family, episode = item.get("strategy"), item.get("episode")
+        if (stop is None or trigger is None or not isinstance(family, str) or not family
+                or not isinstance(episode, str) or not episode
+                or not (existing < stop < trigger <= bid)
+                or stop < entry or bid-stop < buffer):
+            continue
+        eligible.append((stop, family, episode))
+    if not eligible:
+        return None
+    stop, family, episode = sorted(eligible, key=lambda item: (-item[0], item[1], item[2]))[0]
+    return dict(policy="FIRST_ELIGIBLE_GROSS_PROTECTION_REFERENCE_V1",
+                authority="OBSERVATION_ONLY", strategy=family, episode=episode,
+                reference=str(stop), observed_bid=str(bid), observed_ask=str(ask),
+                existing_stop=str(existing), average_entry=str(entry),
+                minimum_bid_buffer=str(buffer), alternatives=len(eligible))

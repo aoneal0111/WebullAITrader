@@ -11,6 +11,9 @@ from pathlib import Path
 import sqlite3
 
 from tools.atlas_pr163_scalper_fill_audit import audit, _stamp
+from tools.atlas_pr163_position_exit_replay import (
+    consider_position_snapshot, observe_replay_quote, finish_replay, summarize_replays,
+)
 
 MAX_CAPTURE_BYTES = 2 * 1024**3
 MAX_JOURNAL_BYTES = 4 * 1024**3
@@ -67,6 +70,7 @@ def _read_capture(root, rows=()):
                         for key in ("supportive_families", "tighter_structure_families"):
                             for family in set(position.get(key, ())):
                                 context[key][family] = context[key].get(family, 0) + 1
+                        consider_position_snapshot(row, position)
                         position_matches += 1
                     else:
                         position_unmatched += 1
@@ -209,6 +213,7 @@ def _observe_quotes(root, rows):
                         field, price = "pre_entry_ask",ask
                     elif start<=at<=end:
                         field, price = "holding_bid",bid
+                        observe_replay_quote(row, at, bid, ask)
                     elif end<at<=end+POST_EXIT:
                         field, price = "post_exit_bid",bid
                     else:
@@ -218,6 +223,7 @@ def _observe_quotes(root, rows):
                     stats["min"]=str(min(D(stats["min"]),price))
                     stats["max"]=str(max(D(stats["max"]),price))
     for row in rows:
+        finish_replay(row)
         held=row["evidence"].get("holding_bid")
         if held:
             entry=D(row["volume_weighted_entry"])
@@ -257,7 +263,8 @@ def review(root: Path, *, warrior_only=False) -> dict:
     groups=defaultdict(list)
     for row in rows:
         groups[(row["strategy"],row["strategy_family"])].append(row)
-    report.update(trades=rows,market_evidence=coverage,by_strategy=[
+    report.update(trades=rows,market_evidence=coverage,
+        exit_reference_replay=summarize_replays(rows),by_strategy=[
         dict(strategy=key[0],family=key[1],filled_lifecycles=len(items),
              closed_lifecycles=sum(row["status"]=="CLOSED" for row in items),
              known_net_pnl=(str(sum((D(row["net_pnl"]) for row in items if row["net_pnl"] is not None),D(0)))
@@ -269,6 +276,7 @@ def review(root: Path, *, warrior_only=False) -> dict:
         limitations=["Quote extrema are observed prices, not hypothetical executable fills or promised profit.",
             "Bid excursions use weighted entry and do not model changing quantity or queue priority.",
             "Position observations require an exact lifecycle, symbol and holding interval match; unmatched rows remain unassigned.",
+            "Structural exit reference replay freezes the earliest eligible observation before reading subsequent bids; marks are not simulated fills.",
             "Missing recorded commissions or missing quote windows remain unknown; no policy is trained or promoted."])
     return report
 
