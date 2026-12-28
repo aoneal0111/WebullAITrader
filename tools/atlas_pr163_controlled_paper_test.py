@@ -192,11 +192,18 @@ def validate_configuration(env, *, native_sizing: bool = False):
     return config
 
 
-def _write_receipt(path: Path, *, state: str, exclusive: bool = False, native_sizing: bool = False) -> None:
+def _validate_library_selection(*, native_sizing: bool, warrior_library: bool) -> None:
+    if type(warrior_library) is not bool or (warrior_library and native_sizing is not True):
+        raise ControlledPaperError("WARRIOR_LIBRARY_REQUIRES_NATIVE_SIZING")
+
+
+def _write_receipt(path: Path, *, state: str, exclusive: bool = False, native_sizing: bool = False,
+                   warrior_library: bool = False) -> None:
     payload = {
         "scope": "FRESH_LOCAL_SIMULATOR_ONLY",
         "state": state, "profile": PROFILE,
         "sizing_policy": "NATIVE_ACCOUNT_BOUNDED" if native_sizing else "TEN_SHARE_SAFETY_TRIAL",
+        "warrior_policy": "FULL_IMPLEMENTED_NATIVE_LIBRARY" if warrior_library else "EARLY_NATIVE_THREE_FAMILIES",
         "broker_order_mutations_authorized": False,
         "historical_recovery_authorized": False,
         "operational_start_authorized": False,
@@ -216,13 +223,14 @@ def _write_receipt(path: Path, *, state: str, exclusive: bool = False, native_si
         temporary.replace(path)
 
 
-def _claim_fresh_root(root: Path, *, native_sizing: bool = False) -> Path:
+def _claim_fresh_root(root: Path, *, native_sizing: bool = False, warrior_library: bool = False) -> Path:
+    _validate_library_selection(native_sizing=native_sizing, warrior_library=warrior_library)
     if (root.is_symlink() or root.resolve() != root.absolute()
             or not root.is_dir() or not root.name.startswith(PREFIX)
             or Path.cwd().resolve() != root.resolve() or any(root.iterdir())):
         raise ControlledPaperError("FRESH_SINGLE_USE_TEST_ROOT_REQUIRED")
     receipt = root / "test-session.json"
-    _write_receipt(receipt, state="PREPARING", exclusive=True, native_sizing=native_sizing)
+    _write_receipt(receipt, state="PREPARING", exclusive=True, native_sizing=native_sizing, warrior_library=warrior_library)
     return receipt
 
 
@@ -356,7 +364,8 @@ def _write_end_evidence(root: Path, composition, *, clean: bool, smoke: bool) ->
 
 
 def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
-             full_session: bool = False, native_sizing: bool = False) -> bool:
+             full_session: bool = False, native_sizing: bool = False,
+             warrior_library: bool = False) -> bool:
     # Import the real desktop only after fresh-root/environment validation.
     from app.equity_overhaul.paper_experiment import create, CONTROLLED_FULL_SESSION_HOURS
     from app.composition.desktop import create_desktop_composition
@@ -373,7 +382,8 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
     with ownership:
         spec = create(root / "experiment", profile=PROFILE,
                       hours=CONTROLLED_FULL_SESSION_HOURS if full_session else 8,
-                      controlled_full_session=full_session, controlled_native_sizing=native_sizing)
+                      controlled_full_session=full_session, controlled_native_sizing=native_sizing,
+                      controlled_warrior_library=warrior_library)
         configure_logging()
         application = QApplication([MODULE])
         application.setApplicationName("Atlas Controlled PAPER Test")
@@ -425,6 +435,8 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
                     composition.equity_paper_experiment.active()).upper(), flush=True)
                 print("CONTROLLED_PAPER_EQUITY_ONLY=TRUE", flush=True)
                 print("CONTROLLED_PAPER_SIZING=" + ("NATIVE_ACCOUNT_BOUNDED" if native_sizing else "TEN_SHARE_SAFETY_TRIAL"), flush=True)
+                print("CONTROLLED_WARRIOR_LIBRARY=" + str(warrior_library).upper(), flush=True)
+                print("CONTROLLED_WARRIOR_FAMILIES=" + str(len(spec["families"]["WARRIOR_MOMENTUM"])), flush=True)
                 print("CONTROLLED_PAPER_SESSION_HOURS=" + str(spec["limits"]["hours"]), flush=True)
                 print("CONTROLLED_PAPER_SESSION_EXPIRES_AT=" + spec["expires_at"], flush=True)
                 print("CRYPTO_MONITOR=" + ("READ_ONLY" if monitor_reader is not None else "ISOLATED"), flush=True)
@@ -449,9 +461,11 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
 
 
 def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
-          full_session: bool = False, native_sizing: bool = False) -> int:
+          full_session: bool = False, native_sizing: bool = False,
+          warrior_library: bool = False) -> int:
+    _validate_library_selection(native_sizing=native_sizing, warrior_library=warrior_library)
     crypto_monitor_root = _crypto_monitor_root(crypto_monitor_root, smoke=smoke)
-    receipt = _claim_fresh_root(root, native_sizing=native_sizing)
+    receipt = _claim_fresh_root(root, native_sizing=native_sizing, warrior_library=warrior_library)
     try:
         env = build_environment(os.environ, root, smoke=smoke, native_sizing=native_sizing)
         # A direct child invocation cannot smuggle arbitrary paths/options.
@@ -460,7 +474,7 @@ def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
         for name in ("home", "appdata", "localappdata", "config", "cache", "tmp", "db", "research"):
             (root / name).mkdir()
         validate_configuration(env, native_sizing=native_sizing)
-        _write_receipt(receipt, state="SMOKE" if smoke else "ACTIVE", native_sizing=native_sizing)
+        _write_receipt(receipt, state="SMOKE" if smoke else "ACTIVE", native_sizing=native_sizing, warrior_library=warrior_library)
         if smoke:
             from tools.atlas_pr161_offline_network_guard import deny_python_network
             guard = deny_python_network()
@@ -468,12 +482,12 @@ def child(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None,
             guard = nullcontext()
         with guard:
             clean = _desktop(root, smoke=smoke, crypto_monitor_root=crypto_monitor_root,
-                             full_session=full_session, native_sizing=native_sizing)
-        _write_receipt(receipt, state="CLOSED" if clean else "CLOSE_UNVERIFIED", native_sizing=native_sizing)
+                             full_session=full_session, native_sizing=native_sizing, warrior_library=warrior_library)
+        _write_receipt(receipt, state="CLOSED" if clean else "CLOSE_UNVERIFIED", native_sizing=native_sizing, warrior_library=warrior_library)
         print("CONTROLLED_PAPER_CLOSE=" + ("CLEAN" if clean else "UNVERIFIED"), flush=True)
         return 0 if clean else 1
     except BaseException:
-        _write_receipt(receipt, state="FAILED", native_sizing=native_sizing)
+        _write_receipt(receipt, state="FAILED", native_sizing=native_sizing, warrior_library=warrior_library)
         raise
 
 
@@ -503,13 +517,17 @@ def main(argv=None) -> int:
                         help="Explicit 13-hour local PAPER session; existing risk and attempt limits unchanged")
     parser.add_argument("--native-sizing", action="store_true",
                         help="Separate bounded simulator trial using native account-based sizing; never authorizes broker orders")
+    parser.add_argument("--warrior-library", action="store_true",
+                        help="Explicit native Warrior library trial; requires --native-sizing; no model authority")
     parser.add_argument("--crypto-monitor-root", type=Path,
                         help="Optional existing crypto PAPER research directory; RUN read-only, never control workers")
     args = parser.parse_args(argv)
     try:
+        _validate_library_selection(native_sizing=args.native_sizing, warrior_library=args.warrior_library)
         if args.child_root is not None:
             return child(args.child_root, smoke=args.child_smoke, crypto_monitor_root=args.crypto_monitor_root,
-                         full_session=args.full_session, native_sizing=args.native_sizing)
+                         full_session=args.full_session, native_sizing=args.native_sizing,
+                         warrior_library=args.warrior_library)
         monitor_root = _crypto_monitor_root(args.crypto_monitor_root, smoke=not args.run)
         if args.credentials_file is None:
             raise ControlledPaperError("EXPLICIT_CREDENTIALS_FILE_REQUIRED")
@@ -518,6 +536,14 @@ def main(argv=None) -> int:
             with tempfile.TemporaryDirectory(prefix=PREFIX) as name:
                 validate_configuration(build_environment(source, Path(name), native_sizing=args.native_sizing),
                                        native_sizing=args.native_sizing)
+                if args.warrior_library:
+                    from app.equity_overhaul.paper_experiment import create, load, CONTROLLED_FULL_SESSION_HOURS
+                    path=Path(name)/"experiment"
+                    create(path,profile=PROFILE,hours=CONTROLLED_FULL_SESSION_HOURS if args.full_session else 8,
+                           controlled_full_session=args.full_session,controlled_native_sizing=True,
+                           controlled_warrior_library=True)
+                    _,spec=load(path/"experiment.json")
+                    print("CONTROLLED_WARRIOR_FAMILIES="+str(len(spec["families"]["WARRIOR_MOMENTUM"])))
             print("CONTROLLED_PAPER_CONFIGURATION_VALIDATED")
             return 0
         root = Path(tempfile.mkdtemp(prefix=PREFIX)).resolve()
@@ -532,6 +558,8 @@ def main(argv=None) -> int:
             command.append("--full-session")
         if args.native_sizing:
             command.append("--native-sizing")
+        if args.warrior_library:
+            command.append("--warrior-library")
         if monitor_root is not None:
             command.extend(["--crypto-monitor-root", str(monitor_root)])
         try:

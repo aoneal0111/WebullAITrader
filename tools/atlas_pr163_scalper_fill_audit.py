@@ -69,6 +69,7 @@ def audit(root: Path) -> dict:
                               create_to_fill_ms=round((fill_at-at).total_seconds()*1000, 3)))
         groups[lifecycle].append(dict(order_id=order["order_id"], symbol=req["symbol"],
             strategy=meta.get("strategy_owner") or str(lifecycle).split("|")[0],
+            strategy_family=meta.get("strategy_family"),
             side=req["side"], status=order["status"], reason=req.get("execution_reason") or meta.get("reason"),
             quantity=req["quantity"], filled_quantity=order["filled_quantity"],
             created_at=at.isoformat(), updated_at=updated.isoformat(),

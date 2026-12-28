@@ -251,3 +251,59 @@ def test_native_sizing_manifest_requires_exact_opt_in_and_limits(tmp_path,mutati
     else:spec['profile']='GROK_WARRIOR_V5'
     path.write_text(json.dumps(spec))
     with pytest.raises(ValueError):load(path,lambda:NOW)
+
+
+def test_controlled_native_library_is_explicit_complete_and_native_only(tmp_path):
+    from app.equity_overhaul.paper_experiment import (
+        CONTROLLED_NATIVE_LIMITS, controlled_warrior_library_families,
+    )
+    from app.opportunity_discovery.execution_adapter import FULL_EXECUTION_ALLOWLIST
+    from app.strategies.warrior_momentum.configuration import WarriorMomentumConfig
+    from app.strategies.warrior_momentum.models import SetupType
+
+    root=tmp_path/'library'
+    create(root,lambda:NOW,profile='CENT_DEFENSE_V4',
+           controlled_native_sizing=True,controlled_warrior_library=True)
+    path,spec=load(root/'experiment.json',lambda:NOW)
+    trial=PaperExperiment(path,spec,clock=lambda:NOW,timer=lambda:0)
+    trial.capture_ready=lambda:True
+    trial.bind(SimpleNamespace(_code={'WARRIOR_MOMENTUM_V1':'a'*64,'QUICK_SCALPER':'c'*64},
+        _configuration={'WARRIOR_MOMENTUM_V1':'b'*64,'QUICK_SCALPER':'d'*64}))
+    families=set(controlled_warrior_library_families())
+    assert len(families)==26
+    assert families==set(FULL_EXECUTION_ALLOWLIST)|{item.value for item in SetupType if item is not SetupType.GROK_DIRECTED}
+    assert set(spec['families']['WARRIOR_MOMENTUM'])==families
+    assert spec['limits']==CONTROLLED_NATIVE_LIMITS
+    assert trial.warrior_library_enabled and trial.controlled_warrior_library
+    config=trial.warrior_config(WarriorMomentumConfig())
+    assert config.taxonomy_paper_execution_enabled
+    assert config.setups.allowed_setup_types is None
+    assert trial.status()['approved_policies']==[]
+    for family in families:
+        assert trial.permits({**metadata(trial),'strategy_family':family})
+    for family in ('GROK_DIRECTED','VWAP_RECLAIM','HALT_RESUMPTION_CONTINUATION','UNKNOWN'):
+        assert not trial.permits({**metadata(trial),'strategy_family':family})
+    plain=tmp_path/'plain'
+    create(plain,lambda:NOW,profile='CENT_DEFENSE_V4',controlled_native_sizing=True)
+    _,old=load(plain/'experiment.json',lambda:NOW)
+    assert set(old['families']['WARRIOR_MOMENTUM'])=={'MICRO_PULLBACK','MOMENTUM_REACCELERATION','RECLAIM_CONTINUATION'}
+
+
+@pytest.mark.parametrize('mutation',['missing_marker','bad_marker','grok_directed','missing_native_caps','unavailable_detector'])
+def test_controlled_library_manifest_tampering_fails_closed(tmp_path,mutation):
+    create(tmp_path,lambda:NOW,profile='CENT_DEFENSE_V4',controlled_native_sizing=True,
+           controlled_warrior_library=True)
+    path=tmp_path/'experiment.json'
+    spec=json.loads(path.read_text())
+    if mutation=='missing_marker':spec.pop('controlled_warrior_library_policy')
+    elif mutation=='bad_marker':spec['controlled_warrior_library_policy']='UNKNOWN'
+    elif mutation=='grok_directed':spec['families']['WARRIOR_MOMENTUM'].append('GROK_DIRECTED')
+    elif mutation=='missing_native_caps':spec.pop('controlled_native_sizing_policy')
+    else:spec['families']['WARRIOR_MOMENTUM'].append('VWAP_RECLAIM')
+    path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError):load(path,lambda:NOW)
+
+
+def test_controlled_library_requires_native_sizing(tmp_path):
+    with pytest.raises(ValueError,match='CONTROLLED_WARRIOR_LIBRARY_REQUIRES_NATIVE_SIZING'):
+        create(tmp_path,lambda:NOW,profile='CENT_DEFENSE_V4',controlled_warrior_library=True)

@@ -399,3 +399,26 @@ def test_native_sizing_launcher_is_explicit_bounded_and_rejects_untrusted_overri
         launcher.validate_configuration({**native,"MAX_OPEN_POSITIONS":"2"},native_sizing=True)
     with pytest.raises(launcher.ControlledPaperError):
         launcher.build_environment(settings(LIVE_TRADING_ENABLED="true"),tmp_path,native_sizing=True)
+
+
+def test_controlled_native_library_check_requires_explicit_native_sizing(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(launcher, "_source", lambda _: settings())
+    args=["--check","--warrior-library","--credentials-file",str(tmp_path/"unused.env")]
+    assert launcher.main(args)==1
+    assert "WARRIOR_LIBRARY_REQUIRES_NATIVE_SIZING" in capsys.readouterr().err
+    assert launcher.main(args+["--native-sizing","--full-session"])==0
+    out=capsys.readouterr().out
+    assert "CONTROLLED_WARRIOR_FAMILIES=26" in out
+    assert "CONTROLLED_PAPER_CONFIGURATION_VALIDATED" in out
+    assert "OPERATIONAL_START=NOT_AUTHORIZED" in out
+
+
+def test_library_receipt_is_explicit_and_never_authorizes_broker(tmp_path,monkeypatch):
+    root=tmp_path/(launcher.PREFIX+"library")
+    root.mkdir()
+    monkeypatch.chdir(root)
+    receipt=launcher._claim_fresh_root(root.resolve(),native_sizing=True,warrior_library=True)
+    saved=json.loads(receipt.read_text())
+    assert saved["warrior_policy"]=="FULL_IMPLEMENTED_NATIVE_LIBRARY"
+    assert saved["broker_order_mutations_authorized"] is False
+    assert saved["operational_start_authorized"] is False

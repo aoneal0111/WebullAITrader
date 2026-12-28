@@ -1,0 +1,211 @@
+"""Closed-session native strategy evidence: no new orders or policy mutations."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import timedelta
+from decimal import Decimal as D
+import json
+from pathlib import Path
+import sqlite3
+
+from tools.atlas_pr163_scalper_fill_audit import audit, _stamp
+
+MAX_CAPTURE_BYTES = 2 * 1024**3
+MAX_JOURNAL_BYTES = 4 * 1024**3
+MAX_CAPTURE_ROWS = 1_000_000
+PRE_ENTRY = timedelta(seconds=60)
+POST_EXIT = timedelta(minutes=5)
+
+
+def _read_capture(root):
+    path = root / "db" / "forward-capture.sqlite3"
+    if not path.is_file():
+        return {"status": "UNAVAILABLE", "generic_deferrals": None}
+    if path.resolve() != path or path.stat().st_size > MAX_CAPTURE_BYTES:
+        raise ValueError("WARRIOR_CAPTURE_BOUND")
+    generic = []
+    shadow = defaultdict(set)
+    other = Counter()
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25)) as db:
+        db.execute("PRAGMA query_only=ON")
+        for i, (kind, symbol, timestamp, raw) in enumerate(db.execute(
+            "SELECT record_type,symbol,timestamp,payload_json FROM capture_records "
+            "WHERE record_type IN ('EXECUTION_GATE_DECISION','SHADOW_EVALUATION')"
+        )):
+            if i >= MAX_CAPTURE_ROWS:
+                raise ValueError("WARRIOR_CAPTURE_ROW_BOUND")
+            p = json.loads(raw)
+            key = (symbol, timestamp)
+            if kind == "SHADOW_EVALUATION":
+                shadow[key].update(str(reason) for reason in p.get("reason_codes", ()))
+            else:
+                reason = p.get("final_reason")
+                if reason == "AUTHORIZATION_OUTCOME_UNAVAILABLE":
+                    generic.append((key, p))
+                else:
+                    other[str(reason)] += 1
+    matched = Counter()
+    samples = []
+    matched_rows = 0
+    for key, p in generic:
+        reasons = sorted(shadow.get(key, ()))
+        if reasons:
+            matched_rows += 1
+            matched.update(reasons)
+        if len(samples) < 16:
+            samples.append(dict(symbol=key[0], timestamp=key[1], setup=p.get("setup"),
+                entry_trigger=p.get("entry_trigger"), structural_stop=p.get("structural_stop"),
+                contemporaneous_shadow_reasons=reasons,
+                failed_snapshot_gates=[gate.get("gate") for gate in p.get("gates", ())
+                    if gate.get("passed") is False]))
+    return dict(status="AVAILABLE", generic_deferrals=len(generic),
+        matching_shadow_rows=matched_rows, other_authorizations=dict(other),
+        contemporaneous_shadow_reasons=dict(matched.most_common()),
+        sample_deferrals=samples,
+        note="Exact symbol/timestamp shadow matches are contextual reasons, not proof of the final authorization cause.")
+
+
+def _trade_rows(timing):
+    rows = []
+    for cycle in timing["timelines"]:
+        buys = [f for o in cycle["orders"] if o["side"]=="BUY" for f in o["fills"]]
+        sells = [f for o in cycle["orders"] if o["side"]=="SELL" for f in o["fills"]]
+        bqty = sum((D(f["quantity"]) for f in buys),D(0))
+        sqty = sum((D(f["quantity"]) for f in sells),D(0))
+        if not bqty:
+            continue
+        family_set = {o.get("strategy_family") for o in cycle["orders"]
+                      if o["side"]=="BUY" and o["fills"]}
+        family = next(iter(family_set)) if len(family_set)==1 else None
+        first = min(_stamp(f["time"]) for f in buys)
+        end = max((_stamp(f["time"]) for f in sells),default=None)
+        cost = sum((D(f["quantity"])*D(f["price"]) for f in buys),D(0))
+        proceeds = sum((D(f["quantity"])*D(f["price"]) for f in sells),D(0))
+        inventory = D(0)
+        chronology_valid = True
+        # A same-time fill is only an observation at ledger resolution.
+        for _,side,qty in sorted(
+            [(_stamp(f["time"]),0,D(f["quantity"])) for f in buys]+
+            [(_stamp(f["time"]),1,D(f["quantity"])) for f in sells]
+        ):
+            inventory += qty if side==0 else -qty
+            chronology_valid = chronology_valid and inventory>=0
+        closed = bqty==sqty and chronology_valid and end is not None and end>=first
+        all_fills = buys+sells
+        fees = sum((D(f["commission"]) for f in all_fills),D(0)) if all(
+            f["commission"] is not None for f in all_fills) else None
+        rows.append(dict(lifecycle_id=cycle["lifecycle_id"], symbol=cycle["symbol"],
+            strategy=cycle["strategy"], strategy_family=family or "UNATTRIBUTED",
+            status="CLOSED" if closed else "INCOMPLETE_OR_UNVERIFIED",
+            bought_quantity=str(bqty), sold_quantity=str(sqty),
+            first_buy=first.isoformat(), last_sell=end.isoformat() if end else None,
+            volume_weighted_entry=str(cost/bqty),
+            gross_pnl=str(proceeds-cost) if closed else None,
+            recorded_commissions=str(fees) if fees is not None else None,
+            net_pnl=str(proceeds-cost-fees) if closed and fees is not None else None,
+            exit_reasons=sorted({str(o.get("reason")) for o in cycle["orders"]
+                                 if o["side"]=="SELL" and o["fills"]}),
+            evidence={}))
+    return rows
+
+
+def _observe_quotes(root, rows):
+    research = root / "localappdata" / "AtlasResearch"
+    paths = sorted(research.glob("daily-research-*/journal/events-*.jsonl"))
+    if (len(paths)>4096 or any(p.resolve()!=p for p in paths)
+            or sum(p.stat().st_size for p in paths)>MAX_JOURNAL_BYTES):
+        raise ValueError("RESEARCH_JOURNAL_BOUND")
+    by_symbol = defaultdict(list)
+    for row in rows:
+        if row["status"]=="CLOSED":
+            by_symbol[row["symbol"]].append((row,_stamp(row["first_buy"]),_stamp(row["last_sell"])))
+    malformed = quotes = 0
+    for path in paths:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    event=json.loads(line)
+                    if event.get("kind")!="MARKET_EVENT":
+                        continue
+                    payload=event.get("payload",{})
+                    if payload.get("event_type")!="QUOTE" or payload.get("symbol") not in by_symbol:
+                        continue
+                    at=_stamp(payload["timestamp"])
+                    q=payload["payload"]
+                    bid,ask=D(q["bid"]),D(q["ask"])
+                    if not bid.is_finite() or not ask.is_finite() or not 0<bid<=ask:
+                        raise ValueError("invalid quote")
+                except (ValueError,KeyError,TypeError,ArithmeticError):
+                    malformed+=1
+                    continue
+                quotes+=1
+                for row,start,end in by_symbol[payload["symbol"]]:
+                    if start-PRE_ENTRY<=at<start:
+                        field, price = "pre_entry_ask",ask
+                    elif start<=at<=end:
+                        field, price = "holding_bid",bid
+                    elif end<at<=end+POST_EXIT:
+                        field, price = "post_exit_bid",bid
+                    else:
+                        continue
+                    stats=row["evidence"].setdefault(field,{"count":0,"min":str(price),"max":str(price)})
+                    stats["count"]+=1
+                    stats["min"]=str(min(D(stats["min"]),price))
+                    stats["max"]=str(max(D(stats["max"]),price))
+    for row in rows:
+        held=row["evidence"].get("holding_bid")
+        if held:
+            entry=D(row["volume_weighted_entry"])
+            row["observed_bid_excursion_per_share"]={
+                "best":str(D(held["max"])-entry),"worst":str(D(held["min"])-entry)}
+        else:
+            row["observed_bid_excursion_per_share"]=None
+    return dict(journal_files=len(paths), relevant_quote_events=quotes, malformed_records=malformed,
+                status="PARTIAL_OR_UNAVAILABLE" if not paths or malformed else "RECORDED_QUOTES_ONLY")
+
+
+def review(root: Path, *, warrior_only=False) -> dict:
+    root=root.resolve(strict=True)
+    timing=audit(root)  # Enforce clean closed controlled PAPER ledger before any research read.
+    blocks=_read_capture(root)
+    report=dict(scope="CONTROLLED_NATIVE_STRATEGY_REVIEW_V1",
+        warrior_entry_diagnostics=blocks, execution_authorized=False, policy_changes_applied=False)
+    if warrior_only:
+        return report
+    rows=_trade_rows(timing)
+    coverage=_observe_quotes(root,rows)
+    groups=defaultdict(list)
+    for row in rows:
+        groups[(row["strategy"],row["strategy_family"])].append(row)
+    report.update(trades=rows,market_evidence=coverage,by_strategy=[
+        dict(strategy=key[0],family=key[1],filled_lifecycles=len(items),
+             closed_lifecycles=sum(row["status"]=="CLOSED" for row in items),
+             known_net_pnl=(str(sum((D(row["net_pnl"]) for row in items if row["net_pnl"] is not None),D(0)))
+                            if any(row["net_pnl"] is not None for row in items) else None),
+             known_net_count=sum(row["net_pnl"] is not None for row in items),
+             wins=sum(row["net_pnl"] is not None and D(row["net_pnl"])>0 for row in items),
+             losses=sum(row["net_pnl"] is not None and D(row["net_pnl"])<0 for row in items))
+        for key,items in sorted(groups.items())],
+        limitations=["Quote extrema are observed prices, not hypothetical executable fills or promised profit.",
+            "Bid excursions use weighted entry and do not model changing quantity or queue priority.",
+            "Missing recorded commissions or missing quote windows remain unknown; no policy is trained or promoted."])
+    return report
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root",required=True,type=Path)
+    parser.add_argument("--warrior-only",action="store_true")
+    args=parser.parse_args()
+    try:
+        print(json.dumps(review(args.root,warrior_only=args.warrior_only),indent=2))
+        return 0
+    except (OSError,ValueError,TypeError,KeyError,sqlite3.Error,ArithmeticError) as exc:
+        print("STRATEGY_REVIEW_UNVERIFIED="+type(exc).__name__)
+        return 1
+
+
+if __name__=="__main__":
+    raise SystemExit(main())
