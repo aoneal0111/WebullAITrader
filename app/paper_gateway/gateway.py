@@ -1249,7 +1249,14 @@ class PaperOrderGateway:
         self,
         quote: MarketQuote,
     ) -> tuple[PaperRuntimeEvent, ...]:
-        """Cancel risk-invalid LONG entries before matching the fresh quote."""
+        """Cancel LONG entry remainders whose protection is already triggered.
+
+        The ask determines whether a long entry can fill, but its protective
+        sell STOP is triggered by the bid. Revalidate against the same bid
+        boundary before matching, even when the ask is still above support.
+        This also prevents a widened spread from creating fresh exposure at
+        a stop that the next quote would immediately trigger.
+        """
 
         events: list[PaperRuntimeEvent] = []
         for order in self._order_book.open_orders_for_symbol(quote.symbol):
@@ -1257,7 +1264,7 @@ class PaperOrderGateway:
             if (
                 order.side is not PaperOrderSide.BUY
                 or stop is None
-                or quote.ask_price > stop
+                or quote.bid_price > stop
                 or quote.timestamp < order.updated_at
             ):
                 continue
@@ -1270,8 +1277,9 @@ class PaperOrderGateway:
                 cancelled,
                 event_type="ORDER_CANCELLED",
                 message=(
-                    "Working entry invalidated before fill: executable ask "
-                    f"{quote.ask_price} is at or below structural stop {stop}."
+                    "Working entry invalidated before fill: protective bid "
+                    f"{quote.bid_price} is at or below structural stop {stop} "
+                    f"(executable ask {quote.ask_price})."
                 ),
             )
             # The durable cancellation owns the transition.  A failed write

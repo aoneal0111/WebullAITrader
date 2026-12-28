@@ -185,7 +185,14 @@ def test_restart_working_entry_reconciles_and_later_fills_once(tmp_path) -> None
     second.close()
 
 
-def test_restored_entry_below_structural_stop_cancels_before_fill(tmp_path) -> None:
+@pytest.mark.parametrize("breach_bid,breach_ask", [
+    ("9.39", "9.40"),  # Both sides below support (legacy regression).
+    ("9.50", "9.60"),  # Bid touches support while ask remains fillable.
+    ("9.49", "9.60"),  # Bid crosses support while ask remains fillable.
+])
+def test_restored_entry_below_structural_stop_cancels_before_fill(
+    tmp_path, breach_bid, breach_ask,
+) -> None:
     path = tmp_path / "paper.sqlite3"
     first = create_paper_trading_command_composition(persistence_path=str(path))
     bridge = AutonomousPaperExecutionBridge(
@@ -206,7 +213,7 @@ def test_restored_entry_below_structural_stop_cancels_before_fill(tmp_path) -> N
     )
     recovered.begin_reconciliation()
     assert recovered.reconcile() is AutonomousPaperReadiness.READY
-    _paper_quote(second, 2, "9.39", "9.40")
+    _paper_quote(second, 2, breach_bid, breach_ask)
 
     order = second.order_book.get(order_id)
     assert order.status.value == "CANCELLED"
@@ -554,7 +561,14 @@ def test_rearmed_lifecycles_share_opportunity_anchor_and_are_capped() -> None:
     composition.close()
 
 
-def test_partial_entry_invalidation_preserves_fill_and_cancels_remainder() -> None:
+@pytest.mark.parametrize("breach_bid,breach_ask", [
+    ("9.39", "9.40"),  # Both sides below support (legacy regression).
+    ("9.50", "9.60"),  # Bid touches support while ask remains fillable.
+    ("9.49", "9.60"),  # Bid crosses support while ask remains fillable.
+])
+def test_partial_entry_invalidation_preserves_fill_and_cancels_remainder(
+    breach_bid, breach_ask,
+) -> None:
     composition = create_paper_trading_command_composition()
     bridge = AutonomousPaperExecutionBridge(
         composition.trading_service, composition.order_command_factory,
@@ -568,7 +582,7 @@ def test_partial_entry_invalidation_preserves_fill_and_cancels_remainder() -> No
     ))
     composition.gateway.process_market_event(MarketEvent(
         2, session_timestamp(2), "PMI", "test", MarketEventType.QUOTE,
-        QuotePayload(Decimal("9.39"), Decimal("9.40"), Decimal("100"), Decimal("100")),
+        QuotePayload(Decimal(breach_bid), Decimal(breach_ask), Decimal("100"), Decimal("100")),
     ))
 
     order = composition.order_book.get(order_id)
