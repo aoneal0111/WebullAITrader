@@ -24,6 +24,7 @@ from app.paper_gateway.pr163_operational_dispatch_barrier import (
     UnissuedOperationalMutationBarrier,
 )
 from app.operations.runtime import RuntimeEventSink
+from app.paper_trading.entry_exposure import PaperEntryExposureLimits
 from app.paper_trading.execution_engine import PaperExecutionEngine
 from app.paper_trading.order_book import PaperOrderBook
 from app.services.order_command_factory import OrderCommandFactory
@@ -120,6 +121,7 @@ def create_paper_trading_command_composition(
     store_read_only: bool = False,
     operational_recovery: bool = False,
     operational_dispatch_barrier: UnissuedOperationalMutationBarrier | None = None,
+    entry_exposure_limits: PaperEntryExposureLimits | None = None,
 ) -> PaperTradingCommandComposition:
     """Build an authenticated, active, paper-only trading command graph."""
 
@@ -180,6 +182,7 @@ def create_paper_trading_command_composition(
         "durable_store": durable_store,
         "order_mutations_enabled": order_mutations_enabled,
         "operational_dispatch_barrier": operational_dispatch_barrier,
+        "entry_exposure_limits": entry_exposure_limits,
     }
     if clock is not None:
         gateway_arguments["clock"] = clock

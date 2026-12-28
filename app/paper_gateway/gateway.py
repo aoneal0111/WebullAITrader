@@ -39,6 +39,7 @@ from app.paper_trading.order_book import (
     OrderNotFoundError,
     PaperOrderBook,
 )
+from app.paper_trading.entry_exposure import PaperEntryExposureLimits
 from app.paper_trading.execution_engine import (
     ExecutionReport,
     PaperExecutionEngine,
@@ -109,6 +110,7 @@ class PaperOrderGateway:
         order_mutations_enabled: bool = True,
         operational_recovery: bool = False,
         operational_dispatch_barrier: UnissuedOperationalMutationBarrier | None = None,
+        entry_exposure_limits: PaperEntryExposureLimits | None = None,
         maximum_processing_age_seconds: Decimal = (
             DEFAULT_MAXIMUM_PROCESSING_AGE_SECONDS
         ),
@@ -149,6 +151,9 @@ class PaperOrderGateway:
         if maximum_processing_age_seconds < 0:
             raise ValueError("maximum processing age cannot be negative")
 
+        if entry_exposure_limits is not None and not isinstance(entry_exposure_limits, PaperEntryExposureLimits):
+            raise TypeError("entry_exposure_limits must be PaperEntryExposureLimits or None")
+        self._entry_exposure_limits = entry_exposure_limits
         self._order_book = order_book
         self._execution_engine = (
             execution_engine
@@ -259,6 +264,10 @@ class PaperOrderGateway:
         return None if self._durable_store is None else self._durable_store.active_campaign_id
 
     @property
+    def entry_exposure_limits(self) -> PaperEntryExposureLimits | None:
+        return self._entry_exposure_limits
+
+    @property
     def execution_engine(self) -> PaperExecutionEngine:
         return self._execution_engine
 
@@ -271,6 +280,28 @@ class PaperOrderGateway:
     def durability_failed(self) -> bool:
         with self._lock:
             return self._durability_error is not None
+
+    def precheck_entry_exposure(self, request: OrderPlacementRequest) -> str | None:
+        """Avoid spending trial attempts on already-reserved exposure.
+
+        This read-only preview grants no placement authority; the full check
+        is repeated after final dispatch enters the mutation lock.
+        """
+        with self._lock:
+            if self._entry_exposure_limits is None or request.order.side.value != "BUY":
+                return None
+            order = request.order
+            try:
+                candidate = PaperOrderRequest(
+                    symbol=order.symbol, asset_class=AssetClass.STOCK,
+                    side=PaperOrderSide.BUY, order_type=PaperOrderType(order.order_type.value),
+                    quantity=order.quantity, limit_price=order.limit_price,
+                    stop_price=order.stop_price, time_in_force=PaperTimeInForce(order.time_in_force.value),
+                    structural_stop_price=_structural_stop_from_placement(order),
+                )
+            except (TypeError, ValueError, ArithmeticError):
+                return "PAPER_ENTRY_EXPOSURE_UNVERIFIED"
+            return self._entry_exposure_limits.rejection_reason(candidate, self._order_book.history())
 
     def place_order(
         self,
@@ -393,6 +424,24 @@ class PaperOrderGateway:
                 entry_valid_until=entry_valid_until,
                 metadata=paper_metadata,
             )
+
+            if self._entry_exposure_limits is not None and paper_request.side is PaperOrderSide.BUY:
+                reason = self._entry_exposure_limits.rejection_reason(
+                    paper_request, self._order_book.history(),
+                )
+                if reason is not None:
+                    self._append_journal(JournalEventType.REJECTION, order.request_id,
+                                         created_at, reason)
+                    self._publish_rejection(request, reason)
+                    return BrokerOrderAcknowledgement(
+                        client_order_id=order.client_order_id,
+                        broker_order_id="",
+                        accepted=False,
+                        status=NormalizedOrderStatus.REJECTED,
+                        message=reason,
+                        metadata={"source": "paper_order_gateway", "account_id": order.account_id,
+                                  "entry_exposure_reason": reason},
+                    )
 
             paper_order = create_order(
                 paper_request,

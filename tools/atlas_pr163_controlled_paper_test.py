@@ -402,6 +402,12 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
                     or composition.equity_paper_experiment is None
                     or composition.daily_research is None):
                 raise ControlledPaperError("NATIVE_TEST_CAPTURE_OR_COMMANDS_MISSING")
+            from app.paper_trading.entry_exposure import PaperEntryExposureLimits
+            expected_limits = PaperEntryExposureLimits.from_bounded_experiment(
+                spec["limits"], int(FIXED["MAX_OPEN_POSITIONS"]),
+            )
+            if composition.paper_trading_commands.gateway.entry_exposure_limits != expected_limits:
+                raise ControlledPaperError("CONTROLLED_GATEWAY_ENTRY_LIMITS_NOT_BOUND")
             application.aboutToQuit.connect(
                 lambda: _record_application_quit(composition.runtime_service)
             )
@@ -434,6 +440,7 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
                 print("CONTROLLED_PAPER_PROFILE_ACTIVE=" + str(
                     composition.equity_paper_experiment.active()).upper(), flush=True)
                 print("CONTROLLED_PAPER_EQUITY_ONLY=TRUE", flush=True)
+                print("CONTROLLED_GATEWAY_ENTRY_LIMITS_BOUND=TRUE", flush=True)
                 print("CONTROLLED_PAPER_SIZING=" + ("NATIVE_ACCOUNT_BOUNDED" if native_sizing else "TEN_SHARE_SAFETY_TRIAL"), flush=True)
                 print("CONTROLLED_WARRIOR_LIBRARY=" + str(warrior_library).upper(), flush=True)
                 print("CONTROLLED_WARRIOR_FAMILIES=" + str(len(spec["families"]["WARRIOR_MOMENTUM"])), flush=True)

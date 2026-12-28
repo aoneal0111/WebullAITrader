@@ -221,3 +221,109 @@ def test_gateway_buy_fill_uses_ask_size_even_when_bid_size_is_small():
     assert order.status is OrderStatus.FILLED
     assert order.filled_quantity == Decimal("10")
     assert order.average_fill_price == Decimal("100")
+
+
+def _bounded_gateway_request(identity, symbol, *, side="BUY", quantity="10", stop="9.80"):
+    factory = OrderCommandFactory(
+        session_id_provider=lambda: "session-1",
+        account_id_provider=lambda: "paper-account",
+        request_id_factory=lambda: "request-" + identity,
+        client_order_id_factory=lambda: "client-" + identity,
+    )
+    return factory.create_placement_request(OrderEntryCommand(
+        symbol=symbol, side=side, quantity=Decimal(quantity),
+        order_type="LIMIT" if side == "BUY" else "MARKET",
+        limit_price=Decimal("10") if side == "BUY" else None,
+        stop_price=None, time_in_force="DAY",
+        metadata={"structural_stop": stop} if side == "BUY" else {},
+    ))
+
+
+def _bounded_gateway(book, **kwargs):
+    from app.paper_trading.entry_exposure import PaperEntryExposureLimits
+    return PaperOrderGateway(book, clock=lambda: NOW,
+        entry_exposure_limits=PaperEntryExposureLimits(1, Decimal("1000"),
+            Decimal("10000"), Decimal("20")), **kwargs)
+
+
+def _bounded_quote(sequence, size):
+    return MarketEvent(sequence, NOW, "AAPL", "webull", MarketEventType.QUOTE,
+        QuotePayload(Decimal("9.99"), Decimal("10"), Decimal("100"), Decimal(size)),
+        received_timestamp=NOW)
+
+
+def test_bounded_gateway_reserves_entry_slot_until_actual_flat_exit():
+    book = PaperOrderBook()
+    events = []
+    gateway = _bounded_gateway(book, event_sink=events.append)
+    a = _bounded_gateway_request("a", "AAPL")
+    first = gateway.place_order(a)
+    assert first.accepted
+    b = _bounded_gateway_request("b", "MSFT")
+    assert gateway.precheck_entry_exposure(b) == "PAPER_ENTRY_POSITION_LIMIT"
+    rejected = gateway.place_order(b)
+    assert not rejected.accepted and rejected.message == "PAPER_ENTRY_POSITION_LIMIT"
+    assert len(book.history()) == 1
+    gateway.process_market_event(_bounded_quote(1, "4"))
+    assert book.get(first.broker_order_id).filled_quantity == Decimal("4")
+    cancellation = gateway.cancel_order(OrderCancellationRequest(
+        request_id="cancel-a", session_id="session-1", account_id="paper-account",
+        broker_order_id=first.broker_order_id, client_order_id=first.client_order_id))
+    assert cancellation.accepted
+    assert not gateway.place_order(b).accepted
+    sell = gateway.place_order(_bounded_gateway_request("exit", "AAPL", side="SELL", quantity="4"))
+    assert sell.accepted
+    assert not gateway.place_order(b).accepted
+    gateway.process_market_event(_bounded_quote(2, "100"))
+    assert book.get(sell.broker_order_id).status is OrderStatus.FILLED
+    assert gateway.place_order(b).accepted
+
+
+def test_bounded_gateway_checks_risk_across_competing_same_symbol_orders():
+    book = PaperOrderBook()
+    gateway = _bounded_gateway(book)
+    assert gateway.place_order(_bounded_gateway_request("a", "AAPL", quantity="60")).accepted
+    rejected = gateway.place_order(_bounded_gateway_request("b", "AAPL", quantity="41"))
+    assert not rejected.accepted
+    assert rejected.message == "PAPER_ENTRY_AGGREGATE_MODELED_RISK_LIMIT"
+    assert len(book.history()) == 1
+
+
+def test_bounded_gateway_simultaneous_symbols_cannot_both_reserve_only_slot():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    book = PaperOrderBook()
+    gateway = _bounded_gateway(book)
+    barrier = Barrier(2)
+    def submit(symbol):
+        request = _bounded_gateway_request(symbol, symbol)
+        barrier.wait(timeout=5)
+        return gateway.place_order(request)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(submit, ("AAPL", "MSFT")))
+    assert sum(result.accepted for result in results) == 1
+    assert len(book.history()) == 1
+    assert next(result for result in results if not result.accepted).message == "PAPER_ENTRY_POSITION_LIMIT"
+
+
+def test_bounded_gateway_restores_partial_inventory_and_pending_reservation(tmp_path):
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+    path = tmp_path / "paper.sqlite3"
+    store = DurablePaperExecutionStore(path, account_id="paper-account")
+    try:
+        gateway = _bounded_gateway(PaperOrderBook(), durable_store=store)
+        first = gateway.place_order(_bounded_gateway_request("a", "AAPL"))
+        assert first.accepted
+        gateway.process_market_event(_bounded_quote(1, "4"))
+        assert gateway.order_book.get(first.broker_order_id).filled_quantity == Decimal("4")
+        gateway.revoke_dispatch()
+    finally:
+        store.close()
+    reopened = DurablePaperExecutionStore(path, account_id="paper-account")
+    try:
+        restored = _bounded_gateway(PaperOrderBook(), durable_store=reopened)
+        assert restored.order_book.get(first.broker_order_id).filled_quantity == Decimal("4")
+        rejected = restored.place_order(_bounded_gateway_request("b", "MSFT"))
+        assert not rejected.accepted and rejected.message == "PAPER_ENTRY_POSITION_LIMIT"
+    finally:
+        reopened.close()

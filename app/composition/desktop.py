@@ -418,6 +418,13 @@ def create_desktop_composition(
                 ),
                 strategy_lifecycle_id=lifecycle_id,
             )
+        from app.paper_trading.entry_exposure import PaperEntryExposureLimits
+        entry_exposure_limits = None
+        if (equity_experiment is not None and not equity_experiment.account_sizing
+                and not equity_experiment.continuous):
+            entry_exposure_limits = PaperEntryExposureLimits.from_bounded_experiment(
+                equity_experiment.spec["limits"], operational_configuration.max_open_positions,
+            )
         _composition_startup_phase(_startup_started, "paper_gateway_create_started")
         paper_trading_commands = create_paper_trading_command_composition(
             order_book=paper_order_book,
@@ -426,6 +433,7 @@ def create_desktop_composition(
             position_average_cost_source=trading_state_sources.position_average_cost,
             position_quantity_source=trading_state_sources.position_quantity,
             clock=paper_clock,
+            entry_exposure_limits=entry_exposure_limits,
         )
         _composition_startup_phase(_startup_started, "paper_gateway_created")
         if paper_trading_commands.durable_store is not None:
@@ -461,7 +469,9 @@ def create_desktop_composition(
     qualified_equity_service = None
     if paper_trading_commands is not None:
         qualified_equity_service = QualifiedEquityTradingService(
-            paper_trading_commands.trading_service, equity_qualification)
+            paper_trading_commands.trading_service, equity_qualification,
+            entry_exposure_check=(paper_trading_commands.gateway.precheck_entry_exposure
+                                  if entry_exposure_limits is not None else None))
         paper_trading_commands = replace(paper_trading_commands, trading_service=qualified_equity_service)
 
     autonomous_paper_bridge = None
