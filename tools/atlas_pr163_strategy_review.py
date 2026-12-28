@@ -28,19 +28,44 @@ def _read_capture(root):
     generic = []
     shadow = defaultdict(set)
     other = Counter()
+    stages = Counter()
+    direct_reasons = Counter()
+    competitions = Counter()
+    family_competition = defaultdict(Counter)
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25)) as db:
         db.execute("PRAGMA query_only=ON")
         for i, (kind, symbol, timestamp, raw) in enumerate(db.execute(
             "SELECT record_type,symbol,timestamp,payload_json FROM capture_records "
-            "WHERE record_type IN ('EXECUTION_GATE_DECISION','SHADOW_EVALUATION')"
+            "WHERE record_type IN ('EXECUTION_GATE_DECISION','SHADOW_EVALUATION','DECISION')"
         )):
             if i >= MAX_CAPTURE_ROWS:
                 raise ValueError("WARRIOR_CAPTURE_ROW_BOUND")
             p = json.loads(raw)
             key = (symbol, timestamp)
+            if kind == "DECISION":
+                competition = p.get("strategy_competition")
+                if not competition:
+                    continue
+                competitions[str(competition.get("result"))] += 1
+                for proposal in competition.get("candidates", ()):
+                    bucket = family_competition[str(proposal.get("strategy"))]
+                    bucket["proposals"] += 1
+                    if proposal.get("technical_signal") and not proposal.get("reasons"):
+                        bucket["geometry_eligible"] += 1
+                    if proposal.get("selected"):
+                        bucket["selected"] += 1
+                        if competition.get("result") == "GEOMETRY_RANKED":
+                            bucket["ranked_wins"] += 1
+                continue
             if kind == "SHADOW_EVALUATION":
                 shadow[key].update(str(reason) for reason in p.get("reason_codes", ()))
             else:
+                for gate in p.get("gates", ()):
+                    if gate.get("passed") is False:
+                        if gate.get("gate") == "prebridge_stage":
+                            stages[str(gate.get("observed"))] += 1
+                        elif gate.get("gate") == "prebridge_reason":
+                            direct_reasons[str(gate.get("observed"))] += 1
                 reason = p.get("final_reason")
                 if reason == "AUTHORIZATION_OUTCOME_UNAVAILABLE":
                     generic.append((key, p))
@@ -64,6 +89,10 @@ def _read_capture(root):
         matching_shadow_rows=matched_rows, other_authorizations=dict(other),
         contemporaneous_shadow_reasons=dict(matched.most_common()),
         sample_deferrals=samples,
+        direct_prebridge_stages=dict(stages.most_common()),
+        direct_prebridge_reasons=dict(direct_reasons.most_common()),
+        geometry_competitions=dict(competitions),
+        competition_by_family={family:dict(counts) for family,counts in sorted(family_competition.items())},
         note="Exact symbol/timestamp shadow matches are contextual reasons, not proof of the final authorization cause.")
 
 

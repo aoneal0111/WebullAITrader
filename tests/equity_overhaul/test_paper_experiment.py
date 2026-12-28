@@ -277,6 +277,7 @@ def test_controlled_native_library_is_explicit_complete_and_native_only(tmp_path
     assert trial.warrior_library_enabled and trial.controlled_warrior_library
     config=trial.warrior_config(WarriorMomentumConfig())
     assert config.taxonomy_paper_execution_enabled
+    assert config.taxonomy_paper_competition_enabled
     assert config.setups.allowed_setup_types is None
     assert trial.status()['approved_policies']==[]
     for family in families:

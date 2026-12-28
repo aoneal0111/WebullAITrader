@@ -61,3 +61,28 @@ def test_review_does_not_invent_missing_commissions_or_market_data(tmp_path):
     assert result["by_strategy"][0]["known_net_pnl"] is None
     assert result["by_strategy"][0]["known_net_count"]==0
     assert result["warrior_entry_diagnostics"]["status"]=="UNAVAILABLE"
+
+
+def test_review_counts_exact_prebridge_and_competition_evidence(tmp_path):
+    root,_,_=fixture(tmp_path)
+    forward=root/"db"/"forward-capture.sqlite3"
+    at=datetime(2026,12,28,14,30,tzinfo=UTC).isoformat()
+    with sqlite3.connect(forward) as db:
+        db.execute("CREATE TABLE capture_records(record_type,symbol,timestamp,payload_json)")
+        gate={"final_reason":"AUTHORIZATION_OUTCOME_UNAVAILABLE","gates":[
+            {"gate":"prebridge_stage","passed":False,"observed":"WAIT_ADAPTIVE_OPPORTUNITY"},
+            {"gate":"prebridge_reason","passed":False,"observed":"INSUFFICIENT_CURRENT_REWARD"}]}
+        decision={"strategy_competition":{"result":"GEOMETRY_RANKED","candidates":[
+            {"strategy":"MICRO_PULLBACK","technical_signal":True,"reasons":["ENTRY_PRICE_DISPLACED"],"selected":False},
+            {"strategy":"FIRST_PULLBACK","technical_signal":True,"reasons":[],"selected":True}]}}
+        db.executemany("INSERT INTO capture_records VALUES (?,?,?,?)",[
+            ("EXECUTION_GATE_DECISION","TEST",at,json.dumps(gate)),
+            ("DECISION","TEST",at,json.dumps(decision))])
+    result=review(root,warrior_only=True)
+    diagnostics=result["warrior_entry_diagnostics"]
+    assert diagnostics["direct_prebridge_stages"]=={"WAIT_ADAPTIVE_OPPORTUNITY":1}
+    assert diagnostics["direct_prebridge_reasons"]=={"INSUFFICIENT_CURRENT_REWARD":1}
+    assert diagnostics["geometry_competitions"]=={"GEOMETRY_RANKED":1}
+    assert diagnostics["competition_by_family"]["FIRST_PULLBACK"]["ranked_wins"]==1
+    assert diagnostics["competition_by_family"]["MICRO_PULLBACK"]=={"proposals":1}
+    assert result["execution_authorized"] is False

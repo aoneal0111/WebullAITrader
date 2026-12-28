@@ -225,6 +225,7 @@ class PaperExperiment(EquityQualificationPolicy):
     def warrior_config(self,config):
         if self.warrior_library_enabled:
             return replace(config,taxonomy_paper_execution_enabled=True,
+                taxonomy_paper_competition_enabled=self.controlled_warrior_library,
                 entry=replace(config.entry,allowed_sessions=EXTENDED_ENTRY_SESSIONS)
                     if self.spec.get('entry_sessions') else config.entry,
                 setups=replace(config.setups,allowed_setup_types=None))

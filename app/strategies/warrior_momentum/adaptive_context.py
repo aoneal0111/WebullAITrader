@@ -7,6 +7,7 @@ safety checks.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from copy import copy
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
@@ -187,6 +188,26 @@ class WarriorAdaptiveContext:
     @property
     def symbol_state_count(self) -> int:
         return len(self._symbols)
+
+    def fork_for_candidate(self, candidate: MomentumCandidate) -> "WarriorAdaptiveContext":
+        """Isolate a strategy preview from authoritative rolling observations.
+
+        Copy only the candidate's symbol and session history. Alternatives
+        must not count as new market events or change another proposal's
+        velocity, percentiles, or bootstrap state.
+        """
+        clone = copy(self)
+        symbol = candidate.symbol.strip().upper()
+        session = str(candidate.session or "UNKNOWN").upper()
+        current = self._symbols.get(symbol)
+        clone._symbols = {} if current is None else {symbol: copy(current)}
+        clone._session_metrics = defaultdict(self._session_metrics.default_factory)
+        if session in self._session_metrics:
+            clone._session_metrics[session] = {
+                key: deque(items, maxlen=items.maxlen)
+                for key, items in self._session_metrics[session].items()
+            }
+        return clone
 
     def evaluate(self, candidate: MomentumCandidate) -> AdaptiveContextResult:
         symbol = candidate.symbol.strip().upper()

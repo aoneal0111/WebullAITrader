@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from copy import copy
 from collections import OrderedDict, deque
 from datetime import timedelta
 from decimal import Decimal
@@ -379,6 +380,18 @@ class WarriorMomentumRuntime:
     def setup_continuity_age(self) -> timedelta:
         """Return the detector's bounded structural-continuity lifetime."""
         return self._setup_continuity_age
+
+    def fork_entry_preview(self, candidate: MomentumCandidate) -> "WarriorMomentumRuntime":
+        """Read/compare entry signals without mutating canonical context.
+
+        The preview is for entry_signal, technical_entry_signal and
+        execution_displacement_percent only; never call discovery or dispatch
+        on it. Only the selected canonical candidate is assessed in runtime.
+        """
+        clone = copy(self)
+        clone._adaptive_context = (None if self._adaptive_context is None
+            else self._adaptive_context.fork_for_candidate(candidate))
+        return clone
 
     def entry_signal(self, candidate: MomentumCandidate) -> MomentumEntrySignal | None:
         reasons = entry_rejections(candidate, self.config, adaptive_context=self._adaptive_context)

@@ -873,6 +873,8 @@ class WarriorForwardCaptureService:
         symbol = observation.symbol.strip().upper()
         observer_quote = None
         downstream_clear_reason: str | None = None
+        prebridge_reasons: tuple[str, ...] = ()
+        competition_evidence = None
         self._remember_latest_observation(symbol, value, account)
         with _service_stage("execution_price_path", symbol=symbol):
             self._observe_execution_price_path(value)
@@ -949,12 +951,18 @@ class WarriorForwardCaptureService:
                 and self._taxonomy_execution_bridge is not None):
             # Every selected taxonomy pattern enters BEFORE the same technical,
             # quote, account, reward, risk, Grok and ownership gates as Warrior.
-            # Retain a valid native setup when it already supplies an entry.
+            # Keep the legacy native priority outside the bounded competition profile.
             try:
-                selected = self._taxonomy_execution_bridge.select_paper_candidate(
-                    value, candidate, self.capture_config.quote_stale_after_seconds)
-                if self.runtime.technical_entry_signal(candidate) is None:
-                    candidate = selected
+                if self.config.taxonomy_paper_competition_enabled and symbol not in self._paper:
+                    candidate, competition_evidence = self._taxonomy_execution_bridge.select_competing_candidate(
+                        value, candidate, self.capture_config.quote_stale_after_seconds,
+                        runtime=self.runtime, completed=completed)
+                    candidate = _bind_decision_generation(candidate, value)
+                else:
+                    selected = self._taxonomy_execution_bridge.select_paper_candidate(
+                        value, candidate, self.capture_config.quote_stale_after_seconds)
+                    if self.runtime.technical_entry_signal(candidate) is None:
+                        candidate = selected
             except Exception:
                 performance_diagnostics.record_entry_funnel(symbol,
                     stage="TAXONOMY_CANDIDATE", outcome="REJECTED",
@@ -1208,11 +1216,17 @@ class WarriorForwardCaptureService:
                         # taxonomy-only setups and labels the original identity
                         # obsolete even when the fresh quote leaves it valid.
                         if (self.config.taxonomy_paper_execution_enabled
-                                and self._taxonomy_execution_bridge is not None
-                                and self.runtime.technical_entry_signal(refreshed_candidate) is None):
+                                and self._taxonomy_execution_bridge is not None):
                             try:
-                                refreshed_candidate = self._taxonomy_execution_bridge.select_paper_candidate(
-                                    refreshed_value,refreshed_candidate,entry_quote_age_limit)
+                                if self.config.taxonomy_paper_competition_enabled and symbol not in self._paper:
+                                    competition_evidence = None
+                                    refreshed_candidate, competition_evidence = self._taxonomy_execution_bridge.select_competing_candidate(
+                                        refreshed_value, refreshed_candidate, entry_quote_age_limit,
+                                        runtime=self.runtime, completed=completed)
+                                    refreshed_candidate = _bind_decision_generation(refreshed_candidate, refreshed_value)
+                                elif self.runtime.technical_entry_signal(refreshed_candidate) is None:
+                                    refreshed_candidate = self._taxonomy_execution_bridge.select_paper_candidate(
+                                        refreshed_value,refreshed_candidate,entry_quote_age_limit)
                             except Exception:
                                 performance_diagnostics.record_entry_funnel(symbol,
                                     stage="TAXONOMY_CANDIDATE",outcome="REJECTED",
@@ -1230,6 +1244,11 @@ class WarriorForwardCaptureService:
                         )
                         generation_matches = (
                             refreshed_generation == expected_generation
+                            and (not self.config.taxonomy_paper_competition_enabled
+                                 or symbol in self._paper
+                                 or (refreshed_technical is not None
+                                     and refreshed_technical.taxonomy_strategy_id == technical_signal.taxonomy_strategy_id
+                                     and refreshed_technical.setup_type == technical_signal.setup_type))
                             and self.opportunity_engine.quote_matches(
                                 symbol, expected_generation,
                             )
@@ -1629,7 +1648,8 @@ class WarriorForwardCaptureService:
         entry_value_state = assessed.status.value
         records.extend(self._evidence_records(value))
         records.append(_discovery_record(value, assessed))
-        decision_record = _decision_record(value, assessed, completed, features)
+        decision_record = _decision_record(value, assessed, completed, features,
+            competition_evidence=competition_evidence)
         records.append(decision_record)
         if create_latched_shadow and self._latched_shadow is not None:
             records.extend(self._latched_shadow.create(
@@ -1748,6 +1768,7 @@ class WarriorForwardCaptureService:
                     # one snapshot instead of allowing serial gate churn to
                     # manufacture a different "rejection" on each tick.
                     downstream_clear_reason = "WAIT_ADAPTIVE_OPPORTUNITY"
+                    prebridge_reasons = tuple(sorted(reason.value for reason in opportunity_reasons))
                     adaptive_labels: list[str] = []
 
                     if (
@@ -1873,6 +1894,7 @@ class WarriorForwardCaptureService:
                         timestamp=value.evaluation_timestamp or observation.timestamp,
                     )
                 elif position is not None:
+                    prebridge_reasons = tuple(code.value for code in position.reason_codes)
                     downstream_clear_reason = (
                         "CLEAR_ACCOUNT"
                         if ReasonCode.EXECUTION_NOT_ALLOWED in position.reason_codes
@@ -1907,6 +1929,7 @@ class WarriorForwardCaptureService:
                         )
                     )
                     if not ownership_acquired:
+                        prebridge_reasons = ("SYMBOL_OWNED_BY_OTHER_STRATEGY",)
                         evaluated = self.opportunity_engine.mark_authorization_evaluated(
                             symbol, generation,
                             at=value.evaluation_timestamp or observation.timestamp,
@@ -2088,6 +2111,8 @@ class WarriorForwardCaptureService:
                     stale_after=self.capture_config.quote_stale_after_seconds,
                     execution_permitted=self._execution_permitted(),
                     existing_execution_reason=existing_execution_reason,
+                    prebridge_stage=downstream_clear_reason,
+                    prebridge_reasons=prebridge_reasons,
                 )
             except Exception:
                 execution_record = None
@@ -7583,6 +7608,8 @@ def _prebridge_execution_gate_record(
     stale_after: Decimal,
     execution_permitted: bool,
     existing_execution_reason: PaperEntryAuthorizationReason | None = None,
+    prebridge_stage: str | None = None,
+    prebridge_reasons: tuple[str, ...] = (),
 ) -> CaptureRecord:
     """Explain a refusal/deferment before the PAPER bridge was invoked."""
 
@@ -7654,6 +7681,16 @@ def _prebridge_execution_gate_record(
         reason = PaperEntryAuthorizationReason.AUTHORIZATION_OUTCOME_UNAVAILABLE
         gates = (*gates, PaperEntryGateDecision(
             "execution_boundary_observed", False, "UNAVAILABLE", "AVAILABLE",
+        ))
+    # These are actual runtime observations, not inferred shadow reasons.
+    # They enrich the evidence without manufacturing an authorization result.
+    if prebridge_stage is not None:
+        gates = (*gates, PaperEntryGateDecision(
+            "prebridge_stage", False, _bounded_reason(prebridge_stage), "BRIDGE_REACHED",
+        ))
+    for code in tuple(dict.fromkeys(prebridge_reasons)):
+        gates = (*gates, PaperEntryGateDecision(
+            "prebridge_reason", False, _bounded_reason(code), "CLEAR",
         ))
     decision = PaperEntryAuthorizationDecision(
         result, reason, signal.symbol, lifecycle_identity(signal), gates,
@@ -7864,7 +7901,7 @@ def _bounded_reason(value: str) -> str:
     return "OTHER"
 
 
-def _decision_record(value, candidate, completed, features) -> CaptureRecord:
+def _decision_record(value, candidate, completed, features, *, competition_evidence=None) -> CaptureRecord:
     from .setup_diagnostics import production_setup_diagnostics
 
     observation = value.observation
@@ -7943,6 +7980,8 @@ def _decision_record(value, candidate, completed, features) -> CaptureRecord:
             item.as_payload() for item in production_setup_diagnostics(completed)
         ),
     }
+    if competition_evidence is not None:
+        payload["strategy_competition"] = competition_evidence
     return CaptureRecord.create(CaptureRecordType.DECISION, candidate.symbol,
                                 candidate.timestamp, payload)
 
