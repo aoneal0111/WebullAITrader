@@ -1,55 +1,152 @@
-"""Compare a predeclared structural reference against subsequent recorded bids.
+"""Compare frozen structural references within verified stable-inventory intervals.
 
-No simulated fill, execution authorization, model training or policy mutation.
-Only fully reconciled single-buy/single-sell lifecycles are eligible.
+Recorded quote marks and next recorded fill groups only; no simulated fills,
+execution authorization, model training, or policy mutation.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from decimal import Decimal as D
 
 from app.strategies.warrior_momentum.position_strategy_review import select_research_trail_reference
 from tools.atlas_pr163_scalper_fill_audit import _stamp
 
+ZERO = D(0)
 
-def _single_fill(row):
-    return (row["status"] == "CLOSED" and row["entry_fill_count"] == 1
-            and row["exit_fill_count"] == 1
-            and D(row["bought_quantity"]) == D(row["sold_quantity"]) > 0
-            and _stamp(row["first_buy"]) < _stamp(row["last_sell"]))
+
+def build_inventory_replay(cycle):
+    """Recover position quantity and moving-average entry strictly from fills.
+
+    Same-side fills at one timestamp are grouped. Opposite-side fills at
+    identical ledger resolution cannot establish order: do not invent one.
+    Flat gaps are excluded. No later fill changes the cost basis of an earlier
+    interval. The next fill group is a retrospective comparison boundary only.
+    """
+    def unavailable(reason):
+        return dict(status=reason, intervals=[])
+
+    groups = defaultdict(list)
+    try:
+        if cycle["lifecycle_id"].startswith("UNATTRIBUTED:"):
+            return unavailable("UNATTRIBUTED_LIFECYCLE")
+        for order in cycle["orders"]:
+            if order["symbol"] != cycle["symbol"] or order["side"] not in {"BUY", "SELL"}:
+                return unavailable("INCONSISTENT_ORDER_IDENTITY")
+            total = ZERO
+            for fill in order["fills"]:
+                quantity, price = D(fill["quantity"]), D(fill["price"])
+                if not quantity.is_finite() or not price.is_finite() or min(quantity, price) <= ZERO:
+                    return unavailable("INVALID_FILL_GEOMETRY")
+                groups[_stamp(fill["time"])].append((order["side"], quantity, price))
+                total += quantity
+            if total != D(order["filled_quantity"]):
+                return unavailable("INCOMPLETE_FILL_EVIDENCE")
+        quantity = average = ZERO
+        previous = None
+        intervals = []
+        for at, fills in sorted(groups.items()):
+            sides = {side for side, _, _ in fills}
+            if len(sides) != 1:
+                return unavailable("AMBIGUOUS_MIXED_SIDE_FILL_TIMESTAMP")
+            side = next(iter(sides))
+            size = sum((qty for _, qty, _ in fills), ZERO)
+            value = sum((qty * price for _, qty, price in fills), ZERO)
+            if quantity > ZERO:
+                intervals.append(dict(start=previous.isoformat(), end=at.isoformat(),
+                    quantity=str(quantity), average_entry=str(average),
+                    next_fill_side=side, next_fill_quantity=str(size),
+                    next_fill_vwap=str(value / size), quote_marks=None))
+            if side == "BUY":
+                average = (quantity * average + value) / (quantity + size)
+                quantity += size
+            else:
+                quantity -= size
+                if quantity < ZERO:
+                    return unavailable("NEGATIVE_RECORDED_INVENTORY")
+                if quantity == ZERO:
+                    average = ZERO
+            previous = at
+        if quantity != ZERO or not intervals:
+            return unavailable("INCOMPLETE_OR_UNVERIFIED_LIFECYCLE")
+        return dict(status="VERIFIED_CLOSED_INVENTORY", intervals=intervals)
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return unavailable("INVALID_FILL_EVIDENCE")
+
+
+def _intervals(row):
+    if row["status"] != "CLOSED":
+        return []
+    if "inventory_replay" not in row:
+        # Compatibility for callers with a single reconciled entry and exit.
+        # Multi-fill totals without the actual chronology remain unsupported.
+        single = (row["entry_fill_count"] == row["exit_fill_count"] == 1
+                  and D(row["bought_quantity"]) == D(row["sold_quantity"]) > ZERO
+                  and _stamp(row["first_buy"]) < _stamp(row["last_sell"]))
+        row["inventory_replay"] = dict(status="VERIFIED_SINGLE_FILL_SUMMARY" if single else
+            "MISSING_FILL_CHRONOLOGY", intervals=[dict(start=row["first_buy"], end=row["last_sell"],
+                quantity=row["bought_quantity"], average_entry=row["volume_weighted_entry"],
+                next_fill_side="SELL", next_fill_quantity=row["sold_quantity"],
+                next_fill_vwap=row["volume_weighted_exit"], quote_marks=None)] if single else [])
+    return row["inventory_replay"]["intervals"]
+
+
+def _interval_at(row, at):
+    intervals = _intervals(row)
+    i = bisect_right(intervals, at, key=lambda interval: _stamp(interval["start"])) - 1
+    if i >= 0:
+        interval = intervals[i]
+        if _stamp(interval["start"]) < at < _stamp(interval["end"]):
+            return interval
+    return None
 
 
 def consider_position_snapshot(row, snapshot):
-    """Freeze the earliest qualifying reference; capture row order is irrelevant."""
-    if not _single_fill(row) or snapshot.get("lifecycle_id") != row["lifecycle_id"] or snapshot.get("symbol") != row["symbol"]:
+    """Freeze the first eligible reference in each stable-inventory interval."""
+    if snapshot.get("lifecycle_id") != row["lifecycle_id"] or snapshot.get("symbol") != row["symbol"]:
         return
-    at = _stamp(snapshot["cutoff"])
-    if not _stamp(row["first_buy"]) < at < _stamp(row["last_sell"]):
+    try:
+        at = _stamp(snapshot["cutoff"])
+        interval = _interval_at(row, at)
+        if interval is None:
+            return
+        proposal = select_research_trail_reference(snapshot)
+        if proposal is None:
+            return
+        if (D(str(snapshot["confirmed_quantity"])) != D(interval["quantity"])
+                or D(proposal["average_entry"]) != D(interval["average_entry"])):
+            return
+    except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
         return
-    proposal = select_research_trail_reference(snapshot)
-    if proposal is None:
-        return
-    if (D(str(snapshot["confirmed_quantity"])) != D(row["bought_quantity"])
-            or D(proposal["average_entry"]) != D(row["volume_weighted_entry"])):
-        return
-    prior = row["evidence"].get("exit_reference_replay")
+    prior = interval.get("exit_reference_replay")
     if prior is None or at < _stamp(prior["proposal_cutoff"]):
-        row["evidence"]["exit_reference_replay"] = dict(
+        interval["exit_reference_replay"] = dict(
             proposal=proposal, proposal_cutoff=at.isoformat(), proposal_conflict=False,
-            quote_events_after_proposal=0, first_crossing=None, crossing_conflict=False)
+            quantity_at_proposal=interval["quantity"], quote_events_after_proposal=0,
+            first_crossing=None, crossing_conflict=False)
     elif at == _stamp(prior["proposal_cutoff"]) and proposal != prior["proposal"]:
-        # Different references with identical time resolution cannot establish
-        # which one would have existed first. Never select retrospectively.
         prior["proposal_conflict"] = True
 
 
 def observe_replay_quote(row, at, bid, ask):
-    replay = row["evidence"].get("exit_reference_replay")
-    if replay is None or replay["proposal_conflict"]:
+    if not (bid.is_finite() and ask.is_finite() and ZERO < bid <= ask):
         return
-    if not (bid.is_finite() and ask.is_finite() and 0 < bid <= ask):
+    interval = _interval_at(row, at)
+    if interval is None:
         return
-    if not _stamp(replay["proposal_cutoff"]) < at < _stamp(row["last_sell"]):
+    # An observed mark, not a realizable return or liquidation estimate.
+    mark = (bid - D(interval["average_entry"])) * D(interval["quantity"])
+    stats = interval["quote_marks"]
+    if stats is None:
+        stats = interval["quote_marks"] = dict(count=0, min_bid=str(bid), max_bid=str(bid),
+            worst_open_gross_bid_mark=str(mark), best_open_gross_bid_mark=str(mark))
+    stats["count"] += 1
+    stats["min_bid"] = str(min(D(stats["min_bid"]), bid))
+    stats["max_bid"] = str(max(D(stats["max_bid"]), bid))
+    stats["worst_open_gross_bid_mark"] = str(min(D(stats["worst_open_gross_bid_mark"]), mark))
+    stats["best_open_gross_bid_mark"] = str(max(D(stats["best_open_gross_bid_mark"]), mark))
+    replay = interval.get("exit_reference_replay")
+    if replay is None or replay["proposal_conflict"] or not _stamp(replay["proposal_cutoff"]) < at:
         return
     replay["quote_events_after_proposal"] += 1
     if bid > D(replay["proposal"]["reference"]):
@@ -63,59 +160,137 @@ def observe_replay_quote(row, at, bid, ask):
         replay["crossing_conflict"] = True
 
 
+def observe_stop_liquidation_quote(row, at, quote, received_timestamp):
+    """Observe top-of-book size and provider receipt timing during actual STOP fills.
+
+    Quotes are not summed into volume, since identical displayed liquidity can
+    recur. Fill-boundary timestamps are excluded from remaining-quantity
+    comparisons, while still counted as quote evidence.
+    """
+    stop = row.get("stop_liquidation")
+    if not stop or stop["first_stop_fill"] is None or stop["last_stop_fill"] is None:
+        return
+    if not _stamp(stop["first_stop_fill"]) <= at <= _stamp(stop["last_stop_fill"]):
+        return
+    context = stop.setdefault("quote_context", dict(observed_quote_events=0,
+        known_bid_size_events=0, missing_or_invalid_bid_size_events=0, zero_bid_size_events=0,
+        min_bid_size=None, max_bid_size=None, compared_to_remaining_events=0,
+        bid_size_below_remaining_events=0, known_source_to_receipt_events=0,
+        missing_or_invalid_source_to_receipt_events=0, maximum_source_to_receipt_ms=None,
+        scope="OBSERVED_TOP_OF_BOOK_AND_PROVIDER_RECEIPT_NOT_FILL_CAPACITY"))
+    context["observed_quote_events"] += 1
+    try:
+        size = D(str(quote["bid_size"]))
+        if not size.is_finite() or size < ZERO:
+            raise ValueError("invalid bid size")
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        context["missing_or_invalid_bid_size_events"] += 1
+    else:
+        context["known_bid_size_events"] += 1
+        context["zero_bid_size_events"] += int(size == ZERO)
+        for key, choose in (("min_bid_size", min), ("max_bid_size", max)):
+            old = context[key]
+            context[key] = str(size if old is None else choose(D(old), size))
+        interval = _interval_at(row, at)
+        if interval is not None:
+            context["compared_to_remaining_events"] += 1
+            context["bid_size_below_remaining_events"] += int(size < D(interval["quantity"]))
+    try:
+        received = _stamp(received_timestamp)
+        delay = (received - at).total_seconds() * 1000
+        if delay < 0:
+            raise ValueError("negative receipt delay")
+    except (TypeError, ValueError, ArithmeticError):
+        context["missing_or_invalid_source_to_receipt_events"] += 1
+    else:
+        context["known_source_to_receipt_events"] += 1
+        prior = context["maximum_source_to_receipt_ms"]
+        context["maximum_source_to_receipt_ms"] = round(delay if prior is None else max(prior, delay), 3)
+
+
+def _finish_interval(interval):
+    replay = interval.get("exit_reference_replay")
+    if replay is None:
+        return "NO_QUALIFYING_PROPOSAL"
+    for key in ("observed_crossing_bid_minus_recorded_exit", "comparison",
+                "seconds_before_recorded_exit", "comparison_scope"):
+        replay.pop(key, None)
+    replay["scope"] = "SOURCE_TIME_PRICE_MARKS_ONLY_NOT_EXECUTABLE_FILLS"
+    if replay["proposal_conflict"]:
+        return "AMBIGUOUS_PROPOSAL_AT_CUTOFF"
+    if not replay["quote_events_after_proposal"]:
+        return "NO_POST_PROPOSAL_QUOTES"
+    if replay["first_crossing"] is None:
+        return "NO_OBSERVED_CROSSING"
+    if replay["crossing_conflict"]:
+        return "AMBIGUOUS_FIRST_CROSSING"
+    if interval["next_fill_side"] != "SELL":
+        return "OBSERVED_CROSSING_BEFORE_BUY_FILL"
+    crossing = replay["first_crossing"]
+    difference = D(crossing["bid"]) - D(interval["next_fill_vwap"])
+    replay.update(observed_crossing_bid_minus_recorded_exit=str(difference),
+        comparison=("HIGHER_BID_MARK" if difference > ZERO else
+                    "LOWER_BID_MARK" if difference < ZERO else "EQUAL_BID_MARK"),
+        seconds_before_recorded_exit=(_stamp(interval["end"]) -
+                                    _stamp(crossing["source_timestamp"])).total_seconds(),
+        comparison_scope="NEXT_RECORDED_SELL_GROUP_ONLY")
+    return "OBSERVED_FIRST_CROSSING"
+
+
 def finish_replay(row):
-    """Classify recorded quote evidence without predicting fills or returns."""
-    replay = row["evidence"].get("exit_reference_replay")
+    """Classify every interval; retain the earliest proposal as legacy summary."""
     if row["status"] != "CLOSED":
         return
-    if replay is not None:
-        for key in ("observed_crossing_bid_minus_recorded_exit", "comparison",
-                    "seconds_before_recorded_exit"):
-            replay.pop(key, None)
-    if not _single_fill(row):
+    intervals = _intervals(row)
+    row["evidence"].pop("exit_reference_replay", None)
+    primary = None
+    for interval in intervals:
+        interval["exit_reference_replay_status"] = _finish_interval(interval)
+        if primary is None and "exit_reference_replay" in interval:
+            primary = interval
+    if not intervals:
         row["exit_reference_replay_status"] = "UNSUPPORTED_FILL_GEOMETRY"
-    elif replay is None:
+    elif primary is None:
         row["exit_reference_replay_status"] = "NO_QUALIFYING_PROPOSAL"
-    elif replay["proposal_conflict"]:
-        row["exit_reference_replay_status"] = "AMBIGUOUS_PROPOSAL_AT_CUTOFF"
-    elif not replay["quote_events_after_proposal"]:
-        row["exit_reference_replay_status"] = "NO_POST_PROPOSAL_QUOTES"
-    elif replay["first_crossing"] is None:
-        row["exit_reference_replay_status"] = "NO_OBSERVED_CROSSING"
-    elif replay["crossing_conflict"]:
-        row["exit_reference_replay_status"] = "AMBIGUOUS_FIRST_CROSSING"
     else:
-        row["exit_reference_replay_status"] = "OBSERVED_FIRST_CROSSING"
-        crossing = replay["first_crossing"]
-        difference = D(crossing["bid"]) - D(row["volume_weighted_exit"])
-        replay.update(observed_crossing_bid_minus_recorded_exit=str(difference),
-            comparison=("HIGHER_BID_MARK" if difference > 0 else
-                        "LOWER_BID_MARK" if difference < 0 else "EQUAL_BID_MARK"),
-            seconds_before_recorded_exit=(_stamp(row["last_sell"]) -
-                                         _stamp(crossing["source_timestamp"])).total_seconds())
-    if replay is not None:
-        replay["scope"] = "SOURCE_TIME_PRICE_MARKS_ONLY_NOT_EXECUTABLE_FILLS"
+        row["exit_reference_replay_status"] = primary["exit_reference_replay_status"]
+        row["evidence"]["exit_reference_replay"] = primary["exit_reference_replay"]
 
 
 def summarize_replays(rows):
     statuses = Counter()
     proposed = defaultdict(Counter)
+    interval_statuses = Counter()
+    inventory_statuses = Counter()
+    interval_proposed = defaultdict(Counter)
+
+    def count(bucket, status, evidence):
+        if evidence and not evidence["proposal_conflict"]:
+            counts = bucket[evidence["proposal"]["strategy"]]
+            counts["PROPOSALS"] += 1
+            counts[status] += 1
+            if status == "OBSERVED_FIRST_CROSSING":
+                counts[evidence["comparison"]] += 1
+
     for row in rows:
         if "exit_reference_replay_status" not in row:
             continue
         status = row["exit_reference_replay_status"]
         statuses[status] += 1
-        evidence = row["evidence"].get("exit_reference_replay")
-        if evidence and not evidence["proposal_conflict"]:
-            counts = proposed[evidence["proposal"]["strategy"]]
-            counts["PROPOSALS"] += 1
-            counts[status] += 1
-            if status == "OBSERVED_FIRST_CROSSING":
-                counts[evidence["comparison"]] += 1
+        count(proposed, status, row["evidence"].get("exit_reference_replay"))
+        inventory_statuses[row["inventory_replay"]["status"]] += 1
+        for interval in row["inventory_replay"]["intervals"]:
+            state = interval["exit_reference_replay_status"]
+            interval_statuses[state] += 1
+            count(interval_proposed, state, interval.get("exit_reference_replay"))
     return dict(policy="FIRST_ELIGIBLE_GROSS_PROTECTION_REFERENCE_V1",
+        inventory_policy="STRICT_STABLE_INVENTORY_INTERVALS_V1",
         statuses=dict(statuses), by_proposed_family={key:dict(value) for key,value in sorted(proposed.items())},
+        inventory_statuses=dict(inventory_statuses), interval_statuses=dict(interval_statuses),
+        by_interval_proposed_family={key:dict(value) for key,value in sorted(interval_proposed.items())},
         execution_authorized=False, policy_changes_applied=False,
-        limitations=["First strictly subsequent source-time bid crossing is observed, not a fill.",
+        limitations=["First strictly subsequent source-time bid crossing within the same inventory interval is observed, not a fill.",
             "Delivery sequence, latency, queue depth, gaps and slippage are not proven.",
             "No observed crossing is not proof a stop would not have fired.",
-            "Partial or multi-fill trades are excluded; no strategy is promoted."])
+            "Comparison uses only the next recorded sell group; later buys and ambiguous mixed-side timestamps are not guessed.",
+            "Interval counts are repeated observations within trades, not independent win-rate samples; no strategy is promoted."])

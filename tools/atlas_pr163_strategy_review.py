@@ -12,7 +12,8 @@ import sqlite3
 
 from tools.atlas_pr163_scalper_fill_audit import audit, _stamp
 from tools.atlas_pr163_position_exit_replay import (
-    consider_position_snapshot, observe_replay_quote, finish_replay, summarize_replays,
+    build_inventory_replay, consider_position_snapshot, observe_replay_quote,
+    observe_stop_liquidation_quote, finish_replay, summarize_replays,
 )
 
 MAX_CAPTURE_BYTES = 2 * 1024**3
@@ -174,6 +175,14 @@ def _trade_rows(timing):
             net_pnl=str(proceeds-cost-fees) if closed and fees is not None else None,
             exit_reasons=sorted({str(o.get("reason")) for o in cycle["orders"]
                                  if o["side"]=="SELL" and o["fills"]}),
+            inventory_replay=build_inventory_replay(cycle),
+            stop_liquidation={key:cycle.get(key) for key in (
+                'stop_fill_count','first_stop_fill','last_stop_fill',
+                'first_stop_fill_to_last_stop_fill_ms',
+                'recorded_net_quantity_after_first_stop_timestamp','recorded_stop_slippage_usd')},
+            entry_risk_evidence=[{key:o.get(key) for key in ('order_id','quantity','filled_quantity',
+                'limit_price','structural_stop_price','recorded_risk_dollars')}
+                for o in cycle['orders'] if o['side']=='BUY' and o['fills']],
             evidence={}))
     return rows
 
@@ -214,6 +223,7 @@ def _observe_quotes(root, rows):
                     elif start<=at<=end:
                         field, price = "holding_bid",bid
                         observe_replay_quote(row, at, bid, ask)
+                        observe_stop_liquidation_quote(row, at, q, payload.get('received_timestamp'))
                     elif end<at<=end+POST_EXIT:
                         field, price = "post_exit_bid",bid
                     else:
@@ -224,6 +234,8 @@ def _observe_quotes(root, rows):
                     stats["max"]=str(max(D(stats["max"]),price))
     for row in rows:
         finish_replay(row)
+        # Absence of recorded stop-window quotes is unknown, not a zero-volume market.
+        row["stop_liquidation"].setdefault("quote_context", None)
         held=row["evidence"].get("holding_bid")
         if held:
             entry=D(row["volume_weighted_entry"])
@@ -274,9 +286,11 @@ def review(root: Path, *, warrior_only=False) -> dict:
              losses=sum(row["net_pnl"] is not None and D(row["net_pnl"])<0 for row in items))
         for key,items in sorted(groups.items())],
         limitations=["Quote extrema are observed prices, not hypothetical executable fills or promised profit.",
-            "Bid excursions use weighted entry and do not model changing quantity or queue priority.",
+            "Legacy bid excursions use final weighted entry; inventory intervals use only prior fills and current recorded quantity. Marks ignore queue priority.",
             "Position observations require an exact lifecycle, symbol and holding interval match; unmatched rows remain unassigned.",
-            "Structural exit reference replay freezes the earliest eligible observation before reading subsequent bids; marks are not simulated fills.",
+            "Structural exit reference replay freezes the first eligible observation per stable-inventory interval and compares only with its next sell group.",
+            "Entry risk evidence is recorded metadata, not an aggregate risk guarantee; signed stop slippage is the recorded fill measure.",
+            "STOP quote-size and source-to-receipt statistics are observations, not a reconstruction of executable depth, process delay or fill capacity.",
             "Missing recorded commissions or missing quote windows remain unknown; no policy is trained or promoted."])
     return report
 
