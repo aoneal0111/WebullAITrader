@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 
 from tools.atlas_pr163_scalper_fill_audit import audit, _stamp
+from tools.atlas_pr163_strategy_baseline import build_strategy_baseline
 from tools.atlas_pr163_position_exit_replay import (
     build_inventory_replay, consider_position_snapshot, observe_replay_quote,
     observe_stop_liquidation_quote, finish_replay, summarize_replays,
@@ -36,6 +37,7 @@ def _read_capture(root, rows=()):
     direct_reasons = Counter()
     competitions = Counter()
     family_competition = defaultdict(Counter)
+    family_competition_reasons = defaultdict(Counter)
     position_findings = Counter()
     position_coverage = defaultdict(Counter)
     position_matches = 0
@@ -80,7 +82,12 @@ def _read_capture(root, rows=()):
                     continue
                 competitions[str(competition.get("result"))] += 1
                 for proposal in competition.get("candidates", ()):
-                    bucket = family_competition[str(proposal.get("strategy"))]
+                    family = str(proposal.get("strategy"))
+                    bucket = family_competition[family]
+                    # A rejected candidate may have multiple simultaneous
+                    # reasons. Count each observed code once per proposal.
+                    for reason in set(map(str, proposal.get("reasons") or ())):
+                        family_competition_reasons[family][reason] += 1
                     bucket["proposals"] += 1
                     if proposal.get("technical_signal") and not proposal.get("reasons"):
                         bucket["geometry_eligible"] += 1
@@ -129,6 +136,8 @@ def _read_capture(root, rows=()):
         position_observations_matched_to_closed_lifecycle=position_matches,
         position_observations_unmatched=position_unmatched,
         competition_by_family={family:dict(counts) for family,counts in sorted(family_competition.items())},
+        competition_block_reasons_by_family={family:dict(counts.most_common())
+            for family,counts in sorted(family_competition_reasons.items())},
         note="Exact symbol/timestamp shadow matches are contextual reasons, not proof of the final authorization cause.")
 
 
@@ -275,8 +284,10 @@ def review(root: Path, *, warrior_only=False) -> dict:
     groups=defaultdict(list)
     for row in rows:
         groups[(row["strategy"],row["strategy_family"])].append(row)
+    replay_summary = summarize_replays(rows)
     report.update(trades=rows,market_evidence=coverage,
-        exit_reference_replay=summarize_replays(rows),by_strategy=[
+        exit_reference_replay=replay_summary,
+        strategy_baseline=build_strategy_baseline(root, rows, blocks, replay_summary),by_strategy=[
         dict(strategy=key[0],family=key[1],filled_lifecycles=len(items),
              closed_lifecycles=sum(row["status"]=="CLOSED" for row in items),
              known_net_pnl=(str(sum((D(row["net_pnl"]) for row in items if row["net_pnl"] is not None),D(0)))

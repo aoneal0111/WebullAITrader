@@ -293,3 +293,63 @@ def test_stop_quote_context_distinguishes_recorded_size_from_remaining_inventory
     assert context["maximum_source_to_receipt_ms"]==20
     assert context["max_bid_size"]=="9"
     assert context["scope"]=="OBSERVED_TOP_OF_BOOK_AND_PROVIDER_RECEIPT_NOT_FILL_CAPACITY"
+
+
+def test_all_families_compete_from_same_cutoff_without_later_hindsight():
+    trade=row()
+    consider_position_snapshot(trade,snapshot(80,structures=[structure("LATER","10.08")]))
+    consider_position_snapshot(trade,snapshot(20,structures=[
+        structure("TIGHT","10.08"),structure("WIDE","10.02"),
+        structure("WIDE","10.01",episode="second"),
+        structure("UNCONFIRMED","10.09",bid_confirmed=False),
+    ]))
+    for ms,bid in [(20,"9.99"),(30,"10.07"),(60,"10.15"),(80,"10.01"),(150,"9.90")]:
+        observe_replay_quote(trade,stamp(ms),D(bid),D(bid)+D(".01"))
+    finish_replay(trade)
+    interval=trade["inventory_replay"]["intervals"][0]
+    families=interval["family_reference_replays"]
+    assert set(families)=={"TIGHT","WIDE"}
+    assert families["WIDE"]["proposal"]["reference"]=="10.02"
+    assert families["TIGHT"]["first_crossing"]["source_timestamp"]==stamp(30).isoformat()
+    assert families["WIDE"]["first_crossing"]["source_timestamp"]==stamp(80).isoformat()
+    assert all(r["proposal_cutoff"]==stamp(20).isoformat() for r in families.values())
+    summary=summarize_replays([trade])["same_cutoff_family_competition"]
+    assert summary["intervals"]=={"MULTIPLE_FAMILIES":1}
+    assert summary["by_family"]["WIDE"]["PAIRED_VS_SELECTED_LOWER_MARK"]==1
+    assert summary["by_family"]["WIDE"]["distinct_lifecycles"]==1
+
+
+def test_same_cutoff_disagreement_excludes_family_comparison():
+    trade=row()
+    consider_position_snapshot(trade,snapshot(structures=[structure("TIGHT","10.08"),structure("WIDE","10.02")]))
+    consider_position_snapshot(trade,snapshot(structures=[structure("TIGHT","10.08"),structure("OTHER","10.02")]))
+    observe_replay_quote(trade,stamp(30),D("10.01"),D("10.02"))
+    finish_replay(trade)
+    assert trade["exit_reference_replay_status"]=="OBSERVED_FIRST_CROSSING"
+    families=trade["inventory_replay"]["intervals"][0]["family_reference_replays"]
+    assert all(r["status"]=="AMBIGUOUS_PROPOSAL_AT_CUTOFF" for r in families.values())
+    summary=summarize_replays([trade])["same_cutoff_family_competition"]
+    assert summary["intervals"]=={"AMBIGUOUS_CUTOFF":1}
+    assert summary["by_family"]=={}
+
+
+def test_family_no_crossing_is_not_a_loss_or_paired_result():
+    trade=row()
+    consider_position_snapshot(trade,snapshot(structures=[structure("TIGHT","10.08"),structure("WIDE","10.02")]))
+    observe_replay_quote(trade,stamp(30),D("10.07"),D("10.08"))
+    finish_replay(trade)
+    summary=summarize_replays([trade])["same_cutoff_family_competition"]
+    assert summary["by_family"]["WIDE"]["NO_OBSERVED_CROSSING"]==1
+    assert not any(key.startswith("PAIRED") for key in summary["by_family"]["WIDE"])
+
+
+def test_family_crossing_before_additional_buy_is_not_a_sell_comparison():
+    trade=row(inventory_replay=build_inventory_replay(_cycle(
+        [(10,"5","10"),(100,"5","10")],[(150,"10","10")])))
+    consider_position_snapshot(trade,snapshot(20,confirmed_quantity=5,
+        structures=[structure("TIGHT","10.08"),structure("WIDE","10.02")]))
+    observe_replay_quote(trade,stamp(30),D("10.01"),D("10.02"))
+    finish_replay(trade)
+    summary=summarize_replays([trade])["same_cutoff_family_competition"]
+    assert summary["by_family"]["WIDE"]["OBSERVED_CROSSING_BEFORE_BUY_FILL"]==1
+    assert not any(key.startswith("PAIRED") for key in summary["by_family"]["WIDE"])

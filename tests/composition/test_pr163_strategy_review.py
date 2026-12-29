@@ -85,6 +85,8 @@ def test_review_counts_exact_prebridge_and_competition_evidence(tmp_path):
     assert diagnostics["geometry_competitions"]=={"GEOMETRY_RANKED":1}
     assert diagnostics["competition_by_family"]["FIRST_PULLBACK"]["ranked_wins"]==1
     assert diagnostics["competition_by_family"]["MICRO_PULLBACK"]=={"proposals":1}
+    assert diagnostics["competition_block_reasons_by_family"]=={
+        "MICRO_PULLBACK":{"ENTRY_PRICE_DISPLACED":1}}
     assert result["execution_authorized"] is False
 
 
@@ -113,3 +115,56 @@ def test_position_observations_only_join_exact_closed_trade_and_interval(tmp_pat
     assert trade["timing_review"]["first_buy_to_last_sell_seconds"]==.14
     assert trade["timing_review"]["highest_holding_bid_minus_average_exit"] is None
     assert forward.read_bytes()==before
+
+
+def test_baseline_includes_configured_families_without_inventing_returns(tmp_path):
+    root,ledger,_=fixture(tmp_path)
+    with sqlite3.connect(ledger) as db:
+        for key,raw in db.execute("SELECT order_id,payload FROM orders").fetchall():
+            order=json.loads(raw)
+            order["request"]["metadata"]["strategy_family"]="QUICK_SCALP_STREAM"
+            order["fills"][0]["commission"]="0.01"
+            if key=="s":
+                order["fills"][0]["price"]="10.05"
+                order["average_fill_price"]="10.05"
+            db.execute("UPDATE orders SET payload=? WHERE order_id=?",(json.dumps(order),key))
+    config=root/"experiment"/"experiment.json"
+    config.parent.mkdir()
+    families=[f"FAMILY_{i}" for i in range(26)]
+    config.write_text(json.dumps(dict(scope="NATIVE_PAPER_EXPERIMENT_V4",trial_id="fixture",
+        families={"WARRIOR_MOMENTUM":families,"QUICK_SCALPER":["QUICK_SCALP_STREAM"]})))
+    before=config.read_bytes()
+    result=review(root)["strategy_baseline"]
+    assert result["configuration_status"]=="RECORDED_CONFIG_ONLY"
+    assert result["configured_families_by_owner"]=={"WARRIOR_MOMENTUM":26,"QUICK_SCALPER":1}
+    entries={(r["owner"],r["family"]):r for r in result["families"]}
+    assert len(entries)==27
+    for family in families:
+        item=entries["WARRIOR_MOMENTUM",family]
+        assert item["listed_in_recorded_config"] is True
+        assert item["recorded_net_samples"]==0 and item["realized_win_rate"] is None
+    item=entries["QUICK_SCALPER","QUICK_SCALP_STREAM"]
+    assert item["recorded_net_samples"]==1
+    assert Decimal(item["mean_recorded_net_pnl"])==Decimal(".48")
+    assert item["net_profit_factor"] is None  # no measured losing sample
+    assert result["execution_authorized"] is False
+    assert result["policy_changes_applied"] is False and config.read_bytes()==before
+
+
+def test_baseline_missing_config_and_commissions_do_not_create_zero_returns(tmp_path):
+    root,_,_=fixture(tmp_path)
+    result=review(root)["strategy_baseline"]
+    assert result["configuration_status"]=="UNAVAILABLE"
+    assert result["configured_families_by_owner"]=={}
+    item=result["families"][0]
+    assert item["listed_in_recorded_config"] is None
+    assert item["verified_closed_lifecycles"]==1
+    assert item["closed_without_recorded_net"]==1
+    assert item["recorded_net_pnl"] is None and item["realized_win_rate"] is None
+    config=root/"experiment"/"experiment.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps(dict(scope="NATIVE_PAPER_EXPERIMENT_V4",
+        families={"WARRIOR_MOMENTUM":["A","A"]})))
+    result=review(root)["strategy_baseline"]
+    assert result["configuration_status"]=="UNVERIFIED_CONFIG"
+    assert result["configured_families_by_owner"]=={}

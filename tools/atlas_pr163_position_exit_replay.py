@@ -9,7 +9,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from decimal import Decimal as D
 
-from app.strategies.warrior_momentum.position_strategy_review import select_research_trail_reference
+from app.strategies.warrior_momentum.position_strategy_review import research_trail_references
 from tools.atlas_pr163_scalper_fill_audit import _stamp
 
 ZERO = D(0)
@@ -110,22 +110,40 @@ def consider_position_snapshot(row, snapshot):
         interval = _interval_at(row, at)
         if interval is None:
             return
-        proposal = select_research_trail_reference(snapshot)
-        if proposal is None:
+        candidates = research_trail_references(snapshot)
+        if not candidates:
             return
+        proposal = candidates[0]
         if (D(str(snapshot["confirmed_quantity"])) != D(interval["quantity"])
                 or D(proposal["average_entry"]) != D(interval["average_entry"])):
             return
     except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
         return
-    prior = interval.get("exit_reference_replay")
-    if prior is None or at < _stamp(prior["proposal_cutoff"]):
-        interval["exit_reference_replay"] = dict(
-            proposal=proposal, proposal_cutoff=at.isoformat(), proposal_conflict=False,
+    # All alternatives are frozen at the same earliest eligible cutoff. For
+    # each family retain the tightest reference, not a later hindsight winner.
+    by_family = {}
+    for item in candidates:
+        by_family.setdefault(item["strategy"], item)
+
+    def replay_for(item):
+        return dict(proposal=item, proposal_cutoff=at.isoformat(), proposal_conflict=False,
             quantity_at_proposal=interval["quantity"], quote_events_after_proposal=0,
             first_crossing=None, crossing_conflict=False)
-    elif at == _stamp(prior["proposal_cutoff"]) and proposal != prior["proposal"]:
-        prior["proposal_conflict"] = True
+
+    prior = interval.get("exit_reference_replay")
+    if prior is None or at < _stamp(prior["proposal_cutoff"]):
+        interval["exit_reference_replay"] = replay_for(proposal)
+        interval["family_reference_replays"] = {family: replay_for(item)
+                                                for family, item in sorted(by_family.items())}
+        interval["family_reference_conflict"] = False
+    elif at == _stamp(prior["proposal_cutoff"]):
+        if proposal != prior["proposal"]:
+            prior["proposal_conflict"] = True
+        original = {family: item["proposal"]
+                    for family, item in interval["family_reference_replays"].items()}
+        if by_family != original:
+            interval["family_reference_conflict"] = True
+
 
 
 def observe_replay_quote(row, at, bid, ask):
@@ -145,19 +163,22 @@ def observe_replay_quote(row, at, bid, ask):
     stats["max_bid"] = str(max(D(stats["max_bid"]), bid))
     stats["worst_open_gross_bid_mark"] = str(min(D(stats["worst_open_gross_bid_mark"]), mark))
     stats["best_open_gross_bid_mark"] = str(max(D(stats["best_open_gross_bid_mark"]), mark))
-    replay = interval.get("exit_reference_replay")
-    if replay is None or replay["proposal_conflict"] or not _stamp(replay["proposal_cutoff"]) < at:
-        return
-    replay["quote_events_after_proposal"] += 1
-    if bid > D(replay["proposal"]["reference"]):
-        return
-    prior = replay["first_crossing"]
-    candidate = dict(source_timestamp=at.isoformat(), bid=str(bid), ask=str(ask))
-    if prior is None or at < _stamp(prior["source_timestamp"]):
-        replay["first_crossing"] = candidate
-        replay["crossing_conflict"] = False
-    elif at == _stamp(prior["source_timestamp"]) and (bid != D(prior["bid"]) or ask != D(prior["ask"])):
-        replay["crossing_conflict"] = True
+    replays = [interval.get("exit_reference_replay")]
+    if not interval.get("family_reference_conflict"):
+        replays.extend(interval.get("family_reference_replays", {}).values())
+    for replay in replays:
+        if replay is None or replay["proposal_conflict"] or not _stamp(replay["proposal_cutoff"]) < at:
+            continue
+        replay["quote_events_after_proposal"] += 1
+        if bid > D(replay["proposal"]["reference"]):
+            continue
+        prior = replay["first_crossing"]
+        candidate = dict(source_timestamp=at.isoformat(), bid=str(bid), ask=str(ask))
+        if prior is None or at < _stamp(prior["source_timestamp"]):
+            replay["first_crossing"] = candidate
+            replay["crossing_conflict"] = False
+        elif at == _stamp(prior["source_timestamp"]) and (bid != D(prior["bid"]) or ask != D(prior["ask"])):
+            replay["crossing_conflict"] = True
 
 
 def observe_stop_liquidation_quote(row, at, quote, received_timestamp):
@@ -208,8 +229,7 @@ def observe_stop_liquidation_quote(row, at, quote, received_timestamp):
         context["maximum_source_to_receipt_ms"] = round(delay if prior is None else max(prior, delay), 3)
 
 
-def _finish_interval(interval):
-    replay = interval.get("exit_reference_replay")
+def _finish_reference(interval, replay):
     if replay is None:
         return "NO_QUALIFYING_PROPOSAL"
     for key in ("observed_crossing_bid_minus_recorded_exit", "comparison",
@@ -245,7 +265,13 @@ def finish_replay(row):
     row["evidence"].pop("exit_reference_replay", None)
     primary = None
     for interval in intervals:
-        interval["exit_reference_replay_status"] = _finish_interval(interval)
+        interval["exit_reference_replay_status"] = _finish_reference(
+            interval, interval.get("exit_reference_replay"))
+        family_replays = interval.get("family_reference_replays", {})
+        for replay in family_replays.values():
+            if interval.get("family_reference_conflict"):
+                replay["proposal_conflict"] = True
+            replay["status"] = _finish_reference(interval, replay)
         if primary is None and "exit_reference_replay" in interval:
             primary = interval
     if not intervals:
@@ -263,6 +289,9 @@ def summarize_replays(rows):
     interval_statuses = Counter()
     inventory_statuses = Counter()
     interval_proposed = defaultdict(Counter)
+    family_results = defaultdict(Counter)
+    competition_intervals = Counter()
+    family_lifecycles = defaultdict(set)
 
     def count(bucket, status, evidence):
         if evidence and not evidence["proposal_conflict"]:
@@ -283,14 +312,39 @@ def summarize_replays(rows):
             state = interval["exit_reference_replay_status"]
             interval_statuses[state] += 1
             count(interval_proposed, state, interval.get("exit_reference_replay"))
+            alternatives = interval.get("family_reference_replays", {})
+            if not alternatives:
+                continue
+            if interval.get("family_reference_conflict"):
+                competition_intervals["AMBIGUOUS_CUTOFF"] += 1
+                continue
+            competition_intervals["MULTIPLE_FAMILIES" if len(alternatives) > 1 else "SINGLE_FAMILY"] += 1
+            selected = interval["exit_reference_replay"]
+            for family, replay in alternatives.items():
+                family_lifecycles[family].add((row["lifecycle_id"], row["symbol"]))
+                count(family_results, replay["status"], replay)
+                # A paired mark is available only when both references cross
+                # strictly before the same recorded SELL boundary.
+                if (replay["status"] == state == "OBSERVED_FIRST_CROSSING"
+                        and family != selected["proposal"]["strategy"]):
+                    difference = D(replay["first_crossing"]["bid"]) - D(selected["first_crossing"]["bid"])
+                    family_results[family]["PAIRED_VS_SELECTED_" + (
+                        "HIGHER_MARK" if difference > ZERO else "LOWER_MARK" if difference < ZERO else "EQUAL_MARK")] += 1
     return dict(policy="FIRST_ELIGIBLE_GROSS_PROTECTION_REFERENCE_V1",
         inventory_policy="STRICT_STABLE_INVENTORY_INTERVALS_V1",
         statuses=dict(statuses), by_proposed_family={key:dict(value) for key,value in sorted(proposed.items())},
         inventory_statuses=dict(inventory_statuses), interval_statuses=dict(interval_statuses),
         by_interval_proposed_family={key:dict(value) for key,value in sorted(interval_proposed.items())},
+        same_cutoff_family_competition=dict(
+            policy="FIRST_ELIGIBLE_SAME_CUTOFF_ONE_REFERENCE_PER_FAMILY_V1",
+            intervals=dict(competition_intervals),
+            by_family={key:dict(value, distinct_lifecycles=len(family_lifecycles[key]))
+                       for key,value in sorted(family_results.items())},
+            scope="OBSERVED_BID_MARKS_NOT_STRATEGY_RETURNS_OR_WIN_RATES"),
         execution_authorized=False, policy_changes_applied=False,
         limitations=["First strictly subsequent source-time bid crossing within the same inventory interval is observed, not a fill.",
             "Delivery sequence, latency, queue depth, gaps and slippage are not proven.",
             "No observed crossing is not proof a stop would not have fired.",
             "Comparison uses only the next recorded sell group; later buys and ambiguous mixed-side timestamps are not guessed.",
+            "Alternatives are frozen at the same first eligible cutoff; paired comparisons require both crossings before the same next recorded sell.",
             "Interval counts are repeated observations within trades, not independent win-rate samples; no strategy is promoted."])

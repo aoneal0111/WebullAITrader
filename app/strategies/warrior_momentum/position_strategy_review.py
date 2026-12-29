@@ -103,8 +103,8 @@ def _price(value):
     return None
 
 
-def select_research_trail_reference(snapshot):
-    """Predeclared, observation-only gross-profit protection reference.
+def research_trail_references(snapshot, *, first_only=False):
+    """Return sorted contemporaneous eligible gross-profit protection references.
 
     Compare contemporaneous structures, not historical winners. A reference
     must improve the existing stop, be at or above recorded entry, and leave
@@ -116,17 +116,19 @@ def select_research_trail_reference(snapshot):
             or snapshot.get("quote_fresh") is not True
             or snapshot.get("finding") != "TIGHTER_STRUCTURE_OBSERVED"
             or snapshot.get("original_invalidation_observed") is not False):
-        return None
+        return ()
     entry, existing, bid, ask = (_price(snapshot.get(key)) for key in
                                  ("average_entry", "existing_stop", "bid", "ask"))
     if any(value is None for value in (entry, existing, bid, ask)) or bid > ask:
-        return None
+        return ()
     buffer = max(Decimal("0.01"), ask-bid)
     rows = snapshot.get("current_structures", ())
     if not isinstance(rows, (list, tuple)) or len(rows) > 64:
-        return None
+        return ()
     eligible = []
     for item in rows:
+        if not isinstance(item, dict):
+            return ()
         if (item.get("state") not in {"DETECTED", "STRENGTHENING"}
                 or item.get("bid_confirmed") is not True
                 or item.get("tighter_structure_observed") is not True):
@@ -140,10 +142,17 @@ def select_research_trail_reference(snapshot):
             continue
         eligible.append((stop, family, episode))
     if not eligible:
-        return None
-    stop, family, episode = sorted(eligible, key=lambda item: (-item[0], item[1], item[2]))[0]
-    return dict(policy="FIRST_ELIGIBLE_GROSS_PROTECTION_REFERENCE_V1",
+        return ()
+    ranked = sorted(eligible, key=lambda item: (-item[0], item[1], item[2]))
+    return tuple(dict(policy="FIRST_ELIGIBLE_GROSS_PROTECTION_REFERENCE_V1",
                 authority="OBSERVATION_ONLY", strategy=family, episode=episode,
                 reference=str(stop), observed_bid=str(bid), observed_ask=str(ask),
                 existing_stop=str(existing), average_entry=str(entry),
                 minimum_bid_buffer=str(buffer), alternatives=len(eligible))
+                for stop, family, episode in (ranked[:1] if first_only else ranked))
+
+
+def select_research_trail_reference(snapshot):
+    """Preserve the original tightest eligible reference selection."""
+    candidates = research_trail_references(snapshot, first_only=True)
+    return candidates[0] if candidates else None
