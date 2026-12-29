@@ -101,24 +101,88 @@ def _interval_at(row, at):
     return None
 
 
+def _protection_reference_block(snapshot):
+    """Classify missing reference evidence, independently of execution policy.
+
+    The canonical reference selector determines eligibility. These are
+    explanatory categories only; an unrecognized rejection stays unknown.
+    """
+    if (snapshot.get("policy") != "POSITION_STRATEGY_OBSERVATION_V1"
+            or snapshot.get("authority") != "OBSERVATION_ONLY"):
+        return "UNVERIFIED_SNAPSHOT_SCHEMA"
+    if snapshot.get("quote_fresh") is not True:
+        return "FRESH_QUOTE_NOT_CONFIRMED"
+    if snapshot.get("original_invalidation_observed") is True:
+        return "ORIGINAL_STRUCTURE_INVALIDATED"
+    if snapshot.get("original_invalidation_observed") is not False:
+        return "INVALIDATION_STATE_UNVERIFIED"
+    finding = snapshot.get("finding")
+    if finding in {"BID_AT_OR_BELOW_EXISTING_STOP",
+                   "CURRENT_CONTINUATION_EVIDENCE",
+                   "NO_CURRENT_CONTINUATION_EVIDENCE",
+                   "FRESH_EXECUTABLE_QUOTE_UNAVAILABLE"}:
+        return finding
+    if finding != "TIGHTER_STRUCTURE_OBSERVED":
+        return "UNKNOWN_POSITION_FINDING"
+    try:
+        entry, existing, bid, ask = (D(str(snapshot[key])) for key in
+                                     ("average_entry", "existing_stop", "bid", "ask"))
+        if not all(v.is_finite() and v > ZERO for v in (entry, existing, bid, ask)) or bid > ask:
+            return "INVALID_REFERENCE_PRICES"
+        rows = snapshot.get("current_structures")
+        if not isinstance(rows, (list, tuple)) or len(rows) > 64:
+            return "INVALID_STRUCTURE_EVIDENCE"
+        reasons = set()
+        for item in rows:
+            if not isinstance(item, dict):
+                return "INVALID_STRUCTURE_EVIDENCE"
+            if (item.get("state") not in {"DETECTED", "STRENGTHENING"}
+                    or item.get("bid_confirmed") is not True
+                    or item.get("tighter_structure_observed") is not True):
+                continue
+            stop, trigger = D(str(item["structural_stop"])), D(str(item["trigger"]))
+            if (not stop.is_finite() or not trigger.is_finite()
+                    or not existing < stop < trigger <= bid
+                    or not isinstance(item.get("strategy"), str) or not item["strategy"]
+                    or not isinstance(item.get("episode"), str) or not item["episode"]):
+                reasons.add("INVALID_STRUCTURE_GEOMETRY")
+            elif stop < entry:
+                reasons.add("STRUCTURAL_STOP_BELOW_ENTRY")
+            elif bid-stop < max(D("0.01"), ask-bid):
+                reasons.add("INSUFFICIENT_BID_BUFFER")
+            else:
+                reasons.add("REFERENCE_REJECTION_UNEXPLAINED")
+        if not reasons:
+            return "NO_CONFIRMED_TIGHTER_STRUCTURE"
+        return next(iter(reasons)) if len(reasons) == 1 else "MULTIPLE_STRUCTURE_BLOCKS"
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return "INVALID_STRUCTURE_EVIDENCE"
+
+
 def consider_position_snapshot(row, snapshot):
-    """Freeze the first eligible reference in each stable-inventory interval."""
+    """Freeze the first eligible reference; return offline attribution status."""
     if snapshot.get("lifecycle_id") != row["lifecycle_id"] or snapshot.get("symbol") != row["symbol"]:
-        return
+        return "LIFECYCLE_OR_SYMBOL_MISMATCH"
     try:
         at = _stamp(snapshot["cutoff"])
         interval = _interval_at(row, at)
         if interval is None:
-            return
+            return ("NO_STABLE_INVENTORY_INTERVAL" if not _intervals(row)
+                    else "OUTSIDE_STRICT_INVENTORY_INTERVAL")
+        quantity = D(str(snapshot.get("confirmed_quantity")))
+        average = D(str(snapshot.get("average_entry")))
+        if not quantity.is_finite() or not average.is_finite() or quantity <= ZERO or average <= ZERO:
+            return "INVALID_POSITION_IDENTITY"
+        if quantity != D(interval["quantity"]):
+            return "RECORDED_QUANTITY_MISMATCH"
+        if average != D(interval["average_entry"]):
+            return "RECORDED_COST_BASIS_MISMATCH"
         candidates = research_trail_references(snapshot)
         if not candidates:
-            return
+            return _protection_reference_block(snapshot)
         proposal = candidates[0]
-        if (D(str(snapshot["confirmed_quantity"])) != D(interval["quantity"])
-                or D(proposal["average_entry"]) != D(interval["average_entry"])):
-            return
     except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
-        return
+        return "INVALID_POSITION_EVIDENCE"
     # All alternatives are frozen at the same earliest eligible cutoff. For
     # each family retain the tightest reference, not a later hindsight winner.
     by_family = {}
@@ -143,6 +207,8 @@ def consider_position_snapshot(row, snapshot):
                     for family, item in interval["family_reference_replays"].items()}
         if by_family != original:
             interval["family_reference_conflict"] = True
+
+    return "ELIGIBLE_REFERENCE_OBSERVATION"
 
 
 

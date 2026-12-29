@@ -357,3 +357,59 @@ def test_family_crossing_before_additional_buy_is_not_a_sell_comparison():
     summary=summarize_replays([trade])["same_cutoff_family_competition"]
     assert summary["by_family"]["WIDE"]["OBSERVED_CROSSING_BEFORE_BUY_FILL"]==1
     assert not any(key.startswith("PAIRED") for key in summary["by_family"]["WIDE"])
+
+
+def test_offline_explains_blocked_protection_references_without_mutation():
+    cases = [
+        (dict(quote_fresh=False), "FRESH_QUOTE_NOT_CONFIRMED"),
+        (dict(original_invalidation_observed=True), "ORIGINAL_STRUCTURE_INVALIDATED"),
+        (dict(finding="NO_CURRENT_CONTINUATION_EVIDENCE"), "NO_CURRENT_CONTINUATION_EVIDENCE"),
+        (dict(finding="CURRENT_CONTINUATION_EVIDENCE"), "CURRENT_CONTINUATION_EVIDENCE"),
+        (dict(finding="BID_AT_OR_BELOW_EXISTING_STOP"), "BID_AT_OR_BELOW_EXISTING_STOP"),
+        (dict(structures=[structure(stop="9.95")]), "STRUCTURAL_STOP_BELOW_ENTRY"),
+        (dict(structures=[structure(stop="10.195",trigger="10.20")]), "INSUFFICIENT_BID_BUFFER"),
+        (dict(structures=[structure(bid_confirmed=False)]), "NO_CONFIRMED_TIGHTER_STRUCTURE"),
+        (dict(structures=[structure(stop="10.15",trigger="10.10")]), "INVALID_STRUCTURE_GEOMETRY"),
+        (dict(confirmed_quantity=9), "RECORDED_QUANTITY_MISMATCH"),
+        (dict(average_entry="10.01"), "RECORDED_COST_BASIS_MISMATCH"),
+        (dict(ms=150), "OUTSIDE_STRICT_INVENTORY_INTERVAL"),
+        (dict(policy="UNKNOWN"), "UNVERIFIED_SNAPSHOT_SCHEMA"),
+    ]
+    for changes, expected in cases:
+        trade = row()
+        observation = snapshot(**changes)
+        before = json.dumps(observation, sort_keys=True)
+        assert consider_position_snapshot(trade, observation) == expected
+        finish_replay(trade)
+        assert "exit_reference_replay" not in trade["evidence"]
+        assert json.dumps(observation, sort_keys=True) == before
+    trade = row()
+    assert consider_position_snapshot(trade, snapshot()) == "ELIGIBLE_REFERENCE_OBSERVATION"
+
+
+def test_review_reports_reference_blocks_only_for_matched_closed_inventory(tmp_path):
+    root,_,_=fixture(tmp_path)
+    capture=root/"db"/"forward-capture.sqlite3"
+    observations=[
+        snapshot(20, quote_fresh=False),
+        snapshot(30, structures=[structure(stop="9.95")]),
+        snapshot(40),
+        snapshot(50, lifecycle_id="OTHER"),
+    ]
+    with sqlite3.connect(capture) as db:
+        db.execute("CREATE TABLE capture_records(record_type,symbol,timestamp,payload_json)")
+        for item in observations:
+            db.execute("INSERT INTO capture_records VALUES (?,?,?,?)",
+                ("DECISION","TEST",item["cutoff"],
+                 json.dumps({"position_strategy_observation":item})))
+    before = capture.read_bytes()
+    report=review(root)
+    diagnostic=report["warrior_entry_diagnostics"]["protection_reference_diagnostics"]
+    expected={"FRESH_QUOTE_NOT_CONFIRMED":1,"STRUCTURAL_STOP_BELOW_ENTRY":1,
+              "ELIGIBLE_REFERENCE_OBSERVATION":1}
+    assert diagnostic["statuses"] == expected
+    assert next(iter(diagnostic["by_entry_family"].values())) == expected
+    assert report["trades"][0]["evidence"]["position_strategy_observations"]["reference_review_statuses"] == expected
+    assert report["warrior_entry_diagnostics"]["position_observations_unmatched"] == 1
+    assert report["policy_changes_applied"] is False
+    assert capture.read_bytes() == before

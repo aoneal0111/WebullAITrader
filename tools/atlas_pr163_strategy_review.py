@@ -39,11 +39,15 @@ def _read_capture(root, rows=()):
     stages = Counter()
     direct_reasons = Counter()
     competitions = Counter()
+    competition_readiness = Counter()
+    readiness_by_family = defaultdict(Counter)
     family_competition = defaultdict(Counter)
     family_competition_reasons = defaultdict(Counter)
     position_findings = Counter()
     position_coverage = defaultdict(Counter)
     position_matches = 0
+    protection_reference_statuses = Counter()
+    protection_reference_by_family = defaultdict(Counter)
     position_unmatched = 0
     positions = {(row["lifecycle_id"], row["symbol"]): row for row in rows
                  if row["status"] == "CLOSED"}
@@ -76,7 +80,11 @@ def _read_capture(root, rows=()):
                         for key in ("supportive_families", "tighter_structure_families"):
                             for family in set(position.get(key, ())):
                                 context[key][family] = context[key].get(family, 0) + 1
-                        consider_position_snapshot(row, position)
+                        reference_status = consider_position_snapshot(row, position)
+                        protection_reference_statuses[reference_status] += 1
+                        protection_reference_by_family[row["strategy_family"]][reference_status] += 1
+                        reference_counts = context.setdefault("reference_review_statuses", {})
+                        reference_counts[reference_status] = reference_counts.get(reference_status, 0) + 1
                         position_matches += 1
                     else:
                         position_unmatched += 1
@@ -84,6 +92,9 @@ def _read_capture(root, rows=()):
                 if not competition:
                     continue
                 competitions[str(competition.get("result"))] += 1
+                eligible_families = set()
+                strict_families = set()
+                selected_eligible = []
                 for proposal in competition.get("candidates", ()):
                     family = str(proposal.get("strategy"))
                     bucket = family_competition[family]
@@ -94,10 +105,36 @@ def _read_capture(root, rows=()):
                     bucket["proposals"] += 1
                     if proposal.get("technical_signal") and not proposal.get("reasons"):
                         bucket["geometry_eligible"] += 1
+                        eligible_families.add(family)
+                        strict = proposal.get("strict_ready")
+                        status = ("STRICT_READY" if strict is True else
+                                  "TECHNICAL_ONLY" if strict is False else "READINESS_UNRECORDED")
+                        readiness_by_family[family][status] += 1
+                        if strict is True:
+                            strict_families.add(family)
+                        if proposal.get("selected") is True:
+                            selected_eligible.append((family, strict))
                     if proposal.get("selected"):
                         bucket["selected"] += 1
                         if competition.get("result") == "GEOMETRY_RANKED":
                             bucket["ranked_wins"] += 1
+                if len(eligible_families) >= 2:
+                    competition_readiness["MULTIPLE_GEOMETRY_ELIGIBLE_FAMILIES"] += 1
+                elif eligible_families:
+                    competition_readiness["SINGLE_GEOMETRY_ELIGIBLE_FAMILY"] += 1
+                else:
+                    competition_readiness["NO_GEOMETRY_ELIGIBLE_FAMILY"] += 1
+                if len(strict_families) >= 2:
+                    competition_readiness["MULTIPLE_STRICT_READY_FAMILIES"] += 1
+                if competition.get("result") == "GEOMETRY_RANKED":
+                    if len(selected_eligible) != 1:
+                        competition_readiness["RANKED_WINNER_UNVERIFIED"] += 1
+                    elif selected_eligible[0][1] is True:
+                        competition_readiness["RANKED_WINNER_STRICT_READY"] += 1
+                    elif selected_eligible[0][1] is False:
+                        competition_readiness["RANKED_WINNER_TECHNICAL_ONLY"] += 1
+                    else:
+                        competition_readiness["RANKED_WINNER_READINESS_UNRECORDED"] += 1
                 continue
             if kind == "SHADOW_EVALUATION":
                 shadow[key].update(str(reason) for reason in p.get("reason_codes", ()))
@@ -134,10 +171,21 @@ def _read_capture(root, rows=()):
         direct_prebridge_stages=dict(stages.most_common()),
         direct_prebridge_reasons=dict(direct_reasons.most_common()),
         geometry_competitions=dict(competitions),
+        entry_competition_readiness=dict(
+            scope="CAPTURED_COMPARISON_ROWS_NOT_INDEPENDENT_SIGNALS_OR_TRADES",
+            comparison_counts=dict(competition_readiness),
+            eligible_readiness_by_family={family:dict(counts) for family, counts in sorted(readiness_by_family.items())},
+            outcome_replay_status="ADAPTED_STOP_AND_TARGET_PRICES_NOT_REQUIRED_IN_V1_CAPTURE",
+            note="Strict readiness is not dispatch authority. Structural geometry and reward ratios alone cannot reconstruct the adapted execution plan or prove profitability."),
         open_position_findings=dict(position_findings),
         open_position_detector_coverage={family:dict(counts) for family, counts in sorted(position_coverage.items())},
         position_observations_matched_to_closed_lifecycle=position_matches,
         position_observations_unmatched=position_unmatched,
+        protection_reference_diagnostics=dict(
+            scope="MATCHED_CLOSED_LIFECYCLE_OBSERVATIONS_NOT_TRADES",
+            statuses=dict(protection_reference_statuses),
+            by_entry_family={family:dict(counts) for family, counts in sorted(protection_reference_by_family.items())},
+            note="Eligibility is from the existing read-only reference selector; repeated observations are not independent trades. No policy is changed."),
         competition_by_family={family:dict(counts) for family,counts in sorted(family_competition.items())},
         competition_block_reasons_by_family={family:dict(counts.most_common())
             for family,counts in sorted(family_competition_reasons.items())},

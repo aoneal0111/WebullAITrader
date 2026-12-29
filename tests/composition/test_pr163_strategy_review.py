@@ -168,3 +168,38 @@ def test_baseline_missing_config_and_commissions_do_not_create_zero_returns(tmp_
     result=review(root)["strategy_baseline"]
     assert result["configuration_status"]=="UNVERIFIED_CONFIG"
     assert result["configured_families_by_owner"]=={}
+
+
+def test_entry_competition_distinguishes_geometry_from_strict_readiness(tmp_path):
+    root,_,_=fixture(tmp_path)
+    forward=root/"db"/"forward-capture.sqlite3"
+    at=datetime(2026,12,28,14,30,tzinfo=UTC).isoformat()
+    def candidate(family, strict, selected=False, reasons=None):
+        return dict(strategy=family, technical_signal=True, strict_ready=strict,
+                    selected=selected, reasons=reasons or [])
+    competitions=[
+        dict(result="GEOMETRY_RANKED",candidates=[
+            candidate("A", True, True), candidate("A", True),
+            candidate("B", True), candidate("C", False)]),
+        dict(result="GEOMETRY_RANKED",candidates=[
+            candidate("B", False, True), candidate("C", None)]),
+        dict(result="TECHNICAL_FALLBACK",candidates=[
+            candidate("D", False, True, ["WAIT"])]),
+    ]
+    with sqlite3.connect(forward) as db:
+        db.execute("CREATE TABLE capture_records(record_type,symbol,timestamp,payload_json)")
+        for comparison in competitions:
+            db.execute("INSERT INTO capture_records VALUES (?,?,?,?)",
+                ("DECISION","TEST",at,json.dumps({"strategy_competition":comparison})))
+    report=review(root,warrior_only=True)["warrior_entry_diagnostics"]["entry_competition_readiness"]
+    assert report["comparison_counts"] == {
+        "MULTIPLE_GEOMETRY_ELIGIBLE_FAMILIES":2,
+        "MULTIPLE_STRICT_READY_FAMILIES":1,
+        "RANKED_WINNER_STRICT_READY":1,
+        "RANKED_WINNER_TECHNICAL_ONLY":1,
+        "NO_GEOMETRY_ELIGIBLE_FAMILY":1,
+    }
+    assert report["eligible_readiness_by_family"] == {
+        "A":{"STRICT_READY":2}, "B":{"STRICT_READY":1,"TECHNICAL_ONLY":1},
+        "C":{"TECHNICAL_ONLY":1,"READINESS_UNRECORDED":1},
+    }
