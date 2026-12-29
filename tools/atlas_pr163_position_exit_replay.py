@@ -5,7 +5,7 @@ execution authorization, model training, or policy mutation.
 """
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from decimal import Decimal as D
 
@@ -186,7 +186,8 @@ def observe_stop_liquidation_quote(row, at, quote, received_timestamp):
 
     Quotes are not summed into volume, since identical displayed liquidity can
     recur. Fill-boundary timestamps are excluded from remaining-quantity
-    comparisons, while still counted as quote evidence.
+    comparisons. Instead, report both possible quantities around a SELL
+    fill group without inferring quote/fill sequence.
     """
     stop = row.get("stop_liquidation")
     if not stop or stop["first_stop_fill"] is None or stop["last_stop_fill"] is None:
@@ -196,7 +197,9 @@ def observe_stop_liquidation_quote(row, at, quote, received_timestamp):
     context = stop.setdefault("quote_context", dict(observed_quote_events=0,
         known_bid_size_events=0, missing_or_invalid_bid_size_events=0, zero_bid_size_events=0,
         min_bid_size=None, max_bid_size=None, compared_to_remaining_events=0,
-        bid_size_below_remaining_events=0, known_source_to_receipt_events=0,
+        bid_size_below_remaining_events=0, sell_fill_boundary_size_events=0,
+        boundary_bid_size_below_both_events=0, boundary_bid_size_below_pre_only_events=0,
+        boundary_bid_size_at_least_pre_events=0, known_source_to_receipt_events=0,
         missing_or_invalid_source_to_receipt_events=0, maximum_source_to_receipt_ms=None,
         scope="OBSERVED_TOP_OF_BOOK_AND_PROVIDER_RECEIPT_NOT_FILL_CAPACITY"))
     context["observed_quote_events"] += 1
@@ -216,6 +219,21 @@ def observe_stop_liquidation_quote(row, at, quote, received_timestamp):
         if interval is not None:
             context["compared_to_remaining_events"] += 1
             context["bid_size_below_remaining_events"] += int(size < D(interval["quantity"]))
+        else:
+            intervals = _intervals(row)
+            # bisect by end, not start: the final (flat) boundary also matters.
+            i = bisect_left(intervals, at, key=lambda item: _stamp(item["end"]))
+            if i < len(intervals):
+                before = intervals[i]
+                if _stamp(before["end"]) == at and before["next_fill_side"] == "SELL":
+                    pre = D(before["quantity"])
+                    post = pre - D(before["next_fill_quantity"])
+                    if ZERO <= post < pre:
+                        context["sell_fill_boundary_size_events"] += 1
+                        key = ("boundary_bid_size_below_both_events" if size < post else
+                               "boundary_bid_size_below_pre_only_events" if size < pre else
+                               "boundary_bid_size_at_least_pre_events")
+                        context[key] += 1
     try:
         received = _stamp(received_timestamp)
         delay = (received - at).total_seconds() * 1000

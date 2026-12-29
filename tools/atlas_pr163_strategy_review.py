@@ -12,6 +12,9 @@ import sqlite3
 
 from tools.atlas_pr163_scalper_fill_audit import audit, _stamp
 from tools.atlas_pr163_strategy_baseline import build_strategy_baseline
+from tools.atlas_pr163_entry_depth_review import (
+    init_entry_depth, observe_entry_depth, finish_entry_depth, summarize_entry_depth,
+)
 from tools.atlas_pr163_position_exit_replay import (
     build_inventory_replay, consider_position_snapshot, observe_replay_quote,
     observe_stop_liquidation_quote, finish_replay, summarize_replays,
@@ -190,7 +193,7 @@ def _trade_rows(timing):
                 'first_stop_fill_to_last_stop_fill_ms',
                 'recorded_net_quantity_after_first_stop_timestamp','recorded_stop_slippage_usd')},
             entry_risk_evidence=[{key:o.get(key) for key in ('order_id','quantity','filled_quantity',
-                'limit_price','structural_stop_price','recorded_risk_dollars')}
+                'limit_price','structural_stop_price','recorded_risk_dollars','created_at')}
                 for o in cycle['orders'] if o['side']=='BUY' and o['fills']],
             evidence={}))
     return rows
@@ -204,6 +207,8 @@ def _observe_quotes(root, rows):
         raise ValueError("RESEARCH_JOURNAL_BOUND")
     by_symbol = defaultdict(list)
     for row in rows:
+        for order in row["entry_risk_evidence"]:
+            order["entry_depth_review"] = init_entry_depth(order)
         if row["status"]=="CLOSED":
             by_symbol[row["symbol"]].append((row,_stamp(row["first_buy"]),_stamp(row["last_sell"])))
     malformed = quotes = 0
@@ -227,6 +232,8 @@ def _observe_quotes(root, rows):
                     continue
                 quotes+=1
                 for row,start,end in by_symbol[payload["symbol"]]:
+                    for order in row["entry_risk_evidence"]:
+                        observe_entry_depth(order, at, q, payload.get("received_timestamp"))
                     if start-PRE_ENTRY<=at<start:
                         field, price = "pre_entry_ask",ask
                     elif start<=at<=end:
@@ -242,6 +249,10 @@ def _observe_quotes(root, rows):
                     stats["min"]=str(min(D(stats["min"]),price))
                     stats["max"]=str(max(D(stats["max"]),price))
     for row in rows:
+        for order in row["entry_risk_evidence"]:
+            finish_entry_depth(order)
+            if row["status"] != "CLOSED":
+                order["entry_depth_review"]["status"] = "LIFECYCLE_NOT_VERIFIED_CLOSED"
         finish_replay(row)
         # Absence of recorded stop-window quotes is unknown, not a zero-volume market.
         row["stop_liquidation"].setdefault("quote_context", None)
@@ -287,6 +298,7 @@ def review(root: Path, *, warrior_only=False) -> dict:
     replay_summary = summarize_replays(rows)
     report.update(trades=rows,market_evidence=coverage,
         exit_reference_replay=replay_summary,
+        entry_depth_review=summarize_entry_depth(rows),
         strategy_baseline=build_strategy_baseline(root, rows, blocks, replay_summary),by_strategy=[
         dict(strategy=key[0],family=key[1],filled_lifecycles=len(items),
              closed_lifecycles=sum(row["status"]=="CLOSED" for row in items),
@@ -302,6 +314,7 @@ def review(root: Path, *, warrior_only=False) -> dict:
             "Structural exit reference replay freezes the first eligible observation per stable-inventory interval and compares only with its next sell group.",
             "Entry risk evidence is recorded metadata, not an aggregate risk guarantee; signed stop slippage is the recorded fill measure.",
             "STOP quote-size and source-to-receipt statistics are observations, not a reconstruction of executable depth, process delay or fill capacity.",
+            "Pre-creation depth comparisons use strictly prior source and receipt timestamps; they are not proof of strategy consumption or executable size.",
             "Missing recorded commissions or missing quote windows remain unknown; no policy is trained or promoted."])
     return report
 

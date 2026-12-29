@@ -288,6 +288,10 @@ def test_stop_quote_context_distinguishes_recorded_size_from_remaining_inventory
     assert context["zero_bid_size_events"]==1
     assert context["compared_to_remaining_events"]==3
     assert context["bid_size_below_remaining_events"]==2
+    assert context["sell_fill_boundary_size_events"]==2
+    assert context["boundary_bid_size_below_both_events"]==1
+    assert context["boundary_bid_size_below_pre_only_events"]==1
+    assert context["boundary_bid_size_at_least_pre_events"]==0
     assert context["known_source_to_receipt_events"]==4
     assert context["missing_or_invalid_source_to_receipt_events"]==2
     assert context["maximum_source_to_receipt_ms"]==20
