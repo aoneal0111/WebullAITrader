@@ -295,7 +295,7 @@ def _observe_quotes(root, rows, trigger_study=None):
                     if payload.get("event_type")!="QUOTE":
                         continue
                     symbol = payload.get("symbol")
-                    study_symbol = trigger_study is not None and symbol in trigger_study.by_symbol
+                    study_symbol = trigger_study is not None and trigger_study.observes_symbol(symbol)
                     if symbol not in by_symbol and not study_symbol:
                         continue
                     at=_stamp(payload["timestamp"])
@@ -307,7 +307,7 @@ def _observe_quotes(root, rows, trigger_study=None):
                     malformed+=1
                     continue
                 if study_symbol:
-                    trigger_study.observe(symbol, at, bid, payload.get("received_timestamp"))
+                    trigger_study.observe(symbol, at, bid, payload.get("received_timestamp"), ask=ask)
                     study_quotes += 1
                 if symbol in by_symbol:
                     quotes += 1

@@ -9,6 +9,7 @@ from datetime import timedelta
 from decimal import Decimal as D
 
 from tools.atlas_pr163_scalper_fill_audit import _stamp
+from tools.atlas_pr163_stale_quote_lineage import StaleQuoteLineage
 
 WINDOW = timedelta(minutes=5)
 MAX_AGE = timedelta(seconds=2)
@@ -34,6 +35,7 @@ class TriggerFollowthrough:
         self.exclusions = Counter()
         self.quote_timestamp_exclusions = Counter()
         self.quote_timestamp_samples = []
+        self.stale_quote_lineage = StaleQuoteLineage()
         self.bounded = False
         self.by_symbol = defaultdict(list)
 
@@ -60,6 +62,7 @@ class TriggerFollowthrough:
                           "SOURCE_AGE_5_TO_30_SECONDS" if age <= 30 else
                           "SOURCE_AGE_OVER_30_SECONDS")
                 self.quote_timestamp_exclusions[status] += 1
+                self.stale_quote_lineage.consider(symbol, decision, competition, at, quote_at)
                 if len(self.quote_timestamp_samples) < 32:
                     self.quote_timestamp_samples.append(dict(symbol=symbol, family=family,
                         cutoff=at.isoformat(), source_timestamp=quote_at.isoformat(),
@@ -109,13 +112,19 @@ class TriggerFollowthrough:
                                  first_trigger_source_timestamp=None, first_stop_source_timestamp=None)
 
     def prepare(self):
+        self.stale_quote_lineage.prepare()
         self.by_symbol.clear()
         for sample in self.samples.values():
             if not sample["ambiguous"]:
                 at = _stamp(sample["reference"]["cutoff"])
                 self.by_symbol[sample["reference"]["symbol"]].append((sample, at, at+WINDOW))
 
-    def observe(self, symbol, at, bid, received_timestamp):
+    def observes_symbol(self, symbol):
+        return symbol in self.by_symbol or symbol in self.stale_quote_lineage.by_symbol
+
+    def observe(self, symbol, at, bid, received_timestamp, *, ask=None):
+        if ask is not None:
+            self.stale_quote_lineage.observe(symbol, at, bid, ask, received_timestamp)
         # Caller validates bid/ask price geometry. No assumed receipt time.
         for sample, start, end in self.by_symbol.get(symbol, ()):
             if not start < at <= end:
@@ -180,6 +189,7 @@ class TriggerFollowthrough:
                     both_reference_source_mark_order=dict(observed_order),
                     excluded_proposal_observations=dict(self.exclusions),
                     decision_quote_timestamp_exclusions=dict(self.quote_timestamp_exclusions),
+                    stale_quote_lineage=self.stale_quote_lineage.report(),
                     decision_quote_timestamp_examples=list(self.quote_timestamp_samples),
                     samples=samples,
                     note="First verifiable observation per symbol/family/session; not independent trades. "
