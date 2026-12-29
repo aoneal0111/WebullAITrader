@@ -9,6 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, DecimalException
 
+from app.paper_trading.entry_depth import CONTROLLED_DEPTH_PARTICIPATION
 from app.paper_trading.order_models import OrderRequest, OrderSide, OrderType, PaperOrder
 
 ZERO = Decimal("0")
@@ -23,6 +24,7 @@ class PaperEntryExposureLimits:
     maximum_position_dollars: Decimal
     maximum_initial_risk: Decimal
     regular_close_entry_buffer_seconds: int = 0
+    displayed_depth_participation_fraction: Decimal | None = None
 
     def __post_init__(self) -> None:
         if type(self.maximum_open_positions) is not int or self.maximum_open_positions < 1:
@@ -30,6 +32,10 @@ class PaperEntryExposureLimits:
         if (type(self.regular_close_entry_buffer_seconds) is not int
                 or not 0 <= self.regular_close_entry_buffer_seconds <= 3600):
             raise ValueError("PAPER_ENTRY_CLOSE_BUFFER_INVALID")
+        fraction = self.displayed_depth_participation_fraction
+        if fraction is not None and (not isinstance(fraction, Decimal)
+                or not fraction.is_finite() or not ZERO < fraction <= 1):
+            raise ValueError("PAPER_ENTRY_DEPTH_FRACTION_INVALID")
         if any(not isinstance(value, Decimal) or not value.is_finite() or value <= ZERO
                for value in (self.maximum_quantity, self.maximum_position_dollars,
                              self.maximum_initial_risk)):
@@ -43,7 +49,8 @@ class PaperEntryExposureLimits:
         return cls(maximum_open_positions, Decimal(limits["maximum_quantity"]),
                    Decimal(limits["maximum_position_dollars"]),
                    Decimal(limits["maximum_initial_risk"]),
-                   CONTROLLED_REGULAR_CLOSE_ENTRY_BUFFER_SECONDS if controlled_native_sizing else 0)
+                   CONTROLLED_REGULAR_CLOSE_ENTRY_BUFFER_SECONDS if controlled_native_sizing else 0,
+                   CONTROLLED_DEPTH_PARTICIPATION if controlled_native_sizing else None)
 
     def rejection_reason(self, candidate: OrderRequest, history: tuple[PaperOrder, ...]) -> str | None:
         """Reserve slots for working BUYs and residual inventory.

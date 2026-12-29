@@ -310,6 +310,7 @@ class WarriorDesktopSidecar:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         paper_order_source: Callable[[str], object] | None = None,
         paper_acknowledgement_adopter: Callable[..., bool] | None = None,
+        entry_quantity_cap: Callable[[str], int | None] | None = None,
         observer_context_tap: object | None = None,
     ) -> None:
         self._observer_context_tap = observer_context_tap
@@ -340,6 +341,7 @@ class WarriorDesktopSidecar:
         self._paper_exit_fill_source = paper_exit_fill_source
         self._paper_working_entry_source = paper_working_entry_source
         self._execution_quote_source = execution_quote_source
+        self._entry_quantity_cap = entry_quantity_cap
         self._order_flow = OrderFlowPollingService(order_flow_client)
         self._research_observer = research_observer
         self._entry_value_observer = entry_value_observer
@@ -786,6 +788,7 @@ class WarriorDesktopSidecar:
                     paper_exit_fill_source=self._paper_exit_fill_source,
                     paper_working_entry_source=self._paper_working_entry_source,
                     execution_quote_source=self._execution_quote_source,
+                    entry_quantity_cap=self._entry_quantity_cap,
                     execution_permitted=lambda: self._accept_execution,
                     account_refresh_source=self._account_source,
                     entry_value_observer=getattr(

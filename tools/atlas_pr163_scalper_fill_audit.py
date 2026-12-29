@@ -77,6 +77,12 @@ def audit(root: Path) -> dict:
             order_type=req.get("order_type"), limit_price=req.get("limit_price"),
             stop_price=req.get("stop_price"), structural_stop_price=req.get("structural_stop_price"),
             recorded_risk_dollars=meta.get("risk_dollars"), stop_triggered=meta.get("stop_triggered"),
+            controlled_depth_at_dispatch={key: meta[key] for key in (
+                "controlled_depth_cap", "controlled_depth_source_at", "controlled_depth_receipt_at",
+                "controlled_depth_bid", "controlled_depth_ask", "controlled_depth_bid_size",
+                "controlled_depth_ask_size", "controlled_depth_reserved_quantity",
+                "controlled_depth_participation_fraction",
+            ) if key in meta} or None,
             created_at=at.isoformat(), updated_at=updated.isoformat(),
             average_fill_price=order.get("average_fill_price"), fills=fills))
     lifecycles = []

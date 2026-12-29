@@ -193,7 +193,7 @@ def _trade_rows(timing):
                 'first_stop_fill_to_last_stop_fill_ms',
                 'recorded_net_quantity_after_first_stop_timestamp','recorded_stop_slippage_usd')},
             entry_risk_evidence=[{key:o.get(key) for key in ('order_id','quantity','filled_quantity',
-                'limit_price','structural_stop_price','recorded_risk_dollars','created_at')}
+                'limit_price','structural_stop_price','recorded_risk_dollars','created_at','controlled_depth_at_dispatch')}
                 for o in cycle['orders'] if o['side']=='BUY' and o['fills']],
             evidence={}))
     return rows

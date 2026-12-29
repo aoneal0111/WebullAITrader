@@ -409,6 +409,13 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
             )
             if composition.paper_trading_commands.gateway.entry_exposure_limits != expected_limits:
                 raise ControlledPaperError("CONTROLLED_GATEWAY_ENTRY_LIMITS_NOT_BOUND")
+            expected_depth_source = (composition.paper_trading_commands.gateway.entry_quantity_cap
+                                     if native_sizing else None)
+            if (composition.warrior_forward_sidecar is None
+                    or composition.quick_scalper_runtime is None
+                    or composition.warrior_forward_sidecar._entry_quantity_cap != expected_depth_source
+                    or composition.quick_scalper_runtime._entry_quantity_cap != expected_depth_source):
+                raise ControlledPaperError("CONTROLLED_NATIVE_DEPTH_SIZING_NOT_BOUND")
             application.aboutToQuit.connect(
                 lambda: _record_application_quit(composition.runtime_service)
             )
@@ -444,6 +451,8 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
                 print("CONTROLLED_GATEWAY_ENTRY_LIMITS_BOUND=TRUE", flush=True)
                 print("CONTROLLED_REGULAR_CLOSE_ENTRY_BUFFER_SECONDS="
                       + str(expected_limits.regular_close_entry_buffer_seconds), flush=True)
+                print("CONTROLLED_ENTRY_DEPTH_PARTICIPATION="
+                      + str(expected_limits.displayed_depth_participation_fraction), flush=True)
                 print("CONTROLLED_PAPER_SIZING=" + ("NATIVE_ACCOUNT_BOUNDED" if native_sizing else "TEN_SHARE_SAFETY_TRIAL"), flush=True)
                 print("CONTROLLED_WARRIOR_LIBRARY=" + str(warrior_library).upper(), flush=True)
                 print("CONTROLLED_WARRIOR_FAMILIES=" + str(len(spec["families"]["WARRIOR_MOMENTUM"])), flush=True)

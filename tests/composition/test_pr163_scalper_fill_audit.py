@@ -83,3 +83,21 @@ def test_audit_reports_partial_stop_duration_and_recorded_slippage(tmp_path):
     assert next(o for o in cycle["orders"] if o["side"] == "BUY")["recorded_risk_dollars"] == "10"
     assert next(o for o in cycle["orders"] if o["side"] == "SELL")["stop_price"] == "9.50"
     assert path.read_bytes() == original
+
+def test_dispatch_depth_evidence_preserved_as_recorded_metadata(tmp_path):
+    root, path, _ = fixture(tmp_path)
+    with sqlite3.connect(path) as db:
+        buy = json.loads(db.execute("SELECT payload FROM orders WHERE order_id='b'").fetchone()[0])
+        buy["request"]["metadata"].update(controlled_depth_cap="47",
+            controlled_depth_participation_fraction="0.25",
+            controlled_depth_bid_size="1156", controlled_depth_ask_size="189",
+            controlled_depth_reserved_quantity="0")
+        db.execute("UPDATE orders SET payload=? WHERE order_id='b'", (json.dumps(buy),))
+    original = path.read_bytes()
+    cycle = audit(root)["timelines"][0]
+    depth = next(o for o in cycle["orders"] if o["side"] == "BUY")["controlled_depth_at_dispatch"]
+    assert depth["controlled_depth_cap"] == "47"
+    assert depth["controlled_depth_ask_size"] == "189"
+    assert depth["controlled_depth_reserved_quantity"] == "0"
+    assert next(o for o in cycle["orders"] if o["side"] == "SELL")["controlled_depth_at_dispatch"] is None
+    assert path.read_bytes() == original

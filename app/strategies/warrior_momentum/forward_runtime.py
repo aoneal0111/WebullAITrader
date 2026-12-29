@@ -63,7 +63,7 @@ from .opportunity_engine import (
     WarriorOpportunityEngine, WarriorOpportunityState,
     WarriorOpportunityTransition,
 )
-from .risk import size_position
+from .risk import size_position, resolve_entry_quantity_cap
 from .quick_scalper import StrategyOwner, SymbolOwnershipRegistry
 from .session_risk import (
     assess_overnight_carry, entry_cutoff_reached, flatten_window_reached,
@@ -406,6 +406,7 @@ class WarriorForwardCaptureService:
         paper_entry_review_refresher: Callable[..., object] | None = None,
         observer_context_tap: object | None = None,
         recovery_cancelled: Callable[[], bool] | None = None,
+        entry_quantity_cap: Callable[[str], int | None] | None = None,
     ) -> None:
         if observer_context_tap is not None:
             from app.asset_modules.grok_observer_runtime_tap import RuntimeContextTap
@@ -436,6 +437,7 @@ class WarriorForwardCaptureService:
         self._paper_exit_fill_source = paper_exit_fill_source
         self._paper_working_entry_source = paper_working_entry_source
         self._execution_quote_source = execution_quote_source
+        self._entry_quantity_cap = entry_quantity_cap
         self._execution_permitted = execution_permitted or (lambda: True)
         self._account_refresh_source = account_refresh_source
         self._entry_value_observer = entry_value_observer
@@ -1772,6 +1774,25 @@ class WarriorForwardCaptureService:
                         lifecycle_id=lifecycle_identity(signal), **details,
                     ),
                 )
+                depth_cap = None
+                depth_wait = False
+                if not opportunity_assessment.reason_codes and self._entry_quantity_cap is not None:
+                    depth_cap = resolve_entry_quantity_cap(self._entry_quantity_cap, symbol)
+                    depth_wait = depth_cap == 0
+                    performance_diagnostics.record_entry_funnel(
+                        symbol, stage="DISPLAYED_DEPTH_SIZING",
+                        outcome="WAIT" if depth_wait else "ACCEPTED",
+                        reason="FRESH_DISPLAYED_DEPTH_UNAVAILABLE_OR_INSUFFICIENT" if depth_wait else None,
+                        displayed_depth_cap=depth_cap,
+                        timestamp=value.evaluation_timestamp or observation.timestamp,
+                    )
+                    if depth_wait:
+                        # Temporary depth uncertainty must not retire the
+                        # technical generation or acquire strategy ownership.
+                        opportunity_assessment = replace(
+                            opportunity_assessment, adaptive_result=AdaptiveOpportunityResult.WAIT,
+                            reason_codes=(OpportunityReason.EXECUTION_QUALITY_WAIT,),
+                        )
                 opportunity = self.opportunity_engine.apply_assessment(
                     opportunity_assessment
                 )
@@ -1785,6 +1806,9 @@ class WarriorForwardCaptureService:
                     downstream_clear_reason = "WAIT_ADAPTIVE_OPPORTUNITY"
                     prebridge_reasons = tuple(sorted(reason.value for reason in opportunity_reasons))
                     adaptive_labels: list[str] = []
+                    if depth_wait:
+                        prebridge_reasons += ("FRESH_DISPLAYED_DEPTH_UNAVAILABLE_OR_INSUFFICIENT",)
+                        adaptive_labels.append("displayed depth")
 
                     if (
                         OpportunityReason.EXCESSIVE_CURRENT_STRUCTURE_DISPLACEMENT
@@ -1895,6 +1919,7 @@ class WarriorForwardCaptureService:
                         },
                         broker_restriction=account.broker_restriction,
                         config=self.config.risk,
+                        quantity_cap=depth_cap,
                         symbol_authorized=symbol_authorization.authorized,
                         diagnostic=lambda reason, details: performance_diagnostics.record_entry_funnel(
                             symbol, stage="RISK_AUTHORIZATION", outcome="REJECTED",
@@ -3304,6 +3329,7 @@ class WarriorForwardCaptureService:
             broker_restriction=account.broker_restriction,
             config=self.config.risk,
             symbol_authorized=_paper_symbol_authorization(signal, account).authorized,
+            quantity_cap=resolve_entry_quantity_cap(self._entry_quantity_cap, signal.symbol),
         )
         if not position.approved:
             return
@@ -3395,6 +3421,7 @@ class WarriorForwardCaptureService:
             exposure_limit=account.exposure_limit, risk_engine_approved=account.risk_engine_approved,
             broker_restriction=account.broker_restriction, config=self.config.risk,
             symbol_authorized=_paper_symbol_authorization(signal, account).authorized,
+            quantity_cap=resolve_entry_quantity_cap(self._entry_quantity_cap, signal.symbol),
         )
         if (
             not position.approved or self._paper_entry_submitter is None
@@ -3473,6 +3500,7 @@ class WarriorForwardCaptureService:
             exposure_limit=account.exposure_limit, risk_engine_approved=account.risk_engine_approved,
             broker_restriction=account.broker_restriction, config=self.config.risk,
             symbol_authorized=_paper_symbol_authorization(signal, account).authorized,
+            quantity_cap=resolve_entry_quantity_cap(self._entry_quantity_cap, signal.symbol),
         )
         if not position.approved or self._paper_entry_submitter is None:
             return False

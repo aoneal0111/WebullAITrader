@@ -40,6 +40,7 @@ from app.paper_trading.order_book import (
     PaperOrderBook,
 )
 from app.paper_trading.entry_exposure import PaperEntryExposureLimits
+from app.paper_trading.entry_depth import EntryDepthBook, reserved_entry_quantity
 from app.paper_trading.execution_engine import (
     ExecutionReport,
     PaperExecutionEngine,
@@ -154,6 +155,9 @@ class PaperOrderGateway:
         if entry_exposure_limits is not None and not isinstance(entry_exposure_limits, PaperEntryExposureLimits):
             raise TypeError("entry_exposure_limits must be PaperEntryExposureLimits or None")
         self._entry_exposure_limits = entry_exposure_limits
+        fraction = (entry_exposure_limits.displayed_depth_participation_fraction
+                    if entry_exposure_limits is not None else None)
+        self._entry_depth = EntryDepthBook(fraction) if fraction is not None else None
         self._order_book = order_book
         self._execution_engine = (
             execution_engine
@@ -281,6 +285,33 @@ class PaperOrderGateway:
         with self._lock:
             return self._durability_error is not None
 
+    def entry_quantity_cap(self, symbol: str) -> int | None:
+        """Read-only sizing preview; final BUY admission repeats under mutation lock."""
+        with self._lock:
+            if self._entry_depth is None:
+                return None
+            budget = self._entry_depth.budget(symbol, self._now())
+            if budget.reason is not None:
+                return 0
+            reserved = reserved_entry_quantity(self._order_book.history(), symbol)
+            if reserved is None:
+                return 0
+            return max(0, int(Decimal(budget.shares) - reserved))
+
+    def _check_entry_depth(self, candidate, history, at):
+        if self._entry_depth is None:
+            return None, {}
+        budget = self._entry_depth.budget(candidate.symbol, at)
+        if budget.reason is not None:
+            return budget.reason, {}
+        reserved = reserved_entry_quantity(history, candidate.symbol)
+        if reserved is None:
+            return "PAPER_ENTRY_DEPTH_RESERVATION_UNVERIFIED", {}
+        if reserved + candidate.quantity > Decimal(budget.shares):
+            return "PAPER_ENTRY_DEPTH_QUANTITY_LIMIT", {}
+        return None, {**budget.metadata(), "controlled_depth_reserved_quantity": str(reserved),
+                      "controlled_depth_participation_fraction": str(self._entry_depth.fraction)}
+
     def precheck_entry_exposure(self, request: OrderPlacementRequest) -> str | None:
         """Avoid spending trial attempts on already-reserved exposure.
 
@@ -306,7 +337,9 @@ class PaperOrderGateway:
                 )
             except (TypeError, ValueError, ArithmeticError):
                 return "PAPER_ENTRY_EXPOSURE_UNVERIFIED"
-            return self._entry_exposure_limits.rejection_reason(candidate, self._order_book.history())
+            history = self._order_book.history()
+            reason = self._entry_exposure_limits.rejection_reason(candidate, history)
+            return reason or self._check_entry_depth(candidate, history, self._now())[0]
 
     def place_order(
         self,
@@ -439,9 +472,14 @@ class PaperOrderGateway:
             )
 
             if self._entry_exposure_limits is not None and paper_request.side is PaperOrderSide.BUY:
+                history = self._order_book.history()
                 reason = close_guard_reason or self._entry_exposure_limits.rejection_reason(
-                    paper_request, self._order_book.history(),
+                    paper_request, history,
                 )
+                if reason is None:
+                    reason, depth_metadata = self._check_entry_depth(paper_request, history, created_at)
+                    if depth_metadata:
+                        paper_request = replace(paper_request, metadata={**paper_metadata, **depth_metadata})
                 if reason is not None:
                     self._append_journal(JournalEventType.REJECTION, order.request_id,
                                          created_at, reason)
@@ -888,6 +926,18 @@ class PaperOrderGateway:
             )
 
         evaluated_at = self._clock()
+        # Retain one causal top-of-book snapshot per symbol for new BUY sizing.
+        # Do not apply this filter to matching or SELL protection.
+        if self._entry_depth is not None:
+            with self._lock:
+                payload = event.payload
+                try:
+                    self._entry_depth.observe(event.symbol, event.source, event.timestamp,
+                        event.received_timestamp, payload.bid, payload.ask,
+                        payload.bid_size, payload.ask_size, now=evaluated_at)
+                except (ValueError, TypeError, ArithmeticError, AttributeError):
+                    # The diagnostic admission input cannot interrupt protection.
+                    self._entry_depth.invalidate(event.symbol)
         if event.received_timestamp is not None:
             processing_age = Decimal(str(max(
                 0,

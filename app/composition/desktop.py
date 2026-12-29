@@ -475,6 +475,13 @@ def create_desktop_composition(
                                   if entry_exposure_limits is not None else None))
         paper_trading_commands = replace(paper_trading_commands, trading_service=qualified_equity_service)
 
+    entry_quantity_cap = (
+        paper_trading_commands.gateway.entry_quantity_cap
+        if paper_trading_commands is not None
+        and paper_trading_commands.gateway.entry_exposure_limits is not None
+        and paper_trading_commands.gateway.entry_exposure_limits.displayed_depth_participation_fraction is not None
+        else None
+    )
     autonomous_paper_bridge = None
     paper_controller_service = None
     quick_scalper_runtime = None
@@ -568,6 +575,7 @@ def create_desktop_composition(
             position_quantity_source=trading_state_sources.position_quantity,
             execution_quote_source=scalper_execution_quote_source,
             risk_config=warrior_strategy_config.risk,
+            entry_quantity_cap=entry_quantity_cap,
             live_trading_enabled=operational_configuration.live_trading_enabled,
             environment=operational_configuration.environment.value,
             ownership=shared_strategy_ownership,
@@ -642,6 +650,7 @@ def create_desktop_composition(
             else autonomous_paper_bridge.has_working_entry
         ),
         execution_quote_source=warrior_execution_quote_source,
+        entry_quantity_cap=entry_quantity_cap,
         order_flow_client=shared_rest_market_data,
         research_observer=trade_intelligence_observer,
         entry_value_observer=entry_opportunity_value_observer,
