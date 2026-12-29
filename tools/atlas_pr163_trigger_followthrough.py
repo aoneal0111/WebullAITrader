@@ -32,6 +32,8 @@ class TriggerFollowthrough:
     def __init__(self):
         self.samples = {}
         self.exclusions = Counter()
+        self.quote_timestamp_exclusions = Counter()
+        self.quote_timestamp_samples = []
         self.bounded = False
         self.by_symbol = defaultdict(list)
 
@@ -52,6 +54,16 @@ class TriggerFollowthrough:
             quote_at = _stamp(decision["quote_timestamp"])
             if not at-MAX_AGE <= quote_at <= at:
                 self.exclusions["STALE_OR_FUTURE_DECISION_QUOTE"] += 1
+                age = (at-quote_at).total_seconds()
+                status = ("SOURCE_AHEAD_OF_DECISION" if age < 0 else
+                          "SOURCE_AGE_2_TO_5_SECONDS" if age <= 5 else
+                          "SOURCE_AGE_5_TO_30_SECONDS" if age <= 30 else
+                          "SOURCE_AGE_OVER_30_SECONDS")
+                self.quote_timestamp_exclusions[status] += 1
+                if len(self.quote_timestamp_samples) < 32:
+                    self.quote_timestamp_samples.append(dict(symbol=symbol, family=family,
+                        cutoff=at.isoformat(), source_timestamp=quote_at.isoformat(),
+                        signed_source_age_seconds=age, status=status))
                 return
             bid, ask = _price(competition["bid"]), _price(competition["ask"])
             obs = decision["observation"]
@@ -129,6 +141,7 @@ class TriggerFollowthrough:
         counts = Counter()
         by_family = defaultdict(Counter)
         by_context = defaultdict(Counter)
+        observed_order = Counter()
         samples = []
         for _, sample in sorted(self.samples.items()):
             ref = sample["reference"]
@@ -146,7 +159,15 @@ class TriggerFollowthrough:
             by_family[ref["family"]][status] += 1
             by_context[ref["rejection_context"]][status] += 1
             trigger_at = sample["first_trigger_source_timestamp"]
-            samples.append(dict(sample, status=status,
+            stop_at = sample["first_stop_source_timestamp"]
+            source_order = None
+            if trigger_at is not None and stop_at is not None and not sample["ambiguous"]:
+                trigger_time, stop_time = _stamp(trigger_at), _stamp(stop_at)
+                source_order = ("TRIGGER_MARK_EARLIER" if trigger_time < stop_time else
+                                "STOP_MARK_EARLIER" if stop_time < trigger_time else
+                                "SAME_SOURCE_TIMESTAMP_AMBIGUOUS")
+                observed_order[source_order] += 1
+            samples.append(dict(sample, status=status, both_reference_source_mark_order=source_order,
                 seconds_to_first_recorded_trigger_mark=None if trigger_at is None else
                     (_stamp(trigger_at)-_stamp(ref["cutoff"])).total_seconds()))
         return dict(scope="FIRST_RECORDED_UNCONFIRMED_STRUCTURAL_REFERENCE_SHADOW_ONLY",
@@ -156,7 +177,10 @@ class TriggerFollowthrough:
                     sample_count=len(samples), statuses=dict(counts),
                     by_family={key:dict(value) for key,value in sorted(by_family.items())},
                     by_rejection_context={key:dict(value) for key,value in sorted(by_context.items())},
+                    both_reference_source_mark_order=dict(observed_order),
                     excluded_proposal_observations=dict(self.exclusions),
+                    decision_quote_timestamp_exclusions=dict(self.quote_timestamp_exclusions),
+                    decision_quote_timestamp_examples=list(self.quote_timestamp_samples),
                     samples=samples,
                     note="First verifiable observation per symbol/family/session; not independent trades. "
                          "Recorded bid marks may be sparse or conflicting; first timestamps are matching source marks, "

@@ -14,6 +14,7 @@ from app.opportunity_discovery import (
     TaxonomyEpisodeRecovery,
 )
 from app.performance_diagnostics import performance_diagnostics
+from app.trade_intelligence.competition_capture import freeze_adapted_plan
 
 
 class TaxonomyPaperExecutionBridge:
@@ -143,7 +144,8 @@ class TaxonomyPaperExecutionBridge:
                 reasons.append("EXECUTION_QUALITY_WAIT")
             evaluation.update(strict_ready=strict_ready, first_target_r=comparison.first_target_r,
                 final_target_r=comparison.final_target_r, displacement_percent=comparison.displacement_percent,
-                reasons=tuple(reasons))
+                reasons=tuple(reasons),
+                adapted_plan=freeze_adapted_plan(plan))
             if comparison.eligible and not reasons:
                 # Prefer an immediately strict-ready proposal, then risk-adjusted
                 # remaining reward. A native tie retains its identity.

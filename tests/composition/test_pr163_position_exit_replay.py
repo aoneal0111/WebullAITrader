@@ -413,3 +413,28 @@ def test_review_reports_reference_blocks_only_for_matched_closed_inventory(tmp_p
     assert report["warrior_entry_diagnostics"]["position_observations_unmatched"] == 1
     assert report["policy_changes_applied"] is False
     assert capture.read_bytes() == before
+
+
+def test_quantity_mismatch_details_compare_adjacent_fill_boundaries():
+    from tools.atlas_pr163_position_exit_replay import quantity_mismatch_details
+    trade=row()
+    trade["inventory_replay"]={"status":"VERIFIED_CLOSED_INVENTORY","intervals":[
+        dict(start=stamp(10).isoformat(),end=stamp(25).isoformat(),
+             quantity="10",average_entry="10",next_fill_side="SELL",
+             next_fill_quantity="4",next_fill_vwap="10.10",quote_marks=None),
+        dict(start=stamp(25).isoformat(),end=stamp(150).isoformat(),
+             quantity="6",average_entry="10",next_fill_side="SELL",
+             next_fill_quantity="6",next_fill_vwap="10.10",quote_marks=None)]}
+    before=snapshot(24,confirmed_quantity=6)
+    after=snapshot(26,confirmed_quantity=10)
+    assert consider_position_snapshot(trade,before)=="RECORDED_QUANTITY_MISMATCH"
+    assert consider_position_snapshot(trade,after)=="RECORDED_QUANTITY_MISMATCH"
+    earlier=quantity_mismatch_details(trade,before)
+    later=quantity_mismatch_details(trade,after)
+    assert earlier["adjacent_quantity_matches"]==["NEXT_RECORDED_INVENTORY"]
+    assert later["adjacent_quantity_matches"]==["PRIOR_RECORDED_INVENTORY"]
+    assert earlier["signed_quantity_difference"]=="-4"
+    assert later["signed_quantity_difference"]=="4"
+    assert earlier["seconds_before_next_fill"]==.001
+    assert later["seconds_after_previous_fill"]==.001
+    assert quantity_mismatch_details(trade,snapshot(25,confirmed_quantity=6)) is None

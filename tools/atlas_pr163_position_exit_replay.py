@@ -159,6 +159,41 @@ def _protection_reference_block(snapshot):
         return "INVALID_STRUCTURE_EVIDENCE"
 
 
+def quantity_mismatch_details(row, snapshot):
+    """Retrospective fill boundary context; neither source is declared correct."""
+    at = _stamp(snapshot["cutoff"])
+    interval = _interval_at(row, at)
+    if interval is None:
+        return None
+    quantity = D(interval["quantity"])
+    recorded = D(str(snapshot["confirmed_quantity"]))
+    if recorded == quantity:
+        return None
+    intervals = _intervals(row)
+    index = bisect_right(intervals, at, key=lambda item: _stamp(item["start"])) - 1
+    previous = intervals[index-1] if index > 0 else None
+    previous_quantity = (D(previous["quantity"]) if previous is not None
+        and previous["end"] == interval["start"] else ZERO)
+    next_quantity = quantity + D(interval["next_fill_quantity"]) * (
+        1 if interval["next_fill_side"] == "BUY" else -1)
+    matches = []
+    if recorded == previous_quantity:
+        matches.append("PRIOR_RECORDED_INVENTORY")
+    if recorded == next_quantity:
+        matches.append("NEXT_RECORDED_INVENTORY")
+    return dict(symbol=row["symbol"], lifecycle_id=row["lifecycle_id"],
+        cutoff=at.isoformat(), reported_quantity=str(recorded),
+        reconstructed_quantity=str(quantity),
+        signed_quantity_difference=str(recorded-quantity),
+        interval_start=interval["start"], interval_end=interval["end"],
+        previous_recorded_quantity=str(previous_quantity),
+        next_recorded_quantity=str(next_quantity),
+        seconds_after_previous_fill=round((at-_stamp(interval["start"])).total_seconds(),6),
+        seconds_before_next_fill=round((_stamp(interval["end"])-at).total_seconds(),6),
+        next_fill_side=interval["next_fill_side"], adjacent_quantity_matches=matches,
+        scope="RETROSPECTIVE_FILL_TIME_COMPARISON_NOT_RUNTIME_STATE_PROOF")
+
+
 def consider_position_snapshot(row, snapshot):
     """Freeze the first eligible reference; return offline attribution status."""
     if snapshot.get("lifecycle_id") != row["lifecycle_id"] or snapshot.get("symbol") != row["symbol"]:

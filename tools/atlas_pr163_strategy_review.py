@@ -17,7 +17,7 @@ from tools.atlas_pr163_entry_depth_review import (
     init_entry_depth, observe_entry_depth, finish_entry_depth, summarize_entry_depth,
 )
 from tools.atlas_pr163_position_exit_replay import (
-    build_inventory_replay, consider_position_snapshot, observe_replay_quote,
+    build_inventory_replay, consider_position_snapshot, observe_replay_quote, quantity_mismatch_details,
     observe_stop_liquidation_quote, finish_replay, summarize_replays,
 )
 
@@ -41,6 +41,7 @@ def _read_capture(root, rows=(), trigger_study=None):
     direct_reasons = Counter()
     competitions = Counter()
     competition_readiness = Counter()
+    adapted_plan_capture = Counter()
     readiness_by_family = defaultdict(Counter)
     family_competition = defaultdict(Counter)
     family_competition_reasons = defaultdict(Counter)
@@ -48,6 +49,7 @@ def _read_capture(root, rows=(), trigger_study=None):
     position_coverage = defaultdict(Counter)
     position_matches = 0
     protection_reference_statuses = Counter()
+    position_quantity_mismatch_samples = []
     protection_reference_by_family = defaultdict(Counter)
     position_unmatched = 0
     positions = {(row["lifecycle_id"], row["symbol"]): row for row in rows
@@ -83,6 +85,11 @@ def _read_capture(root, rows=(), trigger_study=None):
                                 context[key][family] = context[key].get(family, 0) + 1
                         reference_status = consider_position_snapshot(row, position)
                         protection_reference_statuses[reference_status] += 1
+                        if (reference_status == "RECORDED_QUANTITY_MISMATCH"
+                                and len(position_quantity_mismatch_samples) < 64):
+                            mismatch = quantity_mismatch_details(row, position)
+                            if mismatch is not None:
+                                position_quantity_mismatch_samples.append(mismatch)
                         protection_reference_by_family[row["strategy_family"]][reference_status] += 1
                         reference_counts = context.setdefault("reference_review_statuses", {})
                         reference_counts[reference_status] = reference_counts.get(reference_status, 0) + 1
@@ -106,6 +113,16 @@ def _read_capture(root, rows=(), trigger_study=None):
                     for reason in set(map(str, proposal.get("reasons") or ())):
                         family_competition_reasons[family][reason] += 1
                     bucket["proposals"] += 1
+                    if proposal.get("technical_signal") is True:
+                        adapted = proposal.get("adapted_plan")
+                        status = ("PLAN_EVIDENCE_RECORDED" if isinstance(adapted, dict)
+                            and adapted.get("schema") == "ADAPTED_ENTRY_PLAN_OBSERVATION_V1"
+                            and adapted.get("authority") == "OBSERVATION_ONLY"
+                            and all(adapted.get(key) is not None for key in
+                                ("entry_trigger", "comparison_trigger", "adapted_stop", "targets",
+                                 "risk_per_share", "signal_timestamp"))
+                            else "PLAN_EVIDENCE_UNAVAILABLE")
+                        adapted_plan_capture[status] += 1
                     if proposal.get("technical_signal") and not proposal.get("reasons"):
                         bucket["geometry_eligible"] += 1
                         eligible_families.add(family)
@@ -178,7 +195,8 @@ def _read_capture(root, rows=(), trigger_study=None):
             scope="CAPTURED_COMPARISON_ROWS_NOT_INDEPENDENT_SIGNALS_OR_TRADES",
             comparison_counts=dict(competition_readiness),
             eligible_readiness_by_family={family:dict(counts) for family, counts in sorted(readiness_by_family.items())},
-            outcome_replay_status="ADAPTED_STOP_AND_TARGET_PRICES_NOT_REQUIRED_IN_V1_CAPTURE",
+            adapted_plan_capture_counts=dict(adapted_plan_capture),
+            outcome_replay_status="ADAPTED_PLAN_CAPTURE_ONLY_NOT_REPLAY_VALIDATED",
             note="Strict readiness is not dispatch authority. Structural geometry and reward ratios alone cannot reconstruct the adapted execution plan or prove profitability."),
         open_position_findings=dict(position_findings),
         open_position_detector_coverage={family:dict(counts) for family, counts in sorted(position_coverage.items())},
@@ -187,6 +205,7 @@ def _read_capture(root, rows=(), trigger_study=None):
         protection_reference_diagnostics=dict(
             scope="MATCHED_CLOSED_LIFECYCLE_OBSERVATIONS_NOT_TRADES",
             statuses=dict(protection_reference_statuses),
+            quantity_mismatch_examples=position_quantity_mismatch_samples,
             by_entry_family={family:dict(counts) for family, counts in sorted(protection_reference_by_family.items())},
             note="Eligibility is from the existing read-only reference selector; repeated observations are not independent trades. No policy is changed."),
         competition_by_family={family:dict(counts) for family,counts in sorted(family_competition.items())},

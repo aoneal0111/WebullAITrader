@@ -150,3 +150,28 @@ def test_multiple_reasons_not_misidentified_as_trigger_only():
         "MULTIPLE_REASONS":{"TRIGGER_REFERENCE_OBSERVED":1},
     }
     assert all(s["seconds_to_first_recorded_trigger_mark"]==10 for s in result["samples"])
+
+
+def test_quote_time_exclusions_and_first_source_mark_order():
+    study=TriggerFollowthrough()
+    for symbol, age in [("A",-1),("B",3),("C",20),("D",31)]:
+        decision,competition,proposal=observation()
+        decision["quote_timestamp"]=at(-age).isoformat()
+        study.consider(symbol,decision,competition,proposal)
+    for symbol in ("E","F","G"):
+        add(study,symbol=symbol)
+    study.prepare()
+    quote(study,1,"10.20",symbol="E")
+    quote(study,2,"9.80",symbol="E")
+    quote(study,1,"9.80",symbol="F")
+    quote(study,2,"10.20",symbol="F")
+    quote(study,1,"10.20",symbol="G")
+    quote(study,1,"9.80",symbol="G")
+    report=study.report()
+    assert report["decision_quote_timestamp_exclusions"]=={
+        "SOURCE_AHEAD_OF_DECISION":1, "SOURCE_AGE_2_TO_5_SECONDS":1,
+        "SOURCE_AGE_5_TO_30_SECONDS":1, "SOURCE_AGE_OVER_30_SECONDS":1}
+    assert report["both_reference_source_mark_order"]=={
+        "TRIGGER_MARK_EARLIER":1,"STOP_MARK_EARLIER":1,
+        "SAME_SOURCE_TIMESTAMP_AMBIGUOUS":1}
+    assert report["statuses"]=={"BOTH_REFERENCES_OBSERVED":3}
