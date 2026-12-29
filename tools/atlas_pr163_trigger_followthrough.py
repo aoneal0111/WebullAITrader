@@ -10,6 +10,7 @@ from decimal import Decimal as D
 
 from tools.atlas_pr163_scalper_fill_audit import _stamp
 from tools.atlas_pr163_stale_quote_lineage import StaleQuoteLineage
+from tools.atlas_pr163_adapted_plan_review import AdaptedPlanReview
 
 WINDOW = timedelta(minutes=5)
 MAX_AGE = timedelta(seconds=2)
@@ -36,10 +37,12 @@ class TriggerFollowthrough:
         self.quote_timestamp_exclusions = Counter()
         self.quote_timestamp_samples = []
         self.stale_quote_lineage = StaleQuoteLineage()
+        self.adapted_plan_review = AdaptedPlanReview()
         self.bounded = False
         self.by_symbol = defaultdict(list)
 
     def consider(self, symbol, decision, competition, proposal):
+        self.adapted_plan_review.consider(symbol, decision, competition, proposal)
         if self.bounded or proposal.get("technical_signal") is not True:
             return
         reasons = proposal.get("reasons")
@@ -113,6 +116,7 @@ class TriggerFollowthrough:
 
     def prepare(self):
         self.stale_quote_lineage.prepare()
+        self.adapted_plan_review.prepare()
         self.by_symbol.clear()
         for sample in self.samples.values():
             if not sample["ambiguous"]:
@@ -120,11 +124,13 @@ class TriggerFollowthrough:
                 self.by_symbol[sample["reference"]["symbol"]].append((sample, at, at+WINDOW))
 
     def observes_symbol(self, symbol):
-        return symbol in self.by_symbol or symbol in self.stale_quote_lineage.by_symbol
+        return (symbol in self.by_symbol or symbol in self.stale_quote_lineage.by_symbol
+                or symbol in self.adapted_plan_review.by_symbol)
 
     def observe(self, symbol, at, bid, received_timestamp, *, ask=None):
         if ask is not None:
             self.stale_quote_lineage.observe(symbol, at, bid, ask, received_timestamp)
+            self.adapted_plan_review.observe(symbol, at, bid, ask, received_timestamp)
         # Caller validates bid/ask price geometry. No assumed receipt time.
         for sample, start, end in self.by_symbol.get(symbol, ()):
             if not start < at <= end:
@@ -190,6 +196,7 @@ class TriggerFollowthrough:
                     excluded_proposal_observations=dict(self.exclusions),
                     decision_quote_timestamp_exclusions=dict(self.quote_timestamp_exclusions),
                     stale_quote_lineage=self.stale_quote_lineage.report(),
+                    adapted_plan_review=self.adapted_plan_review.report(),
                     decision_quote_timestamp_examples=list(self.quote_timestamp_samples),
                     samples=samples,
                     note="First verifiable observation per symbol/family/session; not independent trades. "

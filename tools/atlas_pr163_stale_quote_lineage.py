@@ -11,7 +11,8 @@ from decimal import Decimal as D
 from tools.atlas_pr163_scalper_fill_audit import _stamp
 
 MAX_TRACE_AGE = timedelta(seconds=120)
-MAX_SAMPLES = 2048
+MAX_SAMPLES = 65536
+MAX_EXAMPLES_PER_STATUS = 64
 FRESH_AGE = timedelta(seconds=2)
 
 
@@ -107,6 +108,7 @@ class StaleQuoteLineage:
         proposals = Counter()
         by_symbol = defaultdict(Counter)
         examples = []
+        example_counts = Counter()
         for (symbol, cutoff, source), sample in sorted(self.samples.items()):
             latest = sample["latest"]
             if sample["ambiguous"]:
@@ -125,6 +127,9 @@ class StaleQuoteLineage:
             counts[status] += 1
             proposals[status] += sample["proposal_observations"]
             by_symbol[symbol][status] += 1
+            if example_counts[status] >= MAX_EXAMPLES_PER_STATUS:
+                continue
+            example_counts[status] += 1
             examples.append(dict(symbol=symbol, cutoff=cutoff.isoformat(),
                 decision_quote_source=source.isoformat(), decision_quote_age_seconds=(cutoff-source).total_seconds(),
                 decision_bid=str(sample["reference"][0]),decision_ask=str(sample["reference"][1]),
@@ -144,6 +149,7 @@ class StaleQuoteLineage:
             proposal_observations_by_status=dict(proposals),
             excluded_proposal_observations=dict(self.excluded),
             by_symbol={key:dict(value) for key,value in sorted(by_symbol.items())},
-            samples=examples,
+            sample_capacity=MAX_SAMPLES, sample_examples_per_status=MAX_EXAMPLES_PER_STATUS,
+            omitted_examples=len(self.samples)-len(examples), samples=examples,
             note="Deduplicated by symbol/decision cutoff/source time. A fresher recorded receipt does not establish "
                  "strategy consumption or identical feed authority. Missing journal evidence does not prove a feed outage.")

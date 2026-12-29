@@ -12,6 +12,8 @@ import sqlite3
 
 from tools.atlas_pr163_scalper_fill_audit import audit, _stamp
 from tools.atlas_pr163_strategy_baseline import build_strategy_baseline
+from tools import atlas_pr163_defensive_review as defensive
+from tools.atlas_pr163_exit_allocation_review import review_allocations
 from tools.atlas_pr163_trigger_followthrough import TriggerFollowthrough
 from tools.atlas_pr163_entry_depth_review import (
     init_entry_depth, observe_entry_depth, finish_entry_depth, summarize_entry_depth,
@@ -37,6 +39,8 @@ def _read_capture(root, rows=(), trigger_study=None):
     generic = []
     shadow = defaultdict(set)
     other = Counter()
+    rejected_symbols = Counter()
+    rejected_samples = []
     stages = Counter()
     direct_reasons = Counter()
     competitions = Counter()
@@ -170,6 +174,13 @@ def _read_capture(root, rows=(), trigger_study=None):
                     generic.append((key, p))
                 else:
                     other[str(reason)] += 1
+                    if reason == "ORDER_REJECTED":
+                        rejected_symbols[symbol] += 1
+                        if len(rejected_samples) < 64:
+                            rejected_samples.append(dict(symbol=symbol, timestamp=timestamp,
+                                setup=p.get("setup"), failed_gates=[
+                                    dict(gate=gate.get("gate"), observed=gate.get("observed"))
+                                    for gate in p.get("gates", ()) if gate.get("passed") is False]))
     matched = Counter()
     samples = []
     matched_rows = 0
@@ -186,6 +197,9 @@ def _read_capture(root, rows=(), trigger_study=None):
                     if gate.get("passed") is False]))
     return dict(status="AVAILABLE", generic_deferrals=len(generic),
         matching_shadow_rows=matched_rows, other_authorizations=dict(other),
+        order_rejection_review=dict(scope="RECORDED_REJECTION_OBSERVATIONS_NOT_DISTINCT_ORDERS",
+            by_symbol=dict(rejected_symbols), samples=rejected_samples,
+            omitted_examples=sum(rejected_symbols.values())-len(rejected_samples)),
         contemporaneous_shadow_reasons=dict(matched.most_common()),
         sample_deferrals=samples,
         direct_prebridge_stages=dict(stages.most_common()),
@@ -318,7 +332,7 @@ def _observe_quotes(root, rows, trigger_study=None):
                         field, price = "pre_entry_ask",ask
                     elif start<=at<=end:
                         field, price = "holding_bid",bid
-                        observe_replay_quote(row, at, bid, ask)
+                        observe_replay_quote(row, at, bid, ask, payload.get("received_timestamp"))
                         observe_stop_liquidation_quote(row, at, q, payload.get('received_timestamp'))
                     elif end<at<=end+POST_EXIT:
                         field, price = "post_exit_bid",bid
@@ -380,6 +394,8 @@ def review(root: Path, *, warrior_only=False) -> dict:
     report.update(trades=rows,market_evidence=coverage,
         trigger_followthrough=trigger_study.report(),
         exit_reference_replay=replay_summary,
+        defensive_reference_review=defensive.summarize(rows),
+        exit_allocation_review=review_allocations(timing, rows),
         entry_depth_review=summarize_entry_depth(rows),
         strategy_baseline=build_strategy_baseline(root, rows, blocks, replay_summary),by_strategy=[
         dict(strategy=key[0],family=key[1],filled_lifecycles=len(items),

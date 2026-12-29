@@ -11,6 +11,7 @@ from decimal import Decimal as D
 
 from app.strategies.warrior_momentum.position_strategy_review import research_trail_references
 from tools.atlas_pr163_scalper_fill_audit import _stamp
+from tools import atlas_pr163_defensive_review as defensive
 
 ZERO = D(0)
 
@@ -212,6 +213,7 @@ def consider_position_snapshot(row, snapshot):
             return "RECORDED_QUANTITY_MISMATCH"
         if average != D(interval["average_entry"]):
             return "RECORDED_COST_BASIS_MISMATCH"
+        defensive.consider(interval, snapshot, at)
         candidates = research_trail_references(snapshot)
         if not candidates:
             return _protection_reference_block(snapshot)
@@ -247,12 +249,13 @@ def consider_position_snapshot(row, snapshot):
 
 
 
-def observe_replay_quote(row, at, bid, ask):
+def observe_replay_quote(row, at, bid, ask, receipt=None):
     if not (bid.is_finite() and ask.is_finite() and ZERO < bid <= ask):
         return
     interval = _interval_at(row, at)
     if interval is None:
         return
+    defensive.observe(interval, at, bid, ask, receipt)
     # An observed mark, not a realizable return or liquidation estimate.
     mark = (bid - D(interval["average_entry"])) * D(interval["quantity"])
     stats = interval["quote_marks"]
@@ -384,6 +387,7 @@ def finish_replay(row):
     row["evidence"].pop("exit_reference_replay", None)
     primary = None
     for interval in intervals:
+        defensive.finish(interval)
         interval["exit_reference_replay_status"] = _finish_reference(
             interval, interval.get("exit_reference_replay"))
         family_replays = interval.get("family_reference_replays", {})
