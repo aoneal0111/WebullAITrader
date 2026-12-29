@@ -12,6 +12,7 @@ import sqlite3
 
 from tools.atlas_pr163_scalper_fill_audit import audit, _stamp
 from tools.atlas_pr163_strategy_baseline import build_strategy_baseline
+from tools.atlas_pr163_trigger_followthrough import TriggerFollowthrough
 from tools.atlas_pr163_entry_depth_review import (
     init_entry_depth, observe_entry_depth, finish_entry_depth, summarize_entry_depth,
 )
@@ -27,7 +28,7 @@ PRE_ENTRY = timedelta(seconds=60)
 POST_EXIT = timedelta(minutes=5)
 
 
-def _read_capture(root, rows=()):
+def _read_capture(root, rows=(), trigger_study=None):
     path = root / "db" / "forward-capture.sqlite3"
     if not path.is_file():
         return {"status": "UNAVAILABLE", "generic_deferrals": None}
@@ -96,6 +97,8 @@ def _read_capture(root, rows=()):
                 strict_families = set()
                 selected_eligible = []
                 for proposal in competition.get("candidates", ()):
+                    if trigger_study is not None:
+                        trigger_study.consider(symbol, p, competition, proposal)
                     family = str(proposal.get("strategy"))
                     bucket = family_competition[family]
                     # A rejected candidate may have multiple simultaneous
@@ -247,7 +250,7 @@ def _trade_rows(timing):
     return rows
 
 
-def _observe_quotes(root, rows):
+def _observe_quotes(root, rows, trigger_study=None):
     research = root / "localappdata" / "AtlasResearch"
     paths = sorted(research.glob("daily-research-*/journal/events-*.jsonl"))
     if (len(paths)>4096 or any(p.resolve()!=p for p in paths)
@@ -259,7 +262,9 @@ def _observe_quotes(root, rows):
             order["entry_depth_review"] = init_entry_depth(order)
         if row["status"]=="CLOSED":
             by_symbol[row["symbol"]].append((row,_stamp(row["first_buy"]),_stamp(row["last_sell"])))
-    malformed = quotes = 0
+    if trigger_study is not None:
+        trigger_study.prepare()
+    malformed = quotes = study_quotes = 0
     for path in paths:
         with path.open(encoding="utf-8") as stream:
             for line in stream:
@@ -268,7 +273,11 @@ def _observe_quotes(root, rows):
                     if event.get("kind")!="MARKET_EVENT":
                         continue
                     payload=event.get("payload",{})
-                    if payload.get("event_type")!="QUOTE" or payload.get("symbol") not in by_symbol:
+                    if payload.get("event_type")!="QUOTE":
+                        continue
+                    symbol = payload.get("symbol")
+                    study_symbol = trigger_study is not None and symbol in trigger_study.by_symbol
+                    if symbol not in by_symbol and not study_symbol:
                         continue
                     at=_stamp(payload["timestamp"])
                     q=payload["payload"]
@@ -278,8 +287,12 @@ def _observe_quotes(root, rows):
                 except (ValueError,KeyError,TypeError,ArithmeticError):
                     malformed+=1
                     continue
-                quotes+=1
-                for row,start,end in by_symbol[payload["symbol"]]:
+                if study_symbol:
+                    trigger_study.observe(symbol, at, bid, payload.get("received_timestamp"))
+                    study_quotes += 1
+                if symbol in by_symbol:
+                    quotes += 1
+                for row,start,end in by_symbol.get(symbol, ()):
                     for order in row["entry_risk_evidence"]:
                         observe_entry_depth(order, at, q, payload.get("received_timestamp"))
                     if start-PRE_ENTRY<=at<start:
@@ -326,7 +339,7 @@ def _observe_quotes(root, rows):
                 highest_post_exit_bid_minus_average_exit=str(D(post["max"])-exit_price) if post else None,
                 observed_holding_bid_above_entry=(D(held["max"]) > entry) if held else None,
                 scope="OBSERVED_PRICE_COMPARISONS_NOT_EXECUTABLE_COUNTERFACTUALS")
-    return dict(journal_files=len(paths), relevant_quote_events=quotes, malformed_records=malformed,
+    return dict(journal_files=len(paths), relevant_quote_events=quotes, structural_study_quote_events=study_quotes, malformed_records=malformed,
                 status="PARTIAL_OR_UNAVAILABLE" if not paths or malformed else "RECORDED_QUOTES_ONLY")
 
 
@@ -334,17 +347,19 @@ def review(root: Path, *, warrior_only=False) -> dict:
     root=root.resolve(strict=True)
     timing=audit(root)  # Enforce clean closed controlled PAPER ledger before any research read.
     rows=[] if warrior_only else _trade_rows(timing)
-    blocks=_read_capture(root, rows)
+    trigger_study = None if warrior_only else TriggerFollowthrough()
+    blocks=_read_capture(root, rows, trigger_study)
     report=dict(scope="CONTROLLED_NATIVE_STRATEGY_REVIEW_V1",
         warrior_entry_diagnostics=blocks, execution_authorized=False, policy_changes_applied=False)
     if warrior_only:
         return report
-    coverage=_observe_quotes(root,rows)
+    coverage=_observe_quotes(root,rows,trigger_study)
     groups=defaultdict(list)
     for row in rows:
         groups[(row["strategy"],row["strategy_family"])].append(row)
     replay_summary = summarize_replays(rows)
     report.update(trades=rows,market_evidence=coverage,
+        trigger_followthrough=trigger_study.report(),
         exit_reference_replay=replay_summary,
         entry_depth_review=summarize_entry_depth(rows),
         strategy_baseline=build_strategy_baseline(root, rows, blocks, replay_summary),by_strategy=[
