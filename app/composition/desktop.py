@@ -424,6 +424,7 @@ def create_desktop_composition(
                 and not equity_experiment.continuous):
             entry_exposure_limits = PaperEntryExposureLimits.from_bounded_experiment(
                 equity_experiment.spec["limits"], operational_configuration.max_open_positions,
+                controlled_native_sizing=equity_experiment.controlled_native_sizing,
             )
         _composition_startup_phase(_startup_started, "paper_gateway_create_started")
         paper_trading_commands = create_paper_trading_command_composition(

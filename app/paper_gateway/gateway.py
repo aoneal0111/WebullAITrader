@@ -72,7 +72,7 @@ from app.paper_gateway.durable_store import DurablePaperExecutionStore
 from app.paper_gateway.pr163_operational_dispatch_barrier import (
     UnissuedOperationalMutationBarrier,
 )
-from app.paper_gateway.order_validity import temporal_terminal_reason
+from app.paper_gateway.order_validity import temporal_terminal_reason, regular_close_entry_window
 from app.performance_diagnostics import performance_diagnostics
 
 
@@ -290,6 +290,11 @@ class PaperOrderGateway:
         with self._lock:
             if self._entry_exposure_limits is None or request.order.side.value != "BUY":
                 return None
+            if self._entry_exposure_limits.regular_close_entry_buffer_seconds:
+                reason, _ = regular_close_entry_window(
+                    self._now(), self._entry_exposure_limits.regular_close_entry_buffer_seconds)
+                if reason is not None:
+                    return reason
             order = request.order
             try:
                 candidate = PaperOrderRequest(
@@ -399,6 +404,14 @@ class PaperOrderGateway:
                 order, created_at,
             )
             paper_metadata = dict(getattr(order, "metadata", {}))
+            close_guard_reason = None
+            if self._entry_exposure_limits is not None and order.side.value == "BUY":
+                close_guard_reason, close_deadline = regular_close_entry_window(
+                    created_at, self._entry_exposure_limits.regular_close_entry_buffer_seconds)
+                if close_guard_reason is None and close_deadline is not None:
+                    entry_valid_until = (min(entry_valid_until, close_deadline)
+                                         if entry_valid_until is not None else close_deadline)
+                    paper_metadata["controlled_regular_close_deadline"] = close_deadline.isoformat()
             if entry_valid_until is not None and order.side.value == "BUY":
                 paper_metadata.setdefault(
                     "chase_deadline", entry_valid_until.isoformat(),
@@ -426,7 +439,7 @@ class PaperOrderGateway:
             )
 
             if self._entry_exposure_limits is not None and paper_request.side is PaperOrderSide.BUY:
-                reason = self._entry_exposure_limits.rejection_reason(
+                reason = close_guard_reason or self._entry_exposure_limits.rejection_reason(
                     paper_request, self._order_book.history(),
                 )
                 if reason is not None:
@@ -913,8 +926,14 @@ class PaperOrderGateway:
             if self._durability_error is not None:
                 return ()
             try:
+                # Entry validity must be checked under the mutation lock; a
+                # queued quote may have waited across the close transition.
+                guarded = (self._entry_exposure_limits is not None
+                           and self._entry_exposure_limits.regular_close_entry_buffer_seconds)
                 temporal_events = self._expire_temporally_invalid_orders(
-                    evaluated_at,
+                    max(evaluated_at, self._now()) if guarded else evaluated_at,
+                    market_timestamp=quote.timestamp if guarded else None,
+                    market_symbol=quote.symbol if guarded else None,
                 )
                 invalidation_events = self._invalidate_entry_orders(quote)
                 bracket_events = self._activate_correlated_stops(quote)
@@ -1366,6 +1385,9 @@ class PaperOrderGateway:
     def _expire_temporally_invalid_orders(
         self,
         evaluated_at: datetime,
+        *,
+        market_timestamp: datetime | None = None,
+        market_symbol: str | None = None,
     ) -> tuple[PaperRuntimeEvent, ...]:
         events: list[PaperRuntimeEvent] = []
         for order in self._order_book.open_orders():
@@ -1373,6 +1395,10 @@ class PaperOrderGateway:
                 order,
                 evaluated_at=evaluated_at,
                 long_position_quantity=self._long_position_quantity(order.symbol),
+                regular_close_entry_buffer_seconds=(
+                    self._entry_exposure_limits.regular_close_entry_buffer_seconds
+                    if self._entry_exposure_limits is not None else 0),
+                market_timestamp=market_timestamp if order.symbol == market_symbol else None,
             )
             if reason is None:
                 continue

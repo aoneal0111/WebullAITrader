@@ -12,6 +12,8 @@ from decimal import Decimal, DecimalException
 from app.paper_trading.order_models import OrderRequest, OrderSide, OrderType, PaperOrder
 
 ZERO = Decimal("0")
+# Controlled native simulator only; a provisional transition buffer, not a loss guarantee.
+CONTROLLED_REGULAR_CLOSE_ENTRY_BUFFER_SECONDS = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,20 +22,28 @@ class PaperEntryExposureLimits:
     maximum_quantity: Decimal
     maximum_position_dollars: Decimal
     maximum_initial_risk: Decimal
+    regular_close_entry_buffer_seconds: int = 0
 
     def __post_init__(self) -> None:
         if type(self.maximum_open_positions) is not int or self.maximum_open_positions < 1:
             raise ValueError("PAPER_ENTRY_POSITION_LIMIT_INVALID")
+        if (type(self.regular_close_entry_buffer_seconds) is not int
+                or not 0 <= self.regular_close_entry_buffer_seconds <= 3600):
+            raise ValueError("PAPER_ENTRY_CLOSE_BUFFER_INVALID")
         if any(not isinstance(value, Decimal) or not value.is_finite() or value <= ZERO
                for value in (self.maximum_quantity, self.maximum_position_dollars,
                              self.maximum_initial_risk)):
             raise ValueError("PAPER_ENTRY_EXPOSURE_LIMIT_INVALID")
 
     @classmethod
-    def from_bounded_experiment(cls, limits: dict, maximum_open_positions: int):
+    def from_bounded_experiment(cls, limits: dict, maximum_open_positions: int, *,
+                                controlled_native_sizing: bool = False):
+        if type(controlled_native_sizing) is not bool:
+            raise ValueError("PAPER_ENTRY_CLOSE_BUFFER_SCOPE_INVALID")
         return cls(maximum_open_positions, Decimal(limits["maximum_quantity"]),
                    Decimal(limits["maximum_position_dollars"]),
-                   Decimal(limits["maximum_initial_risk"]))
+                   Decimal(limits["maximum_initial_risk"]),
+                   CONTROLLED_REGULAR_CLOSE_ENTRY_BUFFER_SECONDS if controlled_native_sizing else 0)
 
     def rejection_reason(self, candidate: OrderRequest, history: tuple[PaperOrder, ...]) -> str | None:
         """Reserve slots for working BUYs and residual inventory.

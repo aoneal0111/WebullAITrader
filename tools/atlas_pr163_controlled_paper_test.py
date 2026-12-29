@@ -405,6 +405,7 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
             from app.paper_trading.entry_exposure import PaperEntryExposureLimits
             expected_limits = PaperEntryExposureLimits.from_bounded_experiment(
                 spec["limits"], int(FIXED["MAX_OPEN_POSITIONS"]),
+                controlled_native_sizing=native_sizing,
             )
             if composition.paper_trading_commands.gateway.entry_exposure_limits != expected_limits:
                 raise ControlledPaperError("CONTROLLED_GATEWAY_ENTRY_LIMITS_NOT_BOUND")
@@ -441,6 +442,8 @@ def _desktop(root: Path, *, smoke: bool, crypto_monitor_root: Path | None = None
                     composition.equity_paper_experiment.active()).upper(), flush=True)
                 print("CONTROLLED_PAPER_EQUITY_ONLY=TRUE", flush=True)
                 print("CONTROLLED_GATEWAY_ENTRY_LIMITS_BOUND=TRUE", flush=True)
+                print("CONTROLLED_REGULAR_CLOSE_ENTRY_BUFFER_SECONDS="
+                      + str(expected_limits.regular_close_entry_buffer_seconds), flush=True)
                 print("CONTROLLED_PAPER_SIZING=" + ("NATIVE_ACCOUNT_BOUNDED" if native_sizing else "TEN_SHARE_SAFETY_TRIAL"), flush=True)
                 print("CONTROLLED_WARRIOR_LIBRARY=" + str(warrior_library).upper(), flush=True)
                 print("CONTROLLED_WARRIOR_FAMILIES=" + str(len(spec["families"]["WARRIOR_MOMENTUM"])), flush=True)
