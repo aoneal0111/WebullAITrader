@@ -152,38 +152,47 @@ def test_three_hour_tick_cardinality_and_burst_headroom(tmp_path):
     The burst assertion covers >100x the observed 27 events/s admission demand.
     """
     tracemalloc.start()
-    service = TradeIntelligenceService(tmp_path / "memory.sqlite3", capacity=4096)
-    symbols = tuple(f"S{index:02d}" for index in range(12))
-    ticks = 324_000
-    started = perf_counter()
-    episode_values = []
-    for index in range(ticks):
-        symbol = symbols[index % len(symbols)]
-        # One episode at open and one halfway through; ordinary ticks are
-        # observations within the episode and create no experience work.
-        if index < len(symbols):
-            item = make_experience(symbol, "open")
-            episode_values.append(item)
-            assert service.submit_experience(item)
-        elif index == ticks // 2 + int(symbol[1:]):
-            item = make_experience(symbol, "continuation", at=T0 + timedelta(minutes=90))
-            episode_values.append(item)
-            assert service.submit_experience(item)
-    producer_elapsed = perf_counter() - started
-    # Completed 1-minute data for every symbol across the full three-hour
-    # source span. These are bounded research observations, not raw ticks.
-    for minute in range(180):
-        for symbol in symbols:
-            assert service.observe_completed_bar(PriceBar(
-                symbol, T0 + timedelta(minutes=minute), Decimal("10"),
-                Decimal("10.2"), Decimal("9.8"), Decimal("10.05"),
-                Decimal("1000"),
-            ))
-    submitted_at = perf_counter()
-    assert service.close(timeout_seconds=30)
-    finished_at = perf_counter()
-    _current_memory, peak_memory = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    service = None
+    closed = False
+    try:
+        service = TradeIntelligenceService(tmp_path / "memory.sqlite3", capacity=4096)
+        symbols = tuple(f"S{index:02d}" for index in range(12))
+        ticks = 324_000
+        started = perf_counter()
+        episode_values = []
+        for index in range(ticks):
+            symbol = symbols[index % len(symbols)]
+            # One episode at open and one halfway through; ordinary ticks are
+            # observations within the episode and create no experience work.
+            if index < len(symbols):
+                item = make_experience(symbol, "open")
+                episode_values.append(item)
+                assert service.submit_experience(item)
+            elif index == ticks // 2 + int(symbol[1:]):
+                item = make_experience(symbol, "continuation", at=T0 + timedelta(minutes=90))
+                episode_values.append(item)
+                assert service.submit_experience(item)
+        producer_elapsed = perf_counter() - started
+        # Completed 1-minute data for every symbol across the full three-hour
+        # source span. These are bounded research observations, not raw ticks.
+        for minute in range(180):
+            for symbol in symbols:
+                assert service.observe_completed_bar(PriceBar(
+                    symbol, T0 + timedelta(minutes=minute), Decimal("10"),
+                    Decimal("10.2"), Decimal("9.8"), Decimal("10.05"),
+                    Decimal("1000"),
+                ))
+        submitted_at = perf_counter()
+        closed = service.close(timeout_seconds=30)
+        assert closed
+        finished_at = perf_counter()
+        _current_memory, peak_memory = tracemalloc.get_traced_memory()
+    finally:
+        # An assertion or timeout must not leave tracemalloc active for later
+        # latency/memory tests. Attempt bounded synthetic worker cleanup.
+        tracemalloc.stop()
+        if service is not None and not closed:
+            assert service.close(timeout_seconds=30), "synthetic research worker cleanup timed out"
     rate = ticks / producer_elapsed
     service_rate = service.metrics().completed / (finished_at - started)
     metrics = service.metrics()
