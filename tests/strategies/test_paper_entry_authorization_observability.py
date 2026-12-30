@@ -237,12 +237,19 @@ def test_authorization_result_is_appended_without_changing_submission(tmp_path):
             "AUTHORIZED", "WORKING_ORDER_EXISTS",
         ]
         assert records[-1].payload["submission_attempted"] is False
-        assert records[-1].payload["gates"][-1] == {
+        gates = records[-1].payload["gates"]
+        assert [gate for gate in gates if gate["gate"] == "existing_execution_owner"] == [{
             "gate": "existing_execution_owner",
             "passed": False,
             "observed": "WORKING_ORDER_EXISTS",
             "required": "CLEAR",
-        }
+        }]
+        assert [gate for gate in gates if gate["gate"] == "prebridge_stage"] == [{
+            "gate": "prebridge_stage",
+            "passed": False,
+            "observed": "CLEAR_LIFECYCLE",
+            "required": "BRIDGE_REACHED",
+        }]
         assert len(composition.order_book.open_orders()) == 1
     finally:
         writer.close()
