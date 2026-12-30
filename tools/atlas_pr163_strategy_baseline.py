@@ -3,6 +3,8 @@
 This report is not an admission policy or an estimate of unexecuted returns.
 """
 from collections import defaultdict
+from tools.atlas_pr163_scalper_fill_audit import _stamp
+from tools.atlas_pr163_position_exit_replay import summarize_replays
 from decimal import Decimal as D
 import json
 
@@ -75,3 +77,124 @@ def build_strategy_baseline(root, rows, diagnostics, replay_summary):
             "Net outcomes are actual closed, verified simulated lifecycles, not alternative strategy returns.",
             "Detector observations and exit reference comparisons are cross-owner evidence, not trades or independent return samples.",
             "One controlled session does not establish out-of-sample performance; no promotion or ranking by expected profit."])
+
+
+# Retain the independent chronological baseline API alongside the per-session inventory.
+MAX_SESSIONS = 32
+
+
+def _metrics(rows):
+    known = [row for row in rows if row["net_pnl"] is not None]
+    net = [D(row["net_pnl"]) for row in known]
+    costs = [D(row["volume_weighted_entry"]) * D(row["bought_quantity"]) for row in known]
+    if any(not pnl.is_finite() for pnl in net) or any(not cost.is_finite() or cost<=0 for cost in costs):
+        raise ValueError("BASELINE_INVALID_RECORDED_NET_OR_COST")
+    returns = [pnl/cost*D(10000) for pnl,cost in zip(net,costs)]
+    return dict(closed_lifecycles=len(rows), known_net_count=len(known),
+        unknown_net_count=len(rows)-len(known),
+        wins=sum(value > 0 for value in net), losses=sum(value < 0 for value in net),
+        breakeven=sum(value == 0 for value in net),
+        total_recorded_net=str(sum(net,D(0))) if net else None,
+        mean_net_return_bps=str(sum(returns,D(0))/len(returns)) if returns else None,
+        mean_holding_seconds=sum(row["holding_seconds"] for row in rows)/len(rows) if rows else None)
+
+
+def build_baseline(sessions, *, configured_warrior_families):
+    """Compare earlier closed sessions with the latest non-overlapping session.
+
+    No policy is fit, selected, or applied. The held-out session is separate
+    to prevent reporting retrospective in-sample rankings as validation.
+    Each session is already verified by review(); duplicated lifecycles and
+    overlapping session trade intervals are rejected rather than counted twice.
+    """
+    if not 1 <= len(sessions) <= MAX_SESSIONS:
+        raise ValueError("BASELINE_SESSION_COUNT_BOUND")
+    ordered = []
+    names = set()
+    identities = set()
+    empty = []
+    incomplete = 0
+    for name, report in sessions:
+        if name in names or report.get("execution_authorized") is not False or report.get("policy_changes_applied") is not False:
+            raise ValueError("BASELINE_DUPLICATE_OR_UNVERIFIED_SESSION")
+        names.add(name)
+        all_rows = report["trades"]
+        closed = [row for row in all_rows if row["status"]=="CLOSED"]
+        incomplete += len(all_rows)-len(closed)
+        for row in closed:
+            identity = row["lifecycle_id"]
+            if not identity or _stamp(row["last_sell"]) < _stamp(row["first_buy"]):
+                raise ValueError("BASELINE_INVALID_LIFECYCLE")
+            if identity in identities:
+                raise ValueError("BASELINE_DUPLICATE_LIFECYCLE")
+            identities.add(identity)
+        if not closed:
+            empty.append(name)
+            continue
+        ordered.append((min(_stamp(row["first_buy"]) for row in closed),
+                        max(_stamp(row["last_sell"]) for row in closed),name,closed))
+    ordered.sort(key=lambda item: item[0])
+    for earlier,later in zip(ordered,ordered[1:]):
+        if earlier[1] >= later[0]:
+            raise ValueError("BASELINE_OVERLAPPING_SESSIONS")
+    # If there is only one populated session, keep it as descriptive
+    # development evidence; there is no out-of-sample session.
+    development = ordered[:-1] if len(ordered)>=2 else ordered
+    holdout = ordered[-1:] if len(ordered)>=2 else []
+    def group(part):
+        groups=defaultdict(list)
+        for *_,rows in part:
+            for row in rows:
+                groups[(row["strategy"],row["strategy_family"])].append(row)
+        return groups
+    before,after=group(development),group(holdout)
+    keys=set(before)|set(after)|{("WARRIOR_MOMENTUM",family) for family in configured_warrior_families}
+    return dict(scope="CONTROLLED_PAPER_CHRONOLOGICAL_BASELINE_V1",
+        development_sessions=[item[2] for item in development],
+        holdout_sessions=[item[2] for item in holdout], empty_sessions=empty,
+        incomplete_lifecycles_excluded=incomplete,
+        configured_warrior_family_count=len(set(configured_warrior_families)),
+        exit_reference_replay_development=summarize_replays(
+            row for *_,rows in development for row in rows),
+        exit_reference_replay_holdout=summarize_replays(
+            row for *_,rows in holdout for row in rows),
+        strategies=[dict(strategy=key[0],family=key[1],development=_metrics(before[key]),
+                          holdout=_metrics(after[key])) for key in sorted(keys)],
+        learning_status="DESCRIPTIVE_BASELINE_ONLY",
+        execution_authorized=False,policy_changes_applied=False,
+        limitations=["Zero observations means untested, not unprofitable.",
+            "Returns are per lifecycle on recorded purchase cost, not account returns.",
+            "Missing fees produce unknown net returns. No automatic selection, training or promotion."])
+
+
+
+
+def main():
+    """Build a chronological baseline from saved clean session roots only."""
+    import argparse
+    from pathlib import Path
+    # Lazy import avoids a strategy_review <-> strategy_baseline module cycle.
+    from tools.atlas_pr163_strategy_review import review
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", action="append", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        if len(args.root)>MAX_SESSIONS:
+            raise ValueError("BASELINE_SESSION_COUNT_BOUND")
+        roots=[path.resolve(strict=True) for path in args.root]
+        if len(set(roots))!=len(roots):
+            raise ValueError("BASELINE_DUPLICATE_ROOT")
+        sessions=[(str(root),review(root)) for root in roots]
+        # Families come from recorded configuration, not current dispatch flags.
+        configured=sorted({f["family"] for _,r in sessions
+            for f in r["strategy_baseline"]["families"]
+            if f["owner"]=="WARRIOR_MOMENTUM" and f["listed_in_recorded_config"] is True})
+        print(json.dumps(build_baseline(sessions, configured_warrior_families=configured),indent=2))
+        return 0
+    except (OSError,ValueError,TypeError,KeyError,ArithmeticError):
+        print("STRATEGY_BASELINE_UNVERIFIED")
+        return 1
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

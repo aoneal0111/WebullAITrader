@@ -126,10 +126,42 @@ class AdaptedPlanReview:
                 elif old is not None and received==_stamp(old["received_timestamp"]) and old!=candidate:
                     sample["conflict"]=True
 
+    @staticmethod
+    def _cutoff_outcome(sample):
+        """Separate already-triggered observations from later trigger cohorts.
+
+        No entry/fill is assumed. A target already reached at cutoff is not
+        future success; a target/stop receipt and source ordering must agree.
+        """
+        ref, marks = sample["reference"], sample["marks"]
+        if sample["conflict"]:
+            return "AMBIGUOUS_REFERENCE_OR_RECEIPT"
+        if D(ref["bid"]) >= D(ref["targets"][0]):
+            return "TARGET_REFERENCE_ALREADY_REACHED_AT_CUTOFF"
+        if not sample["valid_quotes"]:
+            return "NO_VALID_SUBSEQUENT_QUOTES"
+        target, stop = marks.get("FIRST_TARGET"), marks.get("ADAPTED_STOP")
+        if target is None and stop is None:
+            return "NEITHER_REFERENCE_OBSERVED"
+        if target is None:
+            return "STOP_MARK_ONLY"
+        if stop is None:
+            return "TARGET_MARK_ONLY"
+        t, s = (_stamp(x["received_timestamp"]) for x in (target, stop))
+        ts, ss = (_stamp(x["source_timestamp"]) for x in (target, stop))
+        if t < s and ts < ss:
+            return "TARGET_MARK_BEFORE_STOP"
+        if s < t and ss < ts:
+            return "STOP_MARK_BEFORE_TARGET"
+        return "SOURCE_RECEIPT_ORDER_UNVERIFIED"
+
     def report(self):
         counts=Counter()
         by_family=defaultdict(Counter)
         samples=[]
+        cutoff_counts=Counter()
+        cutoff_by_cohort=defaultdict(Counter)
+        cutoff_by_family=defaultdict(Counter)
         for _,s in sorted(self.samples.items()):
             m=s["marks"]
             if s["conflict"]:
@@ -166,11 +198,23 @@ class AdaptedPlanReview:
                     status="SAME_RECEIPT_OUTCOME_AMBIGUOUS"
             counts[status]+=1
             by_family[s["reference"]["family"]][s["reference"]["cohort"]+":"+status]+=1
-            samples.append(dict(s,status=status))
+            outcome = None
+            if s["reference"]["initial_bid_at_or_above_entry_trigger"]:
+                outcome = self._cutoff_outcome(s)
+                cutoff_counts[outcome] += 1
+                cutoff_by_cohort[s["reference"]["cohort"]][outcome] += 1
+                cutoff_by_family[s["reference"]["family"]][s["reference"]["cohort"]+":"+outcome] += 1
+            samples.append(dict(s,status=status,already_triggered_cutoff_outcome=outcome))
         return dict(scope="FIRST_CAPTURED_ADAPTED_PLAN_PRICE_MARKS_V1", status=
             "SAMPLE_BOUND_EXCEEDED" if self.bounded else "RECORDED_REFERENCE_STUDY" if samples else "NO_VERIFIED_PLANS",
             sample_count=len(samples), statuses=dict(counts), by_family={k:dict(v) for k,v in sorted(by_family.items())},
             excluded_proposal_observations=dict(self.excluded), samples=samples,
+            already_triggered_cutoff_review=dict(
+                scope="DECISION_CUTOFF_FORWARD_BID_MARKS_NOT_ENTRY_EXECUTION",
+                sample_count=sum(cutoff_counts.values()), statuses=dict(cutoff_counts),
+                by_cohort={k:dict(v) for k,v in sorted(cutoff_by_cohort.items())},
+                by_family={k:dict(v) for k,v in sorted(cutoff_by_family.items())},
+                note="Separate cohort: no assumed entry or fill. Target already reached at cutoff is not a subsequent target mark. Marks are not independent trades."),
             execution_authorized=False, policy_changes_applied=False,
             note="First per symbol/family/session/readiness cohort. Bid reference marks only; "
                  "not simulated fills, alternative strategy P/L, or independent trades. "

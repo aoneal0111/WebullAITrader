@@ -30,22 +30,32 @@ def _wallets(report):
     return result
 
 
-def _trades(engine):
+def _recent_trades(engine):
+    """Validate bounded rows independently from completeness of the ledger."""
     if engine.get("live_trading_enabled") is not False:
         return None
     closed = engine.get("closed")
-    if not isinstance(closed,list) or len(closed) != engine.get("closed_trades"):
+    total_count = engine.get("closed_trades")
+    if not isinstance(closed,list) or type(total_count) is not int or total_count < len(closed):
         return None
     result = {}
     for trade in closed:
         try:
             value = D(str(trade["close_profit_abs"]))
-            if (not value.is_finite() or trade["id"] in result
+            identity = trade["id"]
+            if (type(identity) not in (int,str) or not value.is_finite() or identity in result
                     or not trade.get("close_date") or not trade.get("pair")):
                 return None
-            result[trade["id"]] = (trade,value)
+            result[identity] = (trade,value)
         except (KeyError,TypeError,ValueError,ArithmeticError):
             return None
+    return result
+
+
+def _trades(engine):
+    result = _recent_trades(engine)
+    if result is None or len(result) != engine.get("closed_trades"):
+        return None
     total = sum((entry[1] for entry in result.values()),D(0))
     try:
         ledger_total = D(str(engine["closed_lifecycle_net_usd"]))
@@ -54,6 +64,25 @@ def _trades(engine):
     except (KeyError,TypeError,ValueError,ArithmeticError):
         return None
     return result
+
+
+def _identity(trade):
+    row, value = trade
+    return row["pair"], row["close_date"], row.get("exit_reason"), value
+
+
+def _recent_overlap(current, previous):
+    new, old = _recent_trades(current), _recent_trades(previous)
+    if new is None or old is None:
+        return None
+    overlapping = new.keys() & old.keys()
+    conflicts = sum(_identity(new[k]) != _identity(old[k]) for k in overlapping)
+    return dict(scope="BOUNDED_VISIBLE_HISTORY_NOT_FULL_LEDGER_DELTA",
+                current_visible_count=len(new), previous_visible_count=len(old),
+                shared_ids=len(overlapping), conflicting_shared_ids=conflicts,
+                only_in_current_visible_window=len(new.keys()-old.keys()),
+                only_in_previous_visible_window=len(old.keys()-new.keys()),
+                note="Window membership alone does not prove that a trade is newly closed or removed.")
 
 
 def _aggregate(engine):
@@ -99,6 +128,8 @@ def review(current, previous=None):
             status = "PROCESS_UNVERIFIED"
         statuses[status] += 1
         closed = _trades(e)
+        recent = _recent_trades(e)
+        overlap = None
         reasons = defaultdict(list)
         if closed is not None:
             for trade,value in closed.values():
@@ -112,6 +143,7 @@ def review(current, previous=None):
         aggregate_delta = None
         old = prior.get(identity)
         if old is not None and old.get("strategy")==e.get("strategy"):
+            overlap = _recent_overlap(e, old)
             old_aggregate = _aggregate(old)
             if aggregate is not None and old_aggregate is not None and aggregate[0]>=old_aggregate[0]:
                 aggregate_delta = dict(scope="REPORTED_AGGREGATE_DIFFERENCE_NOT_ID_RECONCILIATION",
@@ -120,8 +152,7 @@ def review(current, previous=None):
             old_trades = _trades(old)
             if closed is not None and old_trades is not None and old_trades.keys()<=closed.keys():
                 # Stable historical IDs must retain the same trade identity and net.
-                if all((closed[k][0]["pair"],closed[k][0]["close_date"],closed[k][1])==
-                       (v[0]["pair"],v[0]["close_date"],v[1]) for k,v in old_trades.items()):
+                if all(_identity(closed[k]) == _identity(v) for k,v in old_trades.items()):
                     added=[(t,p) for k,(t,p) in closed.items() if k not in old_trades]
                     delta=dict(newly_observed_closed_trades=len(added),
                         net_usd=str(sum((p for _,p in added),D(0))),
@@ -129,6 +160,12 @@ def review(current, previous=None):
                                      exit_reason=t.get("exit_reason")) for t,p in added])
         reports.append(dict(label=e.get("label"),strategy=e.get("strategy"),status=status,
             capture_error=e.get("capture_error"),checkpoint_age_seconds=e.get("checkpoint_age_seconds"),
+            worker_evidence=dict(ledger_present=e.get("ledger_present"), writer_alive=e.get("writer_alive"),
+                evidence_complete=e.get("evidence_complete"),capacity_reached=e.get("capacity_reached"),
+                container_state=e.get("container_state")),
+            visible_history=dict(visible_count=None if recent is None else len(recent),
+                reported_count=e.get("closed_trades"),missing_count=None if recent is None else e["closed_trades"]-len(recent),
+                overlap=overlap),
             pause_new_entries=e.get("pause_new_entries"),fresh_ready_pairs=e.get("fresh_ready_pairs"),
             source_states=e.get("source_states"),open_positions=e.get("open_positions"),
             closed_trade_evidence="RECONCILED_RECORDED_NET" if closed is not None else "UNVERIFIED_OR_INCOMPLETE",

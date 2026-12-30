@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from decimal import Decimal, DecimalException
 from pathlib import Path
@@ -11,6 +11,7 @@ import sqlite3
 
 PREFIX = "atlas-pr163-controlled-paper-"
 MAX_ORDERS = 2000
+MAX_REJECTION_EVENTS = 10000
 
 
 def _stamp(value):
@@ -19,6 +20,48 @@ def _stamp(value):
         raise ValueError("NAIVE_LEDGER_TIMESTAMP")
     return at
 
+
+def _rejection_events(db):
+    """Read direct durable gateway messages, separately from capture gates."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is None:
+        return dict(status="EVENT_TABLE_UNAVAILABLE", count=None, by_message={}, by_symbol={}, samples=[])
+    counts, symbols = Counter(), Counter()
+    samples = []
+    invalid = 0
+    for i, (sequence, raw) in enumerate(db.execute(
+            "SELECT sequence,payload FROM events WHERE event_type='ORDER_REJECTED' ORDER BY sequence LIMIT ?",
+            (MAX_REJECTION_EVENTS+1,))):
+        if i >= MAX_REJECTION_EVENTS:
+            return dict(status="REJECTION_EVENT_BOUND_EXCEEDED", count=None, by_message={}, by_symbol={}, samples=[])
+        try:
+            event = json.loads(raw)
+            order = event["order"]
+            message, symbol = event["message"], event["symbol"]
+            if (event["sequence"] != sequence or event["event_type"] != "ORDER_REJECTED"
+                    or event.get("fill") is not None or order["status"] != "REJECTED"
+                    or order["symbol"] != symbol or order["side"] not in {"BUY","SELL"}
+                    or Decimal(order["filled_quantity"]) != 0
+                    or not isinstance(message,str) or not 0 < len(message) <= 1024
+                    or not isinstance(symbol,str) or not 0 < len(symbol) <= 128
+                    or not isinstance(order["order_id"],str) or not order["order_id"]):
+                raise ValueError("invalid rejection event")
+            at = _stamp(event["timestamp"])
+            qty = Decimal(order["quantity"])
+            if not qty.is_finite() or qty <= 0:
+                raise ValueError("invalid rejected quantity")
+        except (KeyError,ValueError,TypeError,ArithmeticError,AttributeError):
+            invalid += 1
+            continue
+        counts[message] += 1
+        symbols[symbol] += 1
+        if len(samples) < 128:
+            samples.append(dict(sequence=sequence,timestamp=at.isoformat(),symbol=symbol,
+                                side=order["side"],quantity=str(qty),client_order_id=order["order_id"],
+                                lifecycle_id=order.get("lifecycle_id"),gateway_message=message))
+    return dict(status="PARTIAL_INVALID_EVENT_EVIDENCE" if invalid else "RECORDED_DURABLE_EVENTS",
+                count=sum(counts.values()), invalid_events=invalid, by_message=dict(counts),
+                by_symbol=dict(symbols), samples=samples, omitted_examples=sum(counts.values())-len(samples),
+                note="Event sequences count durable rejection events, not independent setups or necessarily distinct orders. Gate observations require explicit correlation; symbol/time alone is not proof.")
 
 def audit(root: Path) -> dict:
     root = root.resolve(strict=True)
@@ -50,6 +93,7 @@ def audit(root: Path) -> dict:
         payloads = connection.execute("SELECT payload FROM orders LIMIT ?", (MAX_ORDERS+1,)).fetchall()
         if len(payloads) > MAX_ORDERS:
             raise ValueError("CONTROLLED_ORDER_COUNT_BOUND")
+        rejections = _rejection_events(connection)
     finally:
         connection.close()
     groups = defaultdict(list)
@@ -128,7 +172,7 @@ def audit(root: Path) -> dict:
                 "EXACT_SAME_LEDGER_TIME" if elapsed == 0 else "DISTINCT_LEDGER_TIMES" if elapsed is not None else "INCOMPLETE_PAIR",
             orders=orders))
     return dict(scope="CONTROLLED_LOCAL_PAPER_FILL_TIMING_V1", orders=len(payloads),
-        lifecycle_count=len(lifecycles), timelines=lifecycles,
+        lifecycle_count=len(lifecycles), timelines=lifecycles, durable_gateway_rejections=rejections,
         note="Recorded simulator fills; stop slippage is signed recorded per-share slippage times fill quantity, not a reconstruction from the final order request. Net quantity at first STOP timestamp includes all simultaneous fills. No assertion of real market execution or decision timing.",
         broker_order_mutations_authorized=False, operational_start_authorized=False)
 

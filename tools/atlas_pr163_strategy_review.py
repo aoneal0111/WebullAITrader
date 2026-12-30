@@ -332,7 +332,7 @@ def _observe_quotes(root, rows, trigger_study=None):
                         field, price = "pre_entry_ask",ask
                     elif start<=at<=end:
                         field, price = "holding_bid",bid
-                        observe_replay_quote(row, at, bid, ask, payload.get("received_timestamp"))
+                        observe_replay_quote(row, at, bid, ask, payload.get("received_timestamp"), bid_size=q.get("bid_size"))
                         observe_stop_liquidation_quote(row, at, q, payload.get('received_timestamp'))
                     elif end<at<=end+POST_EXIT:
                         field, price = "post_exit_bid",bid
@@ -384,6 +384,7 @@ def review(root: Path, *, warrior_only=False) -> dict:
     blocks=_read_capture(root, rows, trigger_study)
     report=dict(scope="CONTROLLED_NATIVE_STRATEGY_REVIEW_V1",
         warrior_entry_diagnostics=blocks, execution_authorized=False, policy_changes_applied=False)
+    report["durable_gateway_rejections"] = timing["durable_gateway_rejections"]
     if warrior_only:
         return report
     coverage=_observe_quotes(root,rows,trigger_study)

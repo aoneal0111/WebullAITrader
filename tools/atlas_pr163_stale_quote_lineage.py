@@ -109,6 +109,9 @@ class StaleQuoteLineage:
         by_symbol = defaultdict(Counter)
         examples = []
         example_counts = Counter()
+        fresh_receipt_lags = Counter()
+        original_conflicts = 0
+        original_conflicts_with_newer_quote = 0
         for (symbol, cutoff, source), sample in sorted(self.samples.items()):
             latest = sample["latest"]
             if sample["ambiguous"]:
@@ -124,6 +127,13 @@ class StaleQuoteLineage:
                 status = "ORIGINAL_SOURCE_PRICE_CONFLICT"
             else:
                 status = "NO_VERIFIED_ORIGINAL_OR_NEWER_QUOTE"
+            if sample["conflicting_original"]:
+                original_conflicts += 1
+                original_conflicts_with_newer_quote += int(latest is not None)
+            if status == "FRESHER_CAUSAL_JOURNAL_QUOTE":
+                lag = (cutoff-latest[1]).total_seconds()
+                fresh_receipt_lags["UNDER_100_MS" if lag < .1 else
+                    "100_TO_500_MS" if lag < .5 else "500_MS_OR_MORE"] += 1
             counts[status] += 1
             proposals[status] += sample["proposal_observations"]
             by_symbol[symbol][status] += 1
@@ -149,6 +159,9 @@ class StaleQuoteLineage:
             proposal_observations_by_status=dict(proposals),
             excluded_proposal_observations=dict(self.excluded),
             by_symbol={key:dict(value) for key,value in sorted(by_symbol.items())},
+            original_source_conflicts_including_newer_quote=original_conflicts,
+            original_source_conflicts_with_newer_quote=original_conflicts_with_newer_quote,
+            fresher_quote_receipt_age_at_cutoff_buckets=dict(fresh_receipt_lags),
             sample_capacity=MAX_SAMPLES, sample_examples_per_status=MAX_EXAMPLES_PER_STATUS,
             omitted_examples=len(self.samples)-len(examples), samples=examples,
             note="Deduplicated by symbol/decision cutoff/source time. A fresher recorded receipt does not establish "

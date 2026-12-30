@@ -249,13 +249,13 @@ def consider_position_snapshot(row, snapshot):
 
 
 
-def observe_replay_quote(row, at, bid, ask, receipt=None):
+def observe_replay_quote(row, at, bid, ask, receipt=None, *, bid_size=None):
     if not (bid.is_finite() and ask.is_finite() and ZERO < bid <= ask):
         return
     interval = _interval_at(row, at)
     if interval is None:
         return
-    defensive.observe(interval, at, bid, ask, receipt)
+    defensive.observe(interval, at, bid, ask, receipt, bid_size=bid_size)
     # An observed mark, not a realizable return or liquidation estimate.
     mark = (bid - D(interval["average_entry"])) * D(interval["quantity"])
     stats = interval["quote_marks"]
