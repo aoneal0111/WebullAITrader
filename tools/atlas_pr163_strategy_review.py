@@ -12,6 +12,7 @@ import sqlite3
 
 from tools.atlas_pr163_scalper_fill_audit import audit, _stamp
 from tools.atlas_pr163_strategy_baseline import build_strategy_baseline
+from tools.atlas_pr163_loss_evidence import summarize as summarize_loss_evidence
 from tools import atlas_pr163_defensive_review as defensive
 from tools.atlas_pr163_exit_allocation_review import review_allocations
 from tools.atlas_pr163_trigger_followthrough import TriggerFollowthrough
@@ -393,6 +394,7 @@ def review(root: Path, *, warrior_only=False) -> dict:
         groups[(row["strategy"],row["strategy_family"])].append(row)
     replay_summary = summarize_replays(rows)
     report.update(trades=rows,market_evidence=coverage,
+        loss_evidence=summarize_loss_evidence(rows),
         trigger_followthrough=trigger_study.report(),
         exit_reference_replay=replay_summary,
         defensive_reference_review=defensive.summarize(rows),

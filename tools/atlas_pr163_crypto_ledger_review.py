@@ -4,6 +4,7 @@ Never invokes Docker, contacts exchange providers, starts/stops workers, writes
 worker files, changes permissions or promotes a strategy.
 """
 from collections import defaultdict
+from datetime import datetime
 from decimal import Decimal as D
 from pathlib import Path
 from time import monotonic
@@ -16,6 +17,59 @@ from tools.atlas_pr163_crypto_review import _load, _wallets
 MAX_JSON = 2 * 1024**2
 MAX_DB = 512 * 1024**2
 MAX_CLOSED = 10000
+LEARNING_NUMERIC_FIELDS = ("amount", "open_rate", "close_rate", "stake_amount",
+    "initial_stop_loss", "stop_loss", "fee_open", "fee_close", "close_profit")
+LEARNING_FIELDS = ("open_date", "enter_tag", *LEARNING_NUMERIC_FIELDS)
+
+
+def _optional_decimal(value, field):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = D(str(value))
+        if not number.is_finite() or abs(number.adjusted()) > 24:
+            return None
+        if field in {"fee_open", "fee_close"} and number < 0:
+            return None
+        if field not in {"close_profit", "fee_open", "fee_close"} and number <= 0:
+            return None
+        return str(number)
+    except (ValueError, TypeError, ArithmeticError):
+        return None
+
+
+def _date(value):
+    if not isinstance(value, str) or not 0 < len(value) <= 80 or not ("T" in value or " " in value):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _trade_learning(row, available_fields, close_date):
+    """Recorded ledger fields only; no reconstructed candle or fill prices."""
+    evidence = {field:None for field in LEARNING_FIELDS}
+    for field in LEARNING_NUMERIC_FIELDS:
+        if field in available_fields:
+            evidence[field] = _optional_decimal(row[field], field)
+    opened = _date(row["open_date"]) if "open_date" in available_fields else None
+    closed = _date(close_date)
+    if opened is not None:
+        evidence["open_date"] = row["open_date"]
+    if "enter_tag" in available_fields:
+        tag = row["enter_tag"]
+        if isinstance(tag, str) and 0 < len(tag) <= 256:
+            evidence["enter_tag"] = tag
+    elapsed = None
+    # Both timestamps must have compatible timezone representation. With
+    # naive dates this is a stored-clock duration, not absolute UTC evidence.
+    if opened is not None and closed is not None and ((opened.tzinfo is None) == (closed.tzinfo is None)):
+        seconds = (closed-opened).total_seconds()
+        if seconds >= 0:
+            elapsed = seconds
+    evidence["recorded_clock_holding_seconds"] = elapsed
+    return evidence
 
 
 def _local_file(work, name):
@@ -63,6 +117,7 @@ def _ledger(path):
         raise ValueError("LEDGER_UNAVAILABLE_OR_BOUND")
     start = monotonic()
     db = sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25)
+    db.row_factory = sqlite3.Row
     db.set_progress_handler(lambda: int(monotonic()-start>2), 1000)
     try:
         db.execute("PRAGMA query_only=ON")
@@ -75,15 +130,19 @@ def _ledger(path):
             raise ValueError("CLOSED_LEDGER_BOUND")
         rows = []
         ids = set()
-        for identity,pair,when,reason,value in db.execute(
-                "SELECT id,pair,close_date,exit_reason,close_profit_abs FROM trades WHERE is_open=0 ORDER BY id"):
+        selected = ("id", "pair", "close_date", "exit_reason", "close_profit_abs",
+                    *(key for key in LEARNING_FIELDS if key in fields))
+        query = "SELECT " + ",".join('"'+key+'"' for key in selected) + " FROM trades WHERE is_open=0 ORDER BY id"
+        for record in db.execute(query):
+            identity,pair,when,reason,value = (record[key] for key in selected[:5])
             net = D(str(value))
             if (type(identity) is not int or identity in ids or not isinstance(pair,str) or not pair
                     or not isinstance(when,str) or not when or not net.is_finite()
                     or (reason is not None and not isinstance(reason,str))):
                 raise ValueError("INVALID_CLOSED_TRADE")
             ids.add(identity)
-            rows.append(dict(id=identity,pair=pair,close_date=when,exit_reason=reason or "UNREPORTED",net_usd=str(net)))
+            rows.append(dict(id=identity,pair=pair,close_date=when,exit_reason=reason or "UNREPORTED",net_usd=str(net),
+                             learning_evidence=_trade_learning(record, fields, when)))
         if len(rows)!=count:
             raise ValueError("CLOSED_LEDGER_COUNT_MISMATCH")
         opened = db.execute("SELECT COUNT(*) FROM trades WHERE is_open=1").fetchone()[0]
@@ -94,9 +153,18 @@ def _ledger(path):
         value = D(row["net_usd"])
         reasons[row["exit_reason"]].append(value)
         pairs[row["pair"]].append(value)
+    coverage = {key:sum(row["learning_evidence"][key] is not None for row in rows)
+                for key in (*LEARNING_FIELDS, "recorded_clock_holding_seconds")}
     return dict(closed_summary=_stats([D(row["net_usd"]) for row in rows]),open_positions=opened,
                 by_exit_reason={k:_stats(v) for k,v in sorted(reasons.items())},
-                by_pair={k:_stats(v) for k,v in sorted(pairs.items())},closed_trades=rows)
+                by_pair={k:_stats(v) for k,v in sorted(pairs.items())},closed_trades=rows,
+                learning_evidence_coverage=dict(scope="RECORDED_CLOSED_LEDGER_FIELDS_ONLY",
+                    closed_lifecycles=len(rows),schema_fields=sorted(set(LEARNING_FIELDS)&fields),
+                    recorded_values_by_field=coverage,
+                    limitations=["Missing or invalid optional values remain null.",
+                        "Stored rates and stops are not reconstructed fills or proven executable alternatives.",
+                        "fee_open and fee_close are native stored fields, not inferred currency amounts.",
+                        "No quote or signal history is inferred from these ledger fields; no parameters are selected."]))
 
 
 def review(snapshot, base):
