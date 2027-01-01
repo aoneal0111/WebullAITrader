@@ -164,3 +164,34 @@ def test_crypto_stale_worker_telemetry_never_creates_current_decisions():
     stopped=crypto_view(a,data['checked_at'])
     assert {r.action for r in stopped.decisions.rows}=={'POSITION OPEN','POSITION CLOSED','SELL ORDER'}
     assert not crypto_view({**a,'read_error':'ValueError'},data['checked_at']).decisions.rows
+
+
+def test_crypto_recent_orders_show_native_history_without_inventing_fills(application):
+    data=report();a=data['engines'][0]
+    a.update(orders=[],working_orders=0,closed_trades=36,recent_orders=[
+        dict(order_id='filled',symbol='ETH/USD',ft_order_side='sell',order_type='limit',
+             status='closed',price=2012,average=2012.34,amount=1,filled=1,remaining=0,
+             order_date='2026-11-13T12:50:00+00:00',order_filled_date='2026-11-13T13:00:00+00:00'),
+        dict(order_id='cancelled',symbol='BTC/USD',ft_order_side='buy',order_type='limit',
+             status='canceled',price=49000,average=0,amount=1,filled=0,remaining=1,
+             order_date='2026-11-13T12:00:00+00:00',order_update_date='2026-11-13T12:40:00+00:00'),
+        dict(order_id='closed-unknown',symbol='SOL/USD',ft_order_side='buy',order_type='limit',
+             status='closed',price=100,amount=1,order_date='2026-11-13T11:00:00+00:00')])
+    page=AssetWorkspace(AssetType.CRYPTO,reader=Reader(),crypto_worker_controls=False)
+    try:
+        page.results.put((data,None));page.poll();view=page.view
+        assert [row[9] for row in view.orders.rows]==['FILLED','CANCELLED','CLOSED']
+        assert view.orders.rows[0][8]=='2012.34' and view.orders.rows[1][8]=='--'
+        assert dict(view.portfolio.metrics)['Working Orders']=='0'
+        assert view.orders.updated_at[0].endswith('(fill recorded)')
+        assert view.orders.updated_at[1].endswith('(updated)')
+        assert view.orders.updated_at[2].endswith('(created)')
+        assert len(view.order_models.orders)==3
+        table=page.dashboard.market_workspace.positions_panel.recent_orders_panel._table
+        assert table.rowCount()==3 and table.item(0,4).text()=='FILLED'
+        assert 'Closed history: 1 of 36 trades.' in view.notice
+        # A trade lifecycle is not proof of a distinct order record.
+        assert not crypto_view({**a,'recent_orders':[]},data['checked_at']).orders.rows
+        page.wallet.setCurrentIndex(1)
+        assert table.rowCount()==0
+    finally:page.close();page.footer.deleteLater();page.status_bar.deleteLater();page.deleteLater()

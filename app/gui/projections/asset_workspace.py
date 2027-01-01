@@ -42,6 +42,29 @@ def stamp(value):
     except (ValueError,TypeError):return None
 
 
+def crypto_order_status(item, *, working):
+    """Keep native working and historical order facts separate from signals."""
+    raw=text(item.get('status')).strip().upper().replace(' ', '_')
+    filled, amount, remaining=(number(item.get(key)) for key in ('filled','amount','remaining'))
+    if working:
+        return 'PARTIALLY_FILLED' if filled is not None and remaining is not None and filled>0 and remaining>0 else 'WORKING'
+    if raw in {'CANCELED','CANCELLED'}:return 'CANCELLED'
+    if raw in {'EXPIRED','REJECTED','FAILED','FILLED'}:return raw
+    if raw=='CLOSED':
+        return ('FILLED' if filled is not None and amount is not None and amount>0 and filled==amount
+                and (remaining is None or remaining==0) else 'CLOSED')
+    # A nonworking ledger record with an unknown or conflicting raw status
+    # must never be presented as an active order or an invented fill.
+    return 'NOT WORKING'
+
+
+def crypto_order_time(item):
+    for key, label in (('order_update_date','updated'),('order_filled_date','fill recorded'),('order_date','created')):
+        at=stamp(item.get(key))
+        if at is not None:return at,label
+    return None,'unavailable'
+
+
 @dataclass(frozen=True)
 class MarketView:
     notice:str
@@ -194,16 +217,28 @@ def crypto_view(bot,checked_at):
         if at:events.append(ActivityEntry(at,f"Closed · Net {money(h.get('close_profit_abs'))} · {text(h.get('exit_reason'))}",
             'PAPER','INFO',label,symbol))
     order_rows=[];models=[];updates=[]
-    for i,o in enumerate(bot.get('orders',[]) if available else []):
+    observed_orders=([(o,True) for o in bot.get('orders',[])] +
+                     [(o,False) for o in bot.get('recent_orders',[])]) if available else []
+    for o,working in observed_orders:
         symbol=text(o.get('symbol'));side=text(o.get('ft_order_side')).upper();kind=text(o.get('order_type')).upper()
-        at=stamp(o.get('order_date'))
+        at,basis=crypto_order_time(o)
+        status=crypto_order_status(o,working=working)
+        filled,average=number(o.get('filled')),number(o.get('average'))
+        recorded_average=(text(o['average']) if filled is not None and filled>0
+                          and average is not None and average>0 else '--')
         row=(symbol,side,kind,text(o.get('amount')),text(o.get('filled')),text(o.get('remaining')),
-            text(o.get('price')),'--','--','WORKING')
-        order_rows.append(row);updates.append(text(o.get('order_date')))
+            text(o.get('price')),'--',recorded_average,status)
+        order_rows.append(row);updates.append(f'{at.isoformat()} ({basis})' if at else '--')
         # Do not manufacture an order event timestamp from a GUI refresh.
-        if at:models.append(OrderReadModel(text(o.get('order_id',i)),symbol,side,text(o.get('amount')),
-            'WORKING',at,order_type=kind,limit_price=None if o.get('price') is None else text(o['price']),
-            filled_quantity=text(o.get('filled')),remaining_quantity=text(o.get('remaining')),execution_source=label))
+        oid=text(o.get('order_id')).strip()
+        if at and oid not in {'','--'}:
+            models.append(OrderReadModel(oid,symbol,side,text(o.get('amount')),
+                status,at,order_type=kind,limit_price=None if o.get('price') is None else text(o['price']),
+                filled_quantity=text(o.get('filled')),remaining_quantity=text(o.get('remaining')),
+                average_fill_price=None if recorded_average=='--' else recorded_average,
+                submitted_at=stamp(o.get('order_date')),
+                execution_reason=f'Native ledger status: {text(o.get("status"))}; timestamp: {basis}.',
+                execution_source=label))
     realized=None
     if available:
         closed_net=number(bot.get('closed_lifecycle_net_usd'))
@@ -242,6 +277,14 @@ def crypto_view(bot,checked_at):
         notice=(f'{label} · PAPER · {health}. Selected wallet. Native balances; marks may be completed-candle estimates. '
             'Stop retains holdings and stops exit management. '+('Entries paused.' if bot.get('pause_new_entries') else 'Entries not paused.'))
     else:notice+=' Worker display telemetry: '+text(bot.get('workspace_telemetry_state','UNAVAILABLE'))+'.'
+    if available:
+        total = bot.get('closed_trades')
+        visible = len(closed)
+        if type(total) is int and total >= visible:
+            notice += f' Closed history: {visible} of {total} trades. '
+        else:
+            notice += f' Closed history: {visible} trades (total unavailable). '
+        notice += 'Recent Orders shows working and recent recorded orders; Positions / Closed and Activity show trade history.'
     decision_rows, decision_details = crypto_decision_evidence(bot, telemetry, checked_at, available=available)
     return MarketView(notice,state,'WORKER MARKS' if telemetry else 'RECENT CANDLES' if live else health,'PAPER SIMULATOR',
         PortfolioDashboardSnapshot(tuple(metrics.items()),()),

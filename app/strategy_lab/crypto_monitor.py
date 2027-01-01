@@ -13,6 +13,8 @@ from time import monotonic
 
 MAX_JSON = 2 * 1024**2
 MAX_ENGINES = 32
+MAX_CLOSED_HISTORY = 200
+MAX_RECENT_ORDERS = 200
 PATTERNS = ('bollinger-paper-*/pilot/paper', 'nfi-crypto-paper-*/paper',
             'crypto-weekend-*/paper-fleet/e0', 'crypto-weekend-*/paper-fleet/nasos',
             'crypto-weekend-*/paper-fleet/bb', 'crypto-weekend-*/paper-fleet/crsi',
@@ -44,7 +46,7 @@ def finite(value):
 
 def read_ledger(path):
     """One consistent read transaction, including WAL; never create a database."""
-    if not path.is_file():return dict(ledger_present=False,holdings=[],closed=[],orders=[])
+    if not path.is_file():return dict(ledger_present=False,holdings=[],closed=[],orders=[],recent_orders=[])
     if path.stat().st_size>512*1024**2:raise ValueError('MONITOR_LEDGER_BOUND')
     began=monotonic()
     db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.25)
@@ -81,15 +83,32 @@ def read_ledger(path):
                            'stake_amount','enter_tag') if n in columns]
         sql=','.join('"'+n+'"' for n in fields)
         result['holdings']=[dict(r) for r in db.execute(f'SELECT {sql} FROM trades WHERE is_open=1 ORDER BY id DESC LIMIT 50')]
-        result['closed']=[dict(r) for r in db.execute(f'SELECT {sql} FROM trades WHERE is_open=0 ORDER BY id DESC LIMIT 20')]
+        # Trade IDs track creation, not closure. An older position may close
+        # after a newer one. Preserve a bounded recent history by close time.
+        closed_order = 'close_date DESC, id DESC' if 'close_date' in columns else 'id DESC'
+        result['closed']=[dict(r) for r in db.execute(
+            f'SELECT {sql} FROM trades WHERE is_open=0 ORDER BY {closed_order} LIMIT ?',
+            (MAX_CLOSED_HISTORY,))]
         order_columns={r[1] for r in db.execute('PRAGMA table_info(orders)')}
         fields=[n for n in ('order_id','ft_trade_id','ft_order_side','symbol','order_type','status',
-                           'price','amount','filled','remaining','order_date') if n in order_columns]
-        result['working_orders']=None;result['orders']=[]
+                           'price','average','amount','filled','remaining','order_date',
+                           'order_filled_date','order_update_date') if n in order_columns]
+        result['working_orders']=None;result['orders']=[];result['recent_orders']=[]
         if fields and 'ft_is_open' in order_columns:
             result['working_orders']=db.execute('SELECT COUNT(*) FROM orders WHERE ft_is_open=1').fetchone()[0]
             sql=','.join('"'+n+'"' for n in fields)
             result['orders']=[dict(r) for r in db.execute(f'SELECT {sql} FROM orders WHERE ft_is_open=1 LIMIT 50')]
+            dates=[n for n in ('order_update_date','order_filled_date','order_date') if n in order_columns]
+            date_order=('COALESCE('+','.join(dates)+') DESC' if len(dates)>1 else
+                        dates[0]+' DESC' if dates else None)
+            tie_order='id DESC' if 'id' in order_columns else 'order_id DESC' if 'order_id' in order_columns else None
+            order_by=', '.join(x for x in (date_order,tie_order) if x)
+            order_by=' ORDER BY '+order_by if order_by else ''
+            # Nonworking records come exclusively from the native order table.
+            # Never infer a historical order from a closed trade or a signal.
+            result['recent_orders']=[dict(r) for r in db.execute(
+                f'SELECT {sql} FROM orders WHERE ft_is_open=0{order_by} LIMIT ?',
+                (MAX_RECENT_ORDERS,))]
         return result
     finally:db.close()
 
@@ -140,7 +159,7 @@ class CryptoMonitorReader:
     def _read_engine(self,work,now):
         row=dict(id=str(work),work=str(work),strategy=work.parent.name,label=work.parent.name,
             health='UNAVAILABLE',container=None,container_running=None,process_liveness_verified=False,
-            ledger_present=False,holdings=[],closed=[],orders=[],live_trading_enabled=None)
+            ledger_present=False,holdings=[],closed=[],orders=[],recent_orders=[],live_trading_enabled=None)
         try:
             config=read_json(work/('resolved-config.json' if (work/'resolved-config.json').is_file() else 'config.json'))
             profile=read_json(work/'profile.json') or read_json(work/'paper-manifest.json')

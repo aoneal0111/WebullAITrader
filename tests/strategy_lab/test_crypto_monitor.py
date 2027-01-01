@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.strategy_lab.crypto_monitor import CryptoMonitorReader, read_ledger, inspect_containers, prepare_launchers
+from app.strategy_lab.crypto_monitor import MAX_CLOSED_HISTORY, MAX_RECENT_ORDERS
 
 NOW=datetime(2026,11,12,tzinfo=UTC)
 
@@ -60,6 +61,38 @@ def test_read_only_wal_and_no_ledger_mutation(tmp_path):
     assert read_ledger(path)['closed_lifecycle_net_usd']==15
     assert db.execute('SELECT COUNT(*) FROM trades').fetchone()[0]==4
     db.close()
+
+
+def test_bounded_history_uses_recorded_close_and_order_update_times(tmp_path):
+    from contextlib import closing
+    path=tmp_path/'history.sqlite3'
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('CREATE TABLE trades(id INTEGER,pair TEXT,amount REAL,open_rate REAL,'
+                   'is_open INTEGER,close_profit_abs REAL,close_date TEXT)')
+        for i in range(1,MAX_CLOSED_HISTORY+6):
+            closed=(NOW+timedelta(minutes=1000 if i==1 else i)).isoformat()
+            db.execute('INSERT INTO trades VALUES(?,?,?,?,?,?,?)',(i,'BTC/USD',1,1,0,1,closed))
+        db.execute('INSERT INTO trades VALUES(?,?,?,?,?,?,?)',(999,'ETH/USD',1,1,1,None,None))
+        db.execute('CREATE TABLE orders(id INTEGER,order_id TEXT,ft_is_open INTEGER,status TEXT,'
+                   'amount REAL,filled REAL,remaining REAL,average REAL,order_date TEXT,'
+                   'order_filled_date TEXT,order_update_date TEXT)')
+        for i in range(1,MAX_RECENT_ORDERS+6):
+            filled=(NOW+timedelta(minutes=1000 if i==1 else i)).isoformat()
+            db.execute('INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                       (i,str(i),0,'closed',1,1,0,5,NOW.isoformat(),filled,None))
+        db.execute('INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                   (999,'working',1,'open',1,0,1,None,NOW.isoformat(),None,None))
+    before=path.read_bytes()
+    result=read_ledger(path)
+    assert result['closed_trades']==MAX_CLOSED_HISTORY+5
+    assert result['closed_lifecycle_net_usd']==MAX_CLOSED_HISTORY+5
+    assert len(result['closed'])==MAX_CLOSED_HISTORY and result['closed'][0]['id']==1
+    assert result['working_orders']==1 and result['orders'][0]['order_id']=='working'
+    assert len(result['recent_orders'])==MAX_RECENT_ORDERS
+    assert result['recent_orders'][0]['order_id']=='1'
+    assert result['recent_orders'][0]['average']==5
+    assert all(row['order_id']!='working' for row in result['recent_orders'])
+    assert path.read_bytes()==before
 
 def test_inspect_only_returns_safe_fields():
     from types import SimpleNamespace
