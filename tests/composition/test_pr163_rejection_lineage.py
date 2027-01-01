@@ -1,4 +1,5 @@
 """Offline fixtures for rejection-observation lineage, without a runtime."""
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -11,6 +12,14 @@ AT = "2026-12-29T14:31:00+00:00"
 BASE = dict(authority="OBSERVATION_ONLY", result="REFUSED",
             final_reason="ORDER_REJECTED", order_constructed=True,
             submission_attempted=True, placement_decision="ORDER_REJECTED")
+
+
+@contextmanager
+def fixture_db(path):
+    # sqlite3.Connection's context manager handles transactions, not closure.
+    # Close explicitly so Windows can remove the temporary SQLite files.
+    with closing(sqlite3.connect(path)) as db, db:
+        yield db
 
 
 class TestRejectionLineage(unittest.TestCase):
@@ -26,19 +35,19 @@ class TestRejectionLineage(unittest.TestCase):
             scope="CONTROLLED_LOCAL_PAPER_END_EVIDENCE_V1", process_close="CLEAN",
             broker_order_mutations_authorized=False)), encoding="utf-8")
         self.ledger = self.root / "db" / "paper-execution.sqlite3"
-        with sqlite3.connect(self.ledger) as db:
+        with fixture_db(self.ledger) as db:
             db.execute("CREATE TABLE metadata(key TEXT,value TEXT)")
             db.execute("INSERT INTO metadata VALUES ('environment','PAPER')")
             db.execute("CREATE TABLE orders(payload TEXT)")
             db.execute("CREATE TABLE events(sequence INTEGER PRIMARY KEY,event_type TEXT,payload TEXT)")
         self.capture = self.root / "db" / "forward-capture.sqlite3"
-        with sqlite3.connect(self.capture) as db:
+        with fixture_db(self.capture) as db:
             db.execute("CREATE TABLE capture_records(record_type,symbol,timestamp,payload_json)")
 
     def add(self, lifecycle, symbol="TEST", **updates):
         payload = dict(BASE, lifecycle=lifecycle)
         payload.update(updates)
-        with sqlite3.connect(self.capture) as db:
+        with fixture_db(self.capture) as db:
             db.execute("INSERT INTO capture_records VALUES (?,?,?,?)",
                        ("EXECUTION_GATE_DECISION", symbol, AT, json.dumps(payload)))
 
@@ -49,9 +58,20 @@ class TestRejectionLineage(unittest.TestCase):
                                 quantity="10", status="REJECTED", filled_quantity="0",
                                 lifecycle_id=lifecycle))
         event["order"].update(updates)
-        with sqlite3.connect(self.ledger) as db:
+        with fixture_db(self.ledger) as db:
             db.execute("INSERT INTO events VALUES (?,?,?)",
                        (sequence, "ORDER_REJECTED", json.dumps(event)))
+
+    def test_fixture_transaction_commits_and_closes_connection(self):
+        with fixture_db(self.capture) as db:
+            db.execute("INSERT INTO capture_records VALUES (?,?,?,?)",
+                       ("TEST", "TEST", AT, "{}"))
+        # Retain a strong reference to detect a missing close on every OS.
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
+            db.execute("SELECT 1")
+        with fixture_db(self.capture) as reopened:
+            self.assertEqual(reopened.execute(
+                "SELECT COUNT(*) FROM capture_records").fetchone(), (1,))
 
     def test_repeat_observations_are_not_independent_orders(self):
         self.add("first")
@@ -90,7 +110,7 @@ class TestRejectionLineage(unittest.TestCase):
 
     def test_missing_or_inconsistent_boundary_is_not_confirmed(self):
         self.add("first", order_constructed=False)
-        with sqlite3.connect(self.capture) as db:
+        with fixture_db(self.capture) as db:
             db.execute("INSERT INTO capture_records VALUES (?,?,?,?)",
                        ("EXECUTION_GATE_DECISION", "TEST", AT,
                         json.dumps(dict(final_reason="ORDER_REJECTED", lifecycle="legacy"))))
