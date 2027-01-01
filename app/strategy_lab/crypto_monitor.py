@@ -212,13 +212,32 @@ class CryptoMonitorReader:
         now=self.clock();rows=[self._read_engine(work,now) for work in self.discover()]
         states=self.container_reader([row['container'] for row in rows if row['container']])
         for row in rows:
+            # The status file is a persisted observation, not a process probe.
+            # Preserve its contents for diagnostics while exposing a separate
+            # current-observation status to read-only consumers.
+            row['checkpoint_health']=row['health']
             actual=states.get(row['container'])
             if actual:
                 row.update(container_running=actual['running'],container_state=actual['state'],process_liveness_verified=True)
                 if not actual['running']:row.update(health='CONTAINER_STOPPED',fresh_ready_pairs=None)
+            observed=(not row.get('read_error') and row.get('container_running') is True
+                and row.get('container_state')=='running' and row.get('health')=='RECENT_CHECKPOINT'
+                and row.get('state')=='RUNNING')
+            row['worker_observation_state']=('RECENT_RUNNING_CHECKPOINT' if observed else
+                'CONTAINER_STOPPED' if row.get('container_running') is False else 'UNVERIFIED')
+            row['checkpoint_values_are_current_observations']=observed
+            # Don't expose recent-looking market snapshots as current when a
+            # worker is stopped, paused, unhealthy or could not be inspected.
+            if not observed:
+                row['fresh_ready_pairs']=None
+                if row.get('workspace_telemetry'):
+                    row['workspace_telemetry']=None
+                    row['workspace_telemetry_state']='WORKER_NOT_VERIFIED_RUNNING'
         return dict(scope='READ_ONLY_CRYPTO_MONITOR_V1',checked_at=now.isoformat(),engines=rows,
             independent_wallets=True,orders_sent=0,provider_requests=0,
-            note='Separate simulated wallets. Closed P/L excludes open-position unrealized P/L. A recent checkpoint alone does not verify a process.')
+            note='Separate simulated wallets. Closed P/L excludes open-position unrealized P/L. '
+                 'State, writer_alive, source_states and entry_reviews describe the recorded checkpoint; '
+                 'a recent checkpoint alone does not verify a process or active exit management.')
 
 
 def prepare_launchers(repo,output,base=None):

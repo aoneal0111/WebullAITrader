@@ -6,7 +6,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tools.atlas_pr163_crypto_permission_review import review, inspect_containers, _source_relation
+from tools.atlas_pr163_crypto_permission_review import (
+    review, inspect_containers, _source_relation, read_log_evidence,
+)
 
 
 class TestCryptoPermissionReview(unittest.TestCase):
@@ -85,6 +87,56 @@ class TestCryptoPermissionReview(unittest.TestCase):
             self.assertEqual(args[-1], self.name)
             self.assertNotIn(".Config.Env", args[5])
             self.assertNotIn(".Config.Cmd", args[5])
+
+    def test_optional_log_classifier_redacts_raw_messages(self):
+        raw = "PermissionError: /private/path\nAPI_SECRET=example\nSIGTERM\n"
+        with patch("tools.atlas_pr163_crypto_permission_review.shutil.which", return_value="docker"), \
+             patch("tools.atlas_pr163_crypto_permission_review.subprocess.run",
+                   return_value=SimpleNamespace(stdout=raw, stderr="database is locked", returncode=0)) as command:
+            result = read_log_evidence(self.name)
+            self.assertEqual(result["matched_line_counts"], {
+                "PERMISSION_ERROR":1, "PROCESS_TERMINATION":1, "SQLITE_ERROR":1})
+            self.assertFalse(result["cause_proven"])
+            self.assertNotIn("API_SECRET", json.dumps(result))
+            self.assertNotIn("/private/path", json.dumps(result))
+            self.assertEqual(command.call_args.args[0], ["docker", "logs", "--tail", "150", self.name])
+
+    def test_failed_log_command_is_not_worker_permission_proof(self):
+        with patch("tools.atlas_pr163_crypto_permission_review.shutil.which", return_value="docker"), \
+             patch("tools.atlas_pr163_crypto_permission_review.subprocess.run",
+                   return_value=SimpleNamespace(stdout="", stderr="permission denied", returncode=1)):
+            self.assertEqual(read_log_evidence(self.name), {"status":"LOG_ACCESS_UNAVAILABLE"})
+
+    def test_optional_logs_only_for_verified_stopped_wallet(self):
+        calls = []
+        def read(name):
+            calls.append(name)
+            return {"status":"NO_RETAINED_LOG_TAIL"}
+        result = review(self.snapshot, self.base, inspect=self.metadata, log_reader=read)
+        self.assertEqual(calls, [self.name])
+        self.assertEqual(result["wallets"][0]["log_evidence"]["status"], "NO_RETAINED_LOG_TAIL")
+        calls.clear()
+        def running(names):
+            rows = self.metadata(names)
+            rows[self.name].update(running=True, state="running")
+            return rows
+        review(self.snapshot, self.base, inspect=running, log_reader=read)
+        self.assertEqual(calls, [])
+        self.snapshot["engines"][0]["container"] = "atlas-other"
+        review(self.snapshot, self.base, inspect=self.metadata, log_reader=read)
+        self.assertEqual(calls, [])
+
+    def test_state_error_and_times_are_bounded_metadata(self):
+        def metadata(names):
+            rows = self.metadata(names)
+            rows[self.name].update(state_error="permission denied: /sensitive/path",
+                started_at="2026-12-29T10:00:00Z", finished_at="0001-01-01T00:00:00Z")
+            return rows
+        wallet = review(self.snapshot, self.base, inspect=metadata)["wallets"][0]
+        self.assertEqual(wallet["state_error_categories"], {"PERMISSION_ERROR":1})
+        self.assertEqual(wallet["started_at"], "2026-12-29T10:00:00+00:00")
+        self.assertIsNone(wallet["finished_at"])
+        self.assertNotIn("/sensitive/path", json.dumps(wallet))
 
 
 if __name__ == "__main__":

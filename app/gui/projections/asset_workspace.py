@@ -168,13 +168,18 @@ def crypto_view(bot,checked_at):
     if bot is None:return MarketView('No prepared crypto paper wallet found.',
         scanner=WatchlistSnapshot(empty_title='No crypto scanner detail',empty_detail='No wallet selected.',scanner_status='UNAVAILABLE'))
     label=text(bot.get('label'));health=text(bot.get('health'));container=text(bot.get('container_state'))
-    live=not bot.get('read_error') and bot.get('container_running') is True and health=='RECENT_CHECKPOINT' and bot.get('state')=='RUNNING'
+    live=(not bot.get('read_error') and bot.get('container_running') is True
+          and container=='running' and health=='RECENT_CHECKPOINT' and bot.get('state')=='RUNNING')
     state=('FAILED' if bot.get('read_error') else 'RUNNING' if live else 'FAILED' if health in {'READ_ERROR','CAPTURE_ERROR','FAILED'}
            else 'STOPPED' if bot.get('container_running') is False or bot.get('state')=='STOPPED' else 'UNVERIFIED')
+    entry_notice=('Entries paused.' if bot.get('pause_new_entries') is True else
+                  'Entries not paused.' if bot.get('pause_new_entries') is False else 'Entry status unknown.')
+    if not live:
+        entry_notice=('Worker stopped or unverified; active entry and exit management not confirmed. '
+                      'Positions and orders below are saved ledger records.')
     notice=(f'{label} · PAPER · {health} · Bot {container}. '
         'Selected wallet only. Current balances and unrealized P/L unavailable. '+
-        ('Entries paused.' if bot.get('pause_new_entries') is True else
-         'Entries not paused.' if bot.get('pause_new_entries') is False else 'Entry status unknown.'))
+        entry_notice)
     if bot.get('read_error'):notice+=' Read error: '+text(bot['read_error'])
     available=bot.get('ledger_present') is True and not bot.get('read_error')
     holdings=bot.get('holdings',[]) if available else []
@@ -246,6 +251,8 @@ def crypto_view(bot,checked_at):
         if partial_net is None and bot.get('open_positions')==0:partial_net=Decimal(0)
         if closed_net is not None and partial_net is not None:realized=closed_net+partial_net
     conditions=', '.join(f'{text(k)}: {text(v)}' for k,v in (bot.get('source_states') or {}).items())
+    if not live and conditions:
+        conditions='Last recorded checkpoint (not current signals): '+conditions
     markets=telemetry.get('markets',{})
     scanner_rows=[]
     for pair,market in markets.items():
@@ -291,7 +298,7 @@ def crypto_view(bot,checked_at):
         PositionsSnapshot(tuple(rows),tuple(management),tuple(closed)),OrdersSnapshot(tuple(order_rows),updated_at=tuple(updates)),
         OrdersReadModelSnapshot(tuple(models)),ActivitySnapshot(tuple(events)),
         WatchlistSnapshot(rows=tuple(scanner_rows),empty_title='Worker display telemetry unavailable',
-            empty_detail=f"Fresh pairs: {text(bot.get('fresh_ready_pairs'))}. {conditions or 'No source-condition snapshot.'}",
+            empty_detail=f"Fresh pairs: {text(bot.get('fresh_ready_pairs') if live else None)}. {conditions or 'No source-condition snapshot.'}",
             scanner_status=health,candidate_count=len(scanner_rows)),
         decisions=DecisionsSnapshot(decision_rows), decision_details=decision_details)
 

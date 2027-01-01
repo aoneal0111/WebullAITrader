@@ -48,6 +48,25 @@ def test_stale_and_container_stopped_are_visible(tmp_path):
     row=monitor.read()['engines'][0]
     assert row['health']=='CONTAINER_STOPPED' and row['process_liveness_verified']
 
+def test_checkpoint_is_not_current_worker_evidence(tmp_path):
+    work=wallet(tmp_path)
+    (work/'workspace-snapshot.json').write_text(json.dumps({
+        'scope':'CRYPTO_WORKSPACE_TELEMETRY_V1','live_trading_enabled':False,
+        'updated_at':NOW.isoformat(),'markets':{'BTC/USD':{'ready':True}}}))
+    for running,state in [(False,'exited'),(True,'paused'),(None,None),(True,'running')]:
+        def inspect(names):
+            return {} if running is None else {names[0]:{'running':running,'state':state}}
+        row=CryptoMonitorReader(tmp_path,clock=lambda:NOW,container_reader=inspect).read()['engines'][0]
+        observed=state=='running'
+        assert row['checkpoint_health']=='RECENT_CHECKPOINT'
+        assert row['checkpoint_values_are_current_observations'] is observed
+        assert row['fresh_ready_pairs']==(27 if observed else None)
+        assert bool(row.get('workspace_telemetry')) is observed
+        assert row['state']=='RUNNING' and row['writer_alive'] is True
+        assert row['closed_trades']==2 and row['open_positions']==1
+        if not observed:
+            assert row['workspace_telemetry_state']=='WORKER_NOT_VERIFIED_RUNNING'
+
 def test_live_scope_rejected_without_hiding_others(tmp_path):
     work=wallet(tmp_path);wallet(tmp_path,'nfi-crypto-paper-test/paper')
     (work/'config.json').write_text('{"dry_run":false}')

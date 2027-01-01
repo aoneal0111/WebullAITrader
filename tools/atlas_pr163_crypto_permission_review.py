@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from datetime import datetime
 import json
 from pathlib import Path, PureWindowsPath
 import re
@@ -16,8 +17,64 @@ from tools.atlas_pr163_crypto_review import _load, _wallets
 TEMPLATE = ('{"name":{{json .Name}},"state":{{json .State.Status}},'
             '"running":{{json .State.Running}},"exit_code":{{json .State.ExitCode}},'
             '"oom":{{json .State.OOMKilled}},"user":{{json .Config.User}},'
+            '"started_at":{{json .State.StartedAt}},"finished_at":{{json .State.FinishedAt}},'
+            '"state_error":{{json .State.Error}},'
             '"root_read_only":{{json .HostConfig.ReadonlyRootfs}},'
             '"mounts":{{json .Mounts}}}')
+
+LOG_PATTERNS = {
+    "PERMISSION_ERROR": r"\bPermissionError\b|permission denied|access is denied",
+    "READ_ONLY_FILESYSTEM": r"read.only file system|EROFS",
+    "DISK_CAPACITY_ERROR": r"no space left on device|disk quota exceeded|ENOSPC",
+    "SQLITE_ERROR": r"sqlite3\.(?:OperationalError|DatabaseError)|database is locked",
+    "PROCESS_TERMINATION": r"\bSIGTERM\b|\bSIGKILL\b|received signal",
+    "MEMORY_ERROR": r"\bMemoryError\b|out of memory",
+    "NETWORK_ERROR": r"\bConnectionError\b|connection refused|connection reset|\bTimeoutError\b",
+}
+
+
+def _categories(raw):
+    if not isinstance(raw, str) or len(raw) > 256 * 1024:
+        return None
+    return {name: sum(bool(re.search(pattern, line, re.IGNORECASE))
+                      for line in raw.splitlines())
+            for name, pattern in LOG_PATTERNS.items()
+            if re.search(pattern, raw, re.IGNORECASE)}
+
+
+def _time(value):
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return at.isoformat() if at.year > 1 and at.tzinfo is not None else None
+    except (AttributeError, ValueError, TypeError):
+        return None
+
+
+def read_log_evidence(name):
+    """Classify a bounded historical tail; never return raw text or paths."""
+    if not isinstance(name, str) or not re.fullmatch(r"atlas-[a-z0-9-]{1,120}", name):
+        return dict(status="LOG_IDENTITY_UNVERIFIED")
+    docker = shutil.which("docker")
+    if not docker:
+        return dict(status="LOG_ACCESS_UNAVAILABLE")
+    try:
+        result = subprocess.run([docker, "logs", "--tail", "150", name],
+                                capture_output=True, text=True, timeout=8, check=False,
+                                errors="replace")
+        if result.returncode != 0:
+            return dict(status="LOG_ACCESS_UNAVAILABLE")
+        if len(result.stdout) + len(result.stderr) > 256 * 1024:
+            return dict(status="LOG_OUTPUT_BOUND")
+        raw = result.stdout + "\n" + result.stderr
+        counts = _categories(raw)
+        if counts is None:
+            return dict(status="LOG_OUTPUT_BOUND")
+        return dict(status="HISTORICAL_LOG_TAIL_CLASSIFIED" if raw.strip() else "NO_RETAINED_LOG_TAIL",
+                    matched_line_counts=counts,
+                    nonblank_lines=sum(bool(line.strip()) for line in raw.splitlines()),
+                    cause_proven=False)
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        return dict(status="LOG_ACCESS_UNAVAILABLE")
 
 
 def inspect_containers(names):
@@ -90,13 +147,15 @@ def _mount_context(row, work):
                 root_read_only=row["root_read_only"],
                 exit_code=row.get("exit_code") if type(row.get("exit_code")) is int else None,
                 oom_killed=row.get("oom") if type(row.get("oom")) is bool else None,
+                started_at=_time(row.get("started_at")), finished_at=_time(row.get("finished_at")),
+                state_error_categories=_categories(row.get("state_error")),
                 mounts=mounts,
                 exact_wallet_mounts=sum(m["source_relation"] == "EXACT_WALLET_PATH" for m in mounts),
                 wallet_mounts_configured_read_only=sum(m["source_relation"] == "EXACT_WALLET_PATH"
                     and m["writable_configured"] is False for m in mounts))
 
 
-def review(snapshot, base, *, inspect=inspect_containers):
+def review(snapshot, base, *, inspect=inspect_containers, log_reader=None):
     from app.strategy_lab.crypto_monitor import container_identity
     base = Path(base).resolve(strict=True)
     wallets = _wallets(snapshot)
@@ -148,9 +207,15 @@ def review(snapshot, base, *, inspect=inspect_containers):
             result["status"] = "CONTAINER_INSPECTION_UNAVAILABLE"
         else:
             result.update(_mount_context(row, work))
+            # Optional diagnostics are restricted to a unique, verified PAPER
+            # wallet with a stopped container. No log read is a cause verdict.
+            if (log_reader is not None and result.get("status") == "STATIC_CONTAINER_CONFIGURATION_RECORDED"
+                    and result.get("running") is False and result.get("state") in {"created", "exited", "dead"}):
+                result["log_evidence"] = log_reader(name)
     return dict(scope="READ_ONLY_LOCAL_CRYPTO_PERMISSION_CONTEXT_V1", wallets=rows,
                 worker_changes_authorized=False, execution_authorized=False,
-                note="Docker inspect only. Mount RW and configured user are static metadata, not "
+                note="Docker inspect and optional bounded historical log classification. "
+                     "Mount RW and configured user are static metadata, not "
                      "effective container write access, permission repair, or proof of an old failure. "
                      "No container is created, started, stopped or entered; source paths and raw errors omitted.")
 
@@ -159,9 +224,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--current", required=True, type=Path)
     parser.add_argument("--base", required=True, type=Path)
+    parser.add_argument("--include-log-evidence", action="store_true",
+                        help="Classify a historical log tail for verified stopped PAPER containers.")
     args = parser.parse_args()
     try:
-        print(json.dumps(review(_load(args.current), args.base), indent=2))
+        print(json.dumps(review(_load(args.current), args.base,
+                                log_reader=read_log_evidence if args.include_log_evidence else None), indent=2))
         return 0
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
         print("CRYPTO_PERMISSION_CONTEXT_UNVERIFIED")

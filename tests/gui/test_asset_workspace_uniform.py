@@ -165,6 +165,19 @@ def test_crypto_stale_worker_telemetry_never_creates_current_decisions():
     assert {r.action for r in stopped.decisions.rows}=={'POSITION OPEN','POSITION CLOSED','SELL ORDER'}
     assert not crypto_view({**a,'read_error':'ValueError'},data['checked_at']).decisions.rows
 
+def test_crypto_stopped_and_paused_checkpoint_is_labeled_historical():
+    data=report();a=data['engines'][0]
+    a.update(pause_new_entries=False,workspace_telemetry={'updated_at':data['checked_at'],
+        'markets':{'BTC/USD':{'ready':True,'source':{'state':'SOURCE_BUY_SIGNAL','buy':1}}}})
+    for running,state in [(False,'exited'),(True,'paused'),(None,None)]:
+        view=crypto_view({**a,'container_running':running,'container_state':state},data['checked_at'])
+        assert view.state!='RUNNING'
+        assert 'active entry and exit management not confirmed' in view.notice
+        assert 'Entries not paused' not in view.notice
+        assert 'Last recorded checkpoint (not current signals)' in view.scanner.empty_detail
+        assert not view.scanner.rows
+        assert view.positions.rows and view.orders.rows
+
 
 def test_crypto_recent_orders_show_native_history_without_inventing_fills(application):
     data=report();a=data['engines'][0]
