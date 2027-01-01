@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -39,6 +39,8 @@ from app.paper_trading.order_book import (
     OrderNotFoundError,
     PaperOrderBook,
 )
+from app.paper_trading.entry_exposure import PaperEntryExposureLimits
+from app.paper_trading.entry_depth import EntryDepthBook, reserved_entry_quantity
 from app.paper_trading.execution_engine import (
     ExecutionReport,
     PaperExecutionEngine,
@@ -68,7 +70,10 @@ from app.paper_trading.orders import (
     expire_order as transition_expire_order,
 )
 from app.paper_gateway.durable_store import DurablePaperExecutionStore
-from app.paper_gateway.order_validity import temporal_terminal_reason
+from app.paper_gateway.pr163_operational_dispatch_barrier import (
+    UnissuedOperationalMutationBarrier,
+)
+from app.paper_gateway.order_validity import temporal_terminal_reason, regular_close_entry_window
 from app.performance_diagnostics import performance_diagnostics
 
 
@@ -103,10 +108,19 @@ class PaperOrderGateway:
         clock: Clock = utc_now,
         source: str = "desktop-paper-execution",
         durable_store: DurablePaperExecutionStore | None = None,
+        order_mutations_enabled: bool = True,
+        operational_recovery: bool = False,
+        operational_dispatch_barrier: UnissuedOperationalMutationBarrier | None = None,
+        entry_exposure_limits: PaperEntryExposureLimits | None = None,
         maximum_processing_age_seconds: Decimal = (
             DEFAULT_MAXIMUM_PROCESSING_AGE_SECONDS
         ),
     ) -> None:
+        # Operational recovery is never permitted through a direct gateway
+        # constructor, even if it bypasses desktop/command composition.
+        # The legacy standalone simulator remains a separate test pathway.
+        if operational_recovery is not False:
+            raise RuntimeError("PR163_OPERATIONAL_GATEWAY_MUTATION_LEASE_NOT_AUTHORIZED")
         if not isinstance(order_book, PaperOrderBook):
             raise TypeError("order_book must be PaperOrderBook")
         if execution_engine is not None and (
@@ -138,6 +152,12 @@ class PaperOrderGateway:
         if maximum_processing_age_seconds < 0:
             raise ValueError("maximum processing age cannot be negative")
 
+        if entry_exposure_limits is not None and not isinstance(entry_exposure_limits, PaperEntryExposureLimits):
+            raise TypeError("entry_exposure_limits must be PaperEntryExposureLimits or None")
+        self._entry_exposure_limits = entry_exposure_limits
+        fraction = (entry_exposure_limits.displayed_depth_participation_fraction
+                    if entry_exposure_limits is not None else None)
+        self._entry_depth = EntryDepthBook(fraction) if fraction is not None else None
         self._order_book = order_book
         self._execution_engine = (
             execution_engine
@@ -151,6 +171,27 @@ class PaperOrderGateway:
         self._position_quantity_source = position_quantity_source
         self._clock = clock
         self._source = source.strip()
+        if not isinstance(order_mutations_enabled, bool):
+            raise TypeError("order_mutations_enabled must be bool")
+        # Defence in depth: direct gateway construction must never bypass
+        # the command-composition inspection firewall.
+        if (order_mutations_enabled and durable_store is not None
+            and getattr(durable_store, "read_only", False) is True):
+            raise RuntimeError("READ_ONLY_PAPER_STORE_CANNOT_MUTATE_GATEWAY")
+        if (operational_dispatch_barrier is not None
+            and type(operational_dispatch_barrier) is not UnissuedOperationalMutationBarrier):
+            raise TypeError("PR163_ONLY_UNISSUED_OPERATIONAL_BARRIER_SUPPORTED")
+        # Reject a denied durable startup BEFORE loading history, firing
+        # event callbacks, or reconciling restored orders. An unissued
+        # barrier can never grant startup mutation authority.
+        if (operational_dispatch_barrier is not None
+            and durable_store is not None and order_mutations_enabled):
+            raise RuntimeError("PR163_DURABLE_STARTUP_DISPATCH_LEASE_NOT_ISSUED")
+        # This is a denial-only integration seam until a trusted, durable
+        # lease authority exists. No diagnostic/simulation is wired here.
+        self._operational_dispatch_barrier = operational_dispatch_barrier
+        self._order_mutations_enabled = order_mutations_enabled
+        self._dispatch_revoked = False
         self._durable_store = durable_store
         self._maximum_processing_age_seconds = Decimal(
             maximum_processing_age_seconds
@@ -170,12 +211,35 @@ class PaperOrderGateway:
             # Event identifiers are global to the durable table even though
             # trading-state replay remains isolated to the active campaign.
             self._sequence = self._durable_store.event_sequence_watermark
-            if self._event_sink is not None:
+            # Inspection-only recovery must never invoke subscriber callbacks
+            # while replaying persisted evidence. A callback could issue
+            # commands or mutate unrelated state despite a read-only store.
+            if (self._event_sink is not None
+                and self._order_mutations_enabled
+                and self._operational_dispatch_barrier is None):
                 for event in restored_events:
                     self._event_sink(event)
             # Startup validity reconciliation is part of gateway construction,
             # before the command graph can expose matching or autonomous entry.
-            self.reconcile_temporal_validity()
+            if self._order_mutations_enabled:
+                self.reconcile_temporal_validity()
+
+    @property
+    def order_mutations_enabled(self) -> bool:
+        """Expose effective command availability, including terminal shutdown."""
+        with self._lock:
+            return self._order_mutations_enabled and not self._dispatch_revoked
+
+    def revoke_dispatch(self) -> None:
+        """Irreversibly close this gateway instance to new local mutations.
+
+        Serialize revocation with the full mutation body. A mutation already
+        holding the local gateway lock may finish; after revocation returns,
+        no new placement, cancellation, matching or recovery body may enter.
+        This is not an operational lease issuer or a cross-process grant.
+        """
+        with self._lock:
+            self._dispatch_revoked = True
 
     @property
     def order_book(self) -> PaperOrderBook:
@@ -190,6 +254,8 @@ class PaperOrderGateway:
         database transaction while entering this scope.
         """
         with self._lock:
+            if self._dispatch_revoked:
+                raise RuntimeError("PAPER_GATEWAY_DISPATCH_REVOKED")
             self._require_durability()
             if self._durable_store is None or self._durable_store.account_id != account_id:
                 raise ValueError("Controller requires the matching durable PAPER account")
@@ -200,6 +266,10 @@ class PaperOrderGateway:
     @property
     def paper_campaign_id(self) -> str | None:
         return None if self._durable_store is None else self._durable_store.active_campaign_id
+
+    @property
+    def entry_exposure_limits(self) -> PaperEntryExposureLimits | None:
+        return self._entry_exposure_limits
 
     @property
     def execution_engine(self) -> PaperExecutionEngine:
@@ -214,6 +284,62 @@ class PaperOrderGateway:
     def durability_failed(self) -> bool:
         with self._lock:
             return self._durability_error is not None
+
+    def entry_quantity_cap(self, symbol: str) -> int | None:
+        """Read-only sizing preview; final BUY admission repeats under mutation lock."""
+        with self._lock:
+            if self._entry_depth is None:
+                return None
+            budget = self._entry_depth.budget(symbol, self._now())
+            if budget.reason is not None:
+                return 0
+            reserved = reserved_entry_quantity(self._order_book.history(), symbol)
+            if reserved is None:
+                return 0
+            return max(0, int(Decimal(budget.shares) - reserved))
+
+    def _check_entry_depth(self, candidate, history, at):
+        if self._entry_depth is None:
+            return None, {}
+        budget = self._entry_depth.budget(candidate.symbol, at)
+        if budget.reason is not None:
+            return budget.reason, {}
+        reserved = reserved_entry_quantity(history, candidate.symbol)
+        if reserved is None:
+            return "PAPER_ENTRY_DEPTH_RESERVATION_UNVERIFIED", {}
+        if reserved + candidate.quantity > Decimal(budget.shares):
+            return "PAPER_ENTRY_DEPTH_QUANTITY_LIMIT", {}
+        return None, {**budget.metadata(), "controlled_depth_reserved_quantity": str(reserved),
+                      "controlled_depth_participation_fraction": str(self._entry_depth.fraction)}
+
+    def precheck_entry_exposure(self, request: OrderPlacementRequest) -> str | None:
+        """Avoid spending trial attempts on already-reserved exposure.
+
+        This read-only preview grants no placement authority; the full check
+        is repeated after final dispatch enters the mutation lock.
+        """
+        with self._lock:
+            if self._entry_exposure_limits is None or request.order.side.value != "BUY":
+                return None
+            if self._entry_exposure_limits.regular_close_entry_buffer_seconds:
+                reason, _ = regular_close_entry_window(
+                    self._now(), self._entry_exposure_limits.regular_close_entry_buffer_seconds)
+                if reason is not None:
+                    return reason
+            order = request.order
+            try:
+                candidate = PaperOrderRequest(
+                    symbol=order.symbol, asset_class=AssetClass.STOCK,
+                    side=PaperOrderSide.BUY, order_type=PaperOrderType(order.order_type.value),
+                    quantity=order.quantity, limit_price=order.limit_price,
+                    stop_price=order.stop_price, time_in_force=PaperTimeInForce(order.time_in_force.value),
+                    structural_stop_price=_structural_stop_from_placement(order),
+                )
+            except (TypeError, ValueError, ArithmeticError):
+                return "PAPER_ENTRY_EXPOSURE_UNVERIFIED"
+            history = self._order_book.history()
+            reason = self._entry_exposure_limits.rejection_reason(candidate, history)
+            return reason or self._check_entry_depth(candidate, history, self._now())[0]
 
     def place_order(
         self,
@@ -311,6 +437,14 @@ class PaperOrderGateway:
                 order, created_at,
             )
             paper_metadata = dict(getattr(order, "metadata", {}))
+            close_guard_reason = None
+            if self._entry_exposure_limits is not None and order.side.value == "BUY":
+                close_guard_reason, close_deadline = regular_close_entry_window(
+                    created_at, self._entry_exposure_limits.regular_close_entry_buffer_seconds)
+                if close_guard_reason is None and close_deadline is not None:
+                    entry_valid_until = (min(entry_valid_until, close_deadline)
+                                         if entry_valid_until is not None else close_deadline)
+                    paper_metadata["controlled_regular_close_deadline"] = close_deadline.isoformat()
             if entry_valid_until is not None and order.side.value == "BUY":
                 paper_metadata.setdefault(
                     "chase_deadline", entry_valid_until.isoformat(),
@@ -336,6 +470,29 @@ class PaperOrderGateway:
                 entry_valid_until=entry_valid_until,
                 metadata=paper_metadata,
             )
+
+            if self._entry_exposure_limits is not None and paper_request.side is PaperOrderSide.BUY:
+                history = self._order_book.history()
+                reason = close_guard_reason or self._entry_exposure_limits.rejection_reason(
+                    paper_request, history,
+                )
+                if reason is None:
+                    reason, depth_metadata = self._check_entry_depth(paper_request, history, created_at)
+                    if depth_metadata:
+                        paper_request = replace(paper_request, metadata={**paper_metadata, **depth_metadata})
+                if reason is not None:
+                    self._append_journal(JournalEventType.REJECTION, order.request_id,
+                                         created_at, reason)
+                    self._publish_rejection(request, reason)
+                    return BrokerOrderAcknowledgement(
+                        client_order_id=order.client_order_id,
+                        broker_order_id="",
+                        accepted=False,
+                        status=NormalizedOrderStatus.REJECTED,
+                        message=reason,
+                        metadata={"source": "paper_order_gateway", "account_id": order.account_id,
+                                  "entry_exposure_reason": reason},
+                    )
 
             paper_order = create_order(
                 paper_request,
@@ -769,6 +926,18 @@ class PaperOrderGateway:
             )
 
         evaluated_at = self._clock()
+        # Retain one causal top-of-book snapshot per symbol for new BUY sizing.
+        # Do not apply this filter to matching or SELL protection.
+        if self._entry_depth is not None:
+            with self._lock:
+                payload = event.payload
+                try:
+                    self._entry_depth.observe(event.symbol, event.source, event.timestamp,
+                        event.received_timestamp, payload.bid, payload.ask,
+                        payload.bid_size, payload.ask_size, now=evaluated_at)
+                except (ValueError, TypeError, ArithmeticError, AttributeError):
+                    # The diagnostic admission input cannot interrupt protection.
+                    self._entry_depth.invalidate(event.symbol)
         if event.received_timestamp is not None:
             processing_age = Decimal(str(max(
                 0,
@@ -799,14 +968,22 @@ class PaperOrderGateway:
             available_volume=available_volume,
             timestamp=event.timestamp,
             last_trade_price=None,
+            bid_volume=payload.bid_size,
+            ask_volume=payload.ask_size,
         )
 
         with self._mutation():
             if self._durability_error is not None:
                 return ()
             try:
+                # Entry validity must be checked under the mutation lock; a
+                # queued quote may have waited across the close transition.
+                guarded = (self._entry_exposure_limits is not None
+                           and self._entry_exposure_limits.regular_close_entry_buffer_seconds)
                 temporal_events = self._expire_temporally_invalid_orders(
-                    evaluated_at,
+                    max(evaluated_at, self._now()) if guarded else evaluated_at,
+                    market_timestamp=quote.timestamp if guarded else None,
+                    market_symbol=quote.symbol if guarded else None,
                 )
                 invalidation_events = self._invalidate_entry_orders(quote)
                 bracket_events = self._activate_correlated_stops(quote)
@@ -1192,7 +1369,14 @@ class PaperOrderGateway:
         self,
         quote: MarketQuote,
     ) -> tuple[PaperRuntimeEvent, ...]:
-        """Cancel risk-invalid LONG entries before matching the fresh quote."""
+        """Cancel LONG entry remainders whose protection is already triggered.
+
+        The ask determines whether a long entry can fill, but its protective
+        sell STOP is triggered by the bid. Revalidate against the same bid
+        boundary before matching, even when the ask is still above support.
+        This also prevents a widened spread from creating fresh exposure at
+        a stop that the next quote would immediately trigger.
+        """
 
         events: list[PaperRuntimeEvent] = []
         for order in self._order_book.open_orders_for_symbol(quote.symbol):
@@ -1200,7 +1384,7 @@ class PaperOrderGateway:
             if (
                 order.side is not PaperOrderSide.BUY
                 or stop is None
-                or quote.ask_price > stop
+                or quote.bid_price > stop
                 or quote.timestamp < order.updated_at
             ):
                 continue
@@ -1213,8 +1397,9 @@ class PaperOrderGateway:
                 cancelled,
                 event_type="ORDER_CANCELLED",
                 message=(
-                    "Working entry invalidated before fill: executable ask "
-                    f"{quote.ask_price} is at or below structural stop {stop}."
+                    "Working entry invalidated before fill: protective bid "
+                    f"{quote.bid_price} is at or below structural stop {stop} "
+                    f"(executable ask {quote.ask_price})."
                 ),
             )
             # The durable cancellation owns the transition.  A failed write
@@ -1250,6 +1435,9 @@ class PaperOrderGateway:
     def _expire_temporally_invalid_orders(
         self,
         evaluated_at: datetime,
+        *,
+        market_timestamp: datetime | None = None,
+        market_symbol: str | None = None,
     ) -> tuple[PaperRuntimeEvent, ...]:
         events: list[PaperRuntimeEvent] = []
         for order in self._order_book.open_orders():
@@ -1257,6 +1445,10 @@ class PaperOrderGateway:
                 order,
                 evaluated_at=evaluated_at,
                 long_position_quantity=self._long_position_quantity(order.symbol),
+                regular_close_entry_buffer_seconds=(
+                    self._entry_exposure_limits.regular_close_entry_buffer_seconds
+                    if self._entry_exposure_limits is not None else 0),
+                market_timestamp=market_timestamp if order.symbol == market_symbol else None,
             )
             if reason is None:
                 continue
@@ -1586,16 +1778,38 @@ class PaperOrderGateway:
 
     @contextmanager
     def _mutation(self):
-        """Commit state under the lock; invoke external observers after release."""
+        """Commit only when this gateway explicitly permits order mutations.
+
+        Inspection-only gateways load orders but categorically reject all
+        mutation transactions, including automatic startup expiration, order
+        dispatch, stop amendment, and market-event matching.
+        """
+        if not self._order_mutations_enabled:
+            raise RuntimeError("PAPER_GATEWAY_ORDER_MUTATIONS_DISABLED")
+        mutation_entered = False
         try:
             with self._lock:
-                self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
-                try:
-                    yield
-                finally:
-                    self._mutation_context.depth -= 1
+                if self._dispatch_revoked:
+                    raise RuntimeError("PAPER_GATEWAY_DISPATCH_REVOKED")
+                barrier_scope = (
+                    self._operational_dispatch_barrier.hold()
+                    if self._operational_dispatch_barrier is not None
+                    else nullcontext()
+                )
+                # A real lease authority must eventually hold one atomic
+                # revocation/dispatch scope for the FULL mutation, not just
+                # inspect a generation before entering this critical section.
+                with barrier_scope:
+                    mutation_entered = True
+                    self._mutation_context.depth = getattr(self._mutation_context, "depth", 0) + 1
+                    try:
+                        yield
+                    finally:
+                        self._mutation_context.depth -= 1
         finally:
-            if not getattr(self._mutation_context, "depth", 0):
+            # No event callback may run because a denied barrier was evaluated.
+            # Successful mutation bodies retain their historical FIFO drain.
+            if mutation_entered and not getattr(self._mutation_context, "depth", 0):
                 self._drain_events()
 
     def _drain_events(self) -> None:

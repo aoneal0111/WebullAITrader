@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from threading import RLock
 from typing import Callable
@@ -14,6 +14,7 @@ from app.paper_trading.matching_engine import (
 from app.paper_trading.order_book import PaperOrderBook
 from app.paper_trading.order_models import (
     OrderStatus,
+    OrderSide,
     PaperOrder,
 )
 from app.paper_trading.orders import apply_fill
@@ -105,11 +106,15 @@ class PaperExecutionEngine:
 
         with self._lock:
             reports: list[ExecutionReport] = []
+            # One observed quote cannot supply its entire displayed quantity
+            # separately to every competing order. Preserve independent
+            # bid/ask budgets when supplied; a legacy quote has one shared pool.
+            remaining_quote = quote
 
             for order in self._order_book.open_orders_for_symbol(
                 quote.symbol
             ):
-                result = match_order(order, quote)
+                result = match_order(order, remaining_quote)
 
                 if not result.matched:
                     reports.append(
@@ -160,6 +165,22 @@ class PaperExecutionEngine:
                 if before_update is not None:
                     before_update(report)
                 self._order_book.update(updated)
+                if remaining_quote.bid_volume is None:
+                    remaining_quote = replace(
+                        remaining_quote,
+                        available_volume=remaining_quote.available_volume - result.filled_quantity,
+                    )
+                elif order.request.side is OrderSide.SELL:
+                    remaining_quote = replace(
+                        remaining_quote,
+                        bid_volume=remaining_quote.bid_volume - result.filled_quantity,
+                    )
+                else:
+                    assert remaining_quote.ask_volume is not None
+                    remaining_quote = replace(
+                        remaining_quote,
+                        ask_volume=remaining_quote.ask_volume - result.filled_quantity,
+                    )
                 reports.append(report)
 
             return tuple(reports)

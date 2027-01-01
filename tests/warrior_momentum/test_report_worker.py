@@ -139,3 +139,89 @@ def test_worker_timeout_is_bounded_and_thread_finishes_after_work_releases(
     release.set()
     assert worker.close(timeout_seconds=2.0)
     assert not worker.thread.is_alive()
+
+
+def test_worker_bounded_final_drain_completes_without_false_timeout(
+    tmp_path: Path,
+) -> None:
+    from threading import Timer
+    store = ForwardCaptureStore(tmp_path / "drain.sqlite3")
+    entered = Event()
+    release = Event()
+    failures = []
+
+    def slow_report(store, trading_date, *, configuration_fingerprint=None):
+        entered.set()
+        assert release.wait(1.0)
+        return build_daily_report(store, trading_date)
+
+    worker = WarriorReportWorker(
+        store, report_sink=lambda report: None,
+        failure_sink=failures.append, builder=slow_report,
+    )
+    worker.request_refresh(date(2026, 8, 31), configuration_fingerprint=None)
+    assert entered.wait(1.0)
+    timer = Timer(0.06, release.set)
+    timer.start()
+    try:
+        assert worker.close(timeout_seconds=0.01, final_drain_seconds=0.5)
+    finally:
+        release.set()
+        timer.join(1.0)
+    assert failures == []
+    assert worker.metrics().stopped
+    assert worker.metrics().failures == 0
+    assert not worker.thread.is_alive()
+
+
+def test_worker_final_drain_remains_bounded_and_reports_pending(
+    tmp_path: Path,
+) -> None:
+    store = ForwardCaptureStore(tmp_path / "still-busy.sqlite3")
+    entered = Event()
+    release = Event()
+    failures = []
+
+    def blocked_report(store, trading_date, *, configuration_fingerprint=None):
+        entered.set()
+        release.wait(2.0)
+        return build_daily_report(store, trading_date)
+
+    worker = WarriorReportWorker(
+        store, report_sink=lambda report: None,
+        failure_sink=failures.append, builder=blocked_report,
+    )
+    worker.request_refresh(date(2026, 8, 31), configuration_fingerprint=None)
+    assert entered.wait(1.0)
+    try:
+        assert not worker.close(timeout_seconds=0.005, final_drain_seconds=0.005)
+        assert worker.thread.is_alive()
+        assert worker.metrics().stopped is False
+        assert len(failures) == 1
+        assert isinstance(failures[0], TimeoutError)
+    finally:
+        release.set()
+        assert worker.close(timeout_seconds=2.0)
+
+
+def test_worker_default_shutdown_window_unchanged(tmp_path: Path) -> None:
+    store = ForwardCaptureStore(tmp_path / "default-timeout.sqlite3")
+    entered = Event()
+    release = Event()
+
+    def blocked_report(store, trading_date, *, configuration_fingerprint=None):
+        entered.set()
+        release.wait(2.0)
+        return build_daily_report(store, trading_date)
+
+    worker = WarriorReportWorker(
+        store, report_sink=lambda report: None,
+        failure_sink=lambda error: None, builder=blocked_report,
+    )
+    worker.request_refresh(date(2026, 8, 31), configuration_fingerprint=None)
+    assert entered.wait(1.0)
+    try:
+        assert not worker.close(timeout_seconds=0.001)
+    finally:
+        release.set()
+        assert worker.close(timeout_seconds=2.0)

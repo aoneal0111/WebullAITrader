@@ -97,7 +97,12 @@ class WebullHttpClient:
         request_guard=None,
         request_identity=None,
         endpoint: str = "",
+        pr163_read_only_recovery: bool = False,
     ) -> None:
+        # Explicit recovery diagnostics may query broker evidence, but must
+        # never reach any official SDK order mutation entrypoint.
+        if type(pr163_read_only_recovery) is not bool:
+            raise ValidationError("PR163 recovery transport mode must be boolean")
         if trade_client is None:
             raise ValidationError("official Webull trade client is required")
         if not hasattr(limiter, "acquire"):
@@ -110,6 +115,7 @@ class WebullHttpClient:
         self._request_guard = request_guard
         self._request_identity = request_identity
         self._endpoint = endpoint.rstrip("/")
+        self._pr163_read_only_recovery = pr163_read_only_recovery
 
     def get(self, path: str, *, query=None):
         query = dict(query or {})
@@ -147,6 +153,10 @@ class WebullHttpClient:
         return self._execute("GET", path, operations.get(path))
 
     def post(self, path: str, *, payload=None):
+        # Deny BEFORE payload evaluation, auditing, limiter or SDK calls:
+        # untrusted values must not accidentally trigger a mutation.
+        if self._pr163_read_only_recovery:
+            raise RuntimeError("PR163_BROKER_ORDER_MUTATIONS_NOT_AUTHORIZED")
         body = _payload(payload)
         operations = {
             "/openapi/trade/order/place": (

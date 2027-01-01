@@ -13,6 +13,8 @@ from time import monotonic
 
 MAX_JSON = 2 * 1024**2
 MAX_ENGINES = 32
+MAX_CLOSED_HISTORY = 200
+MAX_RECENT_ORDERS = 200
 PATTERNS = ('bollinger-paper-*/pilot/paper', 'nfi-crypto-paper-*/paper',
             'crypto-weekend-*/paper-fleet/e0', 'crypto-weekend-*/paper-fleet/nasos',
             'crypto-weekend-*/paper-fleet/bb', 'crypto-weekend-*/paper-fleet/crsi',
@@ -44,7 +46,7 @@ def finite(value):
 
 def read_ledger(path):
     """One consistent read transaction, including WAL; never create a database."""
-    if not path.is_file():return dict(ledger_present=False,holdings=[],closed=[],orders=[])
+    if not path.is_file():return dict(ledger_present=False,holdings=[],closed=[],orders=[],recent_orders=[])
     if path.stat().st_size>512*1024**2:raise ValueError('MONITOR_LEDGER_BOUND')
     began=monotonic()
     db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.25)
@@ -62,20 +64,57 @@ def read_ledger(path):
             open_positions=db.execute('SELECT COUNT(*) FROM trades WHERE is_open=1').fetchone()[0],
             open_lifecycle_realized_usd=finite(db.execute('SELECT COALESCE(SUM(realized_profit),0) FROM trades WHERE is_open=1').fetchone()[0]) if 'realized_profit' in columns else None,
             unrealized_usd=None,open_positions_counted_as_wins=False)
+        gross_win,gross_loss=db.execute(
+            'SELECT COALESCE(SUM(CASE WHEN close_profit_abs>0 THEN close_profit_abs ELSE 0 END),0),'
+            'COALESCE(SUM(CASE WHEN close_profit_abs<0 THEN -close_profit_abs ELSE 0 END),0)'
+            ' FROM trades WHERE is_open=0').fetchone()
+        result.update(closed_gross_win_usd=finite(gross_win),closed_gross_loss_usd=finite(gross_loss),
+            closed_profit_factor=finite(gross_win/gross_loss) if gross_loss>0 else None,
+            average_closed_win_usd=finite(gross_win/wins) if wins else None,
+            average_closed_loss_usd=finite(-gross_loss/losses) if losses else None,
+            closed_expectancy_usd=finite(net/count) if count else None)
+        if 'exit_reason' in columns:
+            result['closed_exit_reasons']=[dict(reason=str(reason or 'UNREPORTED')[:80],count=n,net_usd=finite(pnl))
+                for reason,n,pnl in db.execute(
+                    'SELECT exit_reason,COUNT(*),COALESCE(SUM(close_profit_abs),0)'
+                    ' FROM trades WHERE is_open=0 GROUP BY exit_reason ORDER BY COUNT(*) DESC LIMIT 30')]
         fields=[n for n in ('id','pair','amount','open_rate','close_rate','open_date','close_date',
                            'close_profit_abs','exit_reason','realized_profit','stop_loss','initial_stop_loss',
                            'stake_amount','enter_tag') if n in columns]
         sql=','.join('"'+n+'"' for n in fields)
         result['holdings']=[dict(r) for r in db.execute(f'SELECT {sql} FROM trades WHERE is_open=1 ORDER BY id DESC LIMIT 50')]
-        result['closed']=[dict(r) for r in db.execute(f'SELECT {sql} FROM trades WHERE is_open=0 ORDER BY id DESC LIMIT 20')]
+        result['native_trade_rows']=db.execute('SELECT COUNT(*) FROM trades').fetchone()[0]
+        # Trade IDs track creation, not closure. An older position may close
+        # after a newer one. Preserve a bounded recent history by close time.
+        closed_order = 'close_date DESC, id DESC' if 'close_date' in columns else 'id DESC'
+        result['closed']=[dict(r) for r in db.execute(
+            f'SELECT {sql} FROM trades WHERE is_open=0 ORDER BY {closed_order} LIMIT ?',
+            (MAX_CLOSED_HISTORY,))]
         order_columns={r[1] for r in db.execute('PRAGMA table_info(orders)')}
         fields=[n for n in ('order_id','ft_trade_id','ft_order_side','symbol','order_type','status',
-                           'price','amount','filled','remaining','order_date') if n in order_columns]
-        result['working_orders']=None;result['orders']=[]
+                           'price','average','amount','filled','remaining','order_date',
+                           'order_filled_date','order_update_date') if n in order_columns]
+        result['working_orders']=None;result['terminal_orders']=None;result['native_order_rows']=None
+        result['orders']=[];result['recent_orders']=[]
+        result['recent_orders_complete']=None
         if fields and 'ft_is_open' in order_columns:
             result['working_orders']=db.execute('SELECT COUNT(*) FROM orders WHERE ft_is_open=1').fetchone()[0]
+            result['terminal_orders']=db.execute('SELECT COUNT(*) FROM orders WHERE ft_is_open=0').fetchone()[0]
+            result['native_order_rows']=db.execute('SELECT COUNT(*) FROM orders').fetchone()[0]
             sql=','.join('"'+n+'"' for n in fields)
             result['orders']=[dict(r) for r in db.execute(f'SELECT {sql} FROM orders WHERE ft_is_open=1 LIMIT 50')]
+            dates=[n for n in ('order_update_date','order_filled_date','order_date') if n in order_columns]
+            date_order=('COALESCE('+','.join(dates)+') DESC' if len(dates)>1 else
+                        dates[0]+' DESC' if dates else None)
+            tie_order='id DESC' if 'id' in order_columns else 'order_id DESC' if 'order_id' in order_columns else None
+            order_by=', '.join(x for x in (date_order,tie_order) if x)
+            order_by=' ORDER BY '+order_by if order_by else ''
+            # Nonworking records come exclusively from the native order table.
+            # Never infer a historical order from a closed trade or a signal.
+            result['recent_orders']=[dict(r) for r in db.execute(
+                f'SELECT {sql} FROM orders WHERE ft_is_open=0{order_by} LIMIT ?',
+                (MAX_RECENT_ORDERS,))]
+            result['recent_orders_complete']=result['terminal_orders']==len(result['recent_orders'])
         return result
     finally:db.close()
 
@@ -126,7 +165,7 @@ class CryptoMonitorReader:
     def _read_engine(self,work,now):
         row=dict(id=str(work),work=str(work),strategy=work.parent.name,label=work.parent.name,
             health='UNAVAILABLE',container=None,container_running=None,process_liveness_verified=False,
-            ledger_present=False,holdings=[],closed=[],orders=[],live_trading_enabled=None)
+            ledger_present=False,holdings=[],closed=[],orders=[],recent_orders=[],live_trading_enabled=None)
         try:
             config=read_json(work/('resolved-config.json' if (work/'resolved-config.json').is_file() else 'config.json'))
             profile=read_json(work/'profile.json') or read_json(work/'paper-manifest.json')
@@ -179,13 +218,32 @@ class CryptoMonitorReader:
         now=self.clock();rows=[self._read_engine(work,now) for work in self.discover()]
         states=self.container_reader([row['container'] for row in rows if row['container']])
         for row in rows:
+            # The status file is a persisted observation, not a process probe.
+            # Preserve its contents for diagnostics while exposing a separate
+            # current-observation status to read-only consumers.
+            row['checkpoint_health']=row['health']
             actual=states.get(row['container'])
             if actual:
                 row.update(container_running=actual['running'],container_state=actual['state'],process_liveness_verified=True)
                 if not actual['running']:row.update(health='CONTAINER_STOPPED',fresh_ready_pairs=None)
+            observed=(not row.get('read_error') and row.get('container_running') is True
+                and row.get('container_state')=='running' and row.get('health')=='RECENT_CHECKPOINT'
+                and row.get('state')=='RUNNING')
+            row['worker_observation_state']=('RECENT_RUNNING_CHECKPOINT' if observed else
+                'CONTAINER_STOPPED' if row.get('container_running') is False else 'UNVERIFIED')
+            row['checkpoint_values_are_current_observations']=observed
+            # Don't expose recent-looking market snapshots as current when a
+            # worker is stopped, paused, unhealthy or could not be inspected.
+            if not observed:
+                row['fresh_ready_pairs']=None
+                if row.get('workspace_telemetry'):
+                    row['workspace_telemetry']=None
+                    row['workspace_telemetry_state']='WORKER_NOT_VERIFIED_RUNNING'
         return dict(scope='READ_ONLY_CRYPTO_MONITOR_V1',checked_at=now.isoformat(),engines=rows,
             independent_wallets=True,orders_sent=0,provider_requests=0,
-            note='Separate simulated wallets. Closed P/L excludes open-position unrealized P/L. A recent checkpoint alone does not verify a process.')
+            note='Separate simulated wallets. Closed P/L excludes open-position unrealized P/L. '
+                 'State, writer_alive, source_states and entry_reviews describe the recorded checkpoint; '
+                 'a recent checkpoint alone does not verify a process or active exit management.')
 
 
 def prepare_launchers(repo,output,base=None):

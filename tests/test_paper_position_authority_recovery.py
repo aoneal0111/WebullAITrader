@@ -171,7 +171,7 @@ def test_projection_sink_failure_is_degraded_and_does_not_stop_other_sinks(caplo
     assert "runtime projection sink failed" in caplog.text
 
 
-def test_restored_authoritative_position_gets_one_correlated_stop() -> None:
+def test_restored_authoritative_position_gets_one_correlated_stop(tmp_path) -> None:
     order_book = PaperOrderBook()
     order_book.restore(_authoritative_filled_order())
     composition = create_paper_trading_command_composition(order_book=order_book)
@@ -183,13 +183,33 @@ def test_restored_authoritative_position_gets_one_correlated_stop() -> None:
     )
 
     assert bridge.reconcile().value == "READY"
-    assert bridge.reconcile_protection() == ("DBGI",)
-    stops = [
-        order for order in order_book.open_orders_for_symbol("DBGI")
-        if order.request.side is OrderSide.SELL
-    ]
-    assert len(stops) == 1
-    assert stops[0].request.order_type is OrderType.STOP
-    assert stops[0].request.stop_price == Decimal("7.24")
-    assert stops[0].remaining_quantity == Decimal("575")
-    composition.close()
+    # Recovery without durable intent tracking must refuse dispatch, not
+    # create an untraceable STOP whose acknowledgment could be lost.
+    assert bridge.reconcile_protection() == ()
+    assert not order_book.open_orders_for_symbol("DBGI")
+
+    from app.paper_gateway.durable_store import DurablePaperExecutionStore
+
+    durable_store = DurablePaperExecutionStore(
+        tmp_path / "isolated-recovery-intents.sqlite3",
+        account_id="synthetic-paper-only",
+    )
+    try:
+        bridge.durable_store = durable_store
+        assert bridge.reconcile_protection() == ("DBGI",)
+        assert bridge.reconcile_protection() == ("DBGI",)
+        stops = [
+            order for order in order_book.open_orders_for_symbol("DBGI")
+            if order.request.side is OrderSide.SELL
+        ]
+        assert len(stops) == 1
+        assert stops[0].request.order_type is OrderType.STOP
+        assert stops[0].request.stop_price == Decimal("7.24")
+        assert stops[0].remaining_quantity == Decimal("575")
+        claims = durable_store.protective_stop_intents()
+        assert len(claims) == 1
+        assert claims[0]["lifecycle_id"] == "dbgi-life-1"
+        assert claims[0]["symbol"] == "DBGI"
+    finally:
+        durable_store.close()
+        composition.close()

@@ -18,6 +18,7 @@ def size_position(
     risk_rejection_reason: str | None = None,
     risk_context: dict[str, object] | None = None,
     diagnostic: Callable[[str, dict[str, object]], None] | None = None,
+    quantity_cap: int | None = None,
 ) -> PositionSize:
     return size_execution_position(
         symbol=signal.symbol, reference_price=signal.reference_price,
@@ -28,7 +29,7 @@ def size_position(
         broker_restriction=broker_restriction, config=config,
         symbol_authorized=symbol_authorized,
         risk_rejection_reason=risk_rejection_reason,
-        risk_context=risk_context, diagnostic=diagnostic,
+        risk_context=risk_context, diagnostic=diagnostic, quantity_cap=quantity_cap,
     )
 
 
@@ -42,6 +43,7 @@ def size_execution_position(
     risk_rejection_reason: str | None = None,
     risk_context: dict[str, object] | None = None,
     diagnostic: Callable[[str, dict[str, object]], None] | None = None,
+    quantity_cap: int | None = None,
 ) -> PositionSize:
     def emit(reason: str, **values: object) -> None:
         if diagnostic is None:
@@ -72,6 +74,12 @@ def size_execution_position(
     position_cap_dollars = min(config.maximum_position_dollars, equity_position_cap)
     position_cap = int((position_cap_dollars / reference_price).to_integral_value(rounding=ROUND_FLOOR))
     shares = max(0, min(raw, affordable, position_cap, config.maximum_quantity))
+    if quantity_cap is not None:
+        if type(quantity_cap) is not int or quantity_cap <= 0:
+            emit("RISK_REJECTED_ENTRY_DEPTH_UNAVAILABLE_OR_INSUFFICIENT",
+                 native_quantity=shares, displayed_depth_cap=quantity_cap)
+            return PositionSize(0, Decimal("0"), Decimal("0"), False, (ReasonCode.RISK_REJECTED,))
+        shares = min(shares, quantity_cap)
     reasons: list[ReasonCode] = []
     symbol_allowed = (
         symbol in allowed_symbols
@@ -116,4 +124,15 @@ def size_execution_position(
                         position_dollars if approved else Decimal("0"), approved, tuple(dict.fromkeys(reasons)))
 
 
-__all__ = ["size_execution_position", "size_position"]
+def resolve_entry_quantity_cap(source, symbol: str) -> int | None:
+    """An attached controlled depth source fails closed on missing/invalid evidence."""
+    if source is None:
+        return None
+    try:
+        cap = source(symbol)
+        return cap if type(cap) is int and cap >= 0 else 0
+    except Exception:
+        return 0
+
+
+__all__ = ["size_execution_position", "size_position", "resolve_entry_quantity_cap"]

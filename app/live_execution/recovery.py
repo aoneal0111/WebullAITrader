@@ -10,7 +10,10 @@ from enum import StrEnum
 from pathlib import Path
 from threading import RLock
 
-from app.broker_protocol.models import BrokerOrderRequest, BrokerOrderType, BrokerSide, TimeInForce
+from app.broker_protocol.models import (
+    BrokerOrder, BrokerOrderRequest, BrokerOrderStatus, BrokerOrderType,
+    BrokerSide, TimeInForce, TradingSession,
+)
 
 SCHEMA_VERSION = 1
 
@@ -21,6 +24,15 @@ class MutationState(StrEnum):
     DISPATCHING = "DISPATCHING"
     ACKNOWLEDGED = "ACKNOWLEDGED"
     UNRESOLVED = "UNRESOLVED"
+
+
+_ALLOWED_TRANSITIONS = {
+    MutationState.PREPARED: frozenset((MutationState.AUTHORIZED,)),
+    MutationState.AUTHORIZED: frozenset((MutationState.DISPATCHING,)),
+    MutationState.DISPATCHING: frozenset((MutationState.ACKNOWLEDGED, MutationState.UNRESOLVED)),
+    MutationState.UNRESOLVED: frozenset((MutationState.ACKNOWLEDGED,)),
+    MutationState.ACKNOWLEDGED: frozenset(),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +93,15 @@ class DurableExecutionJournal:
 
     def transition(self, mutation_id, expected, target, timestamp, broker_order_id=None):
         _aware(timestamp)
+        if (type(expected) is not MutationState or type(target) is not MutationState
+                or target not in _ALLOWED_TRANSITIONS[expected]):
+            raise ValueError("illegal durable execution mutation transition")
+        if target is MutationState.ACKNOWLEDGED:
+            if (type(broker_order_id) is not str or not broker_order_id
+                    or broker_order_id != broker_order_id.strip()):
+                raise ValueError("durable acknowledgement requires explicit broker order identity")
+        elif broker_order_id is not None:
+            raise ValueError("broker order identity is only admitted on acknowledgement")
         with self._lock:
             self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -114,14 +135,42 @@ class DurableExecutionJournal:
         return tuple(self.get(row[0]) for row in rows)
 
 
-def reconcile_startup(journal: DurableExecutionJournal, broker, registry, timestamp: datetime):
-    """Reconcile without blind replay; ambiguous dispatched mutations fail closed."""
+def reconcile_startup(
+    journal: DurableExecutionJournal, broker, registry, timestamp: datetime,
+    *, allow_recovery_dispatch: bool = False,
+):
+    """Reconcile matching orders without replay unless explicitly opted in.
+
+    A missing order in an unverified, possibly incomplete broker list is not
+    evidence that submitting, cancelling, or replacing it is safe.
+    This legacy recovery path is limited to standalone/non-capability test
+    brokers. A real execution adapter requires independent broker evidence
+    and a revocable recovery dispatch lease, neither of which is issued here.
+    """
     _aware(timestamp)
-    broker_orders = {item.client_order_id: item for item in broker.get_orders()}
+    if type(allow_recovery_dispatch) is not bool:
+        raise ValueError("recovery dispatch authorization must be explicit")
+    # A real capability-bound transport must not acknowledge a historical
+    # mutation or replay it merely because a caller supplied a boolean. The
+    # regular GET-only diagnostics are a separate non-authorizing path.
+    if (getattr(broker, "requires_durable_journal", False) is not False
+            or callable(getattr(broker, "bind_mutation_capability", None))):
+        raise RuntimeError("PR163_OPERATIONAL_RECOVERY_REQUIRES_INDEPENDENT_ACK_AND_LEASE")
+    observed_orders = tuple(broker.get_orders())
+    ids = [item.client_order_id for item in observed_orders]
+    if any(type(order_id) is not str or not order_id for order_id in ids):
+        raise ValueError("broker order identity unavailable")
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate broker order identities")
+    broker_orders = {item.client_order_id: item for item in observed_orders}
     results = []
     for record in journal.pending:
         known = broker_orders.get(record.client_order_id)
         if known is not None:
+            # A shared client ID alone is insufficient evidence that the
+            # intended order reached the correct broker order lifecycle.
+            if not _matching_broker_recovery_order(record, known):
+                raise ValueError("broker recovery order evidence mismatch")
             current = record
             if current.state is MutationState.PREPARED:
                 current = journal.transition(current.mutation_id, current.state, MutationState.AUTHORIZED, timestamp)
@@ -135,9 +184,18 @@ def reconcile_startup(journal: DurableExecutionJournal, broker, registry, timest
             record = journal.transition(record.mutation_id, MutationState.PREPARED,
                                         MutationState.AUTHORIZED, timestamp)
         if record.state is MutationState.AUTHORIZED:
+            if not allow_recovery_dispatch:
+                # No state transition here: an incomplete inventory cannot
+                # establish whether the broker already accepted the command.
+                results.append(record)
+                continue
             dispatching = journal.transition(record.mutation_id, MutationState.AUTHORIZED,
                                              MutationState.DISPATCHING, timestamp)
             response = _dispatch_recovery(broker, dispatching)
+            if not _matching_recovery_dispatch_response(dispatching, response):
+                # The command may have reached the destination. Preserve the
+                # durable DISPATCHING state; never turn ambiguity into retry.
+                raise ValueError("recovery dispatch acknowledgement mismatch")
             results.append(journal.transition(dispatching.mutation_id, MutationState.DISPATCHING,
                                               MutationState.ACKNOWLEDGED, timestamp,
                                               response.broker_order_id)); continue
@@ -146,6 +204,51 @@ def reconcile_startup(journal: DurableExecutionJournal, broker, registry, timest
                                               MutationState.UNRESOLVED, timestamp)); continue
         results.append(record)
     return tuple(results)
+
+
+
+def _matching_recovery_identity(record, response):
+    return (
+        isinstance(response, BrokerOrder)
+        and type(response.broker_order_id) is str
+        and bool(response.broker_order_id)
+        and response.broker_order_id == response.broker_order_id.strip()
+        and response.client_order_id == record.client_order_id
+        and response.status is not BrokerOrderStatus.NEW
+    )
+
+
+def _matching_request_geometry(request, response):
+    return (
+        request is not None
+        and response.symbol.upper() == request.symbol.upper()
+        and all(getattr(response, field) == getattr(request, field) for field in (
+            "side", "order_type", "quantity", "limit_price", "stop_price", "time_in_force",
+        ))
+    )
+
+
+def _matching_broker_recovery_order(record, known):
+    """Compatibility reconciliation for a non-capability standalone broker.
+
+    A client ID alone cannot attest a cancelled/replaced lifecycle.
+    The operational adapter is denied before ever entering this helper.
+    """
+    return (
+        _matching_recovery_identity(record, known)
+        and record.operation == "SUBMIT"
+        and _matching_request_geometry(record.request, known)
+    )
+
+
+def _matching_recovery_dispatch_response(record, response):
+    if not _matching_recovery_identity(record, response):
+        return False
+    if record.operation == "CANCEL":
+        return response.status is BrokerOrderStatus.CANCELLED
+    if record.operation in ("SUBMIT", "REPLACE"):
+        return _matching_request_geometry(record.request, response)
+    return False
 
 
 def _dispatch_recovery(broker, record):
@@ -164,7 +267,8 @@ def _request_json(value):
         "side": value.side.value, "order_type": value.order_type.value, "quantity": str(value.quantity),
         "limit_price": None if value.limit_price is None else str(value.limit_price),
         "stop_price": None if value.stop_price is None else str(value.stop_price),
-        "time_in_force": value.time_in_force.value}, sort_keys=True, separators=(",", ":"))
+        "time_in_force": value.time_in_force.value,
+        "trading_session": value.trading_session.value}, sort_keys=True, separators=(",", ":"))
 
 
 def _request(payload):
@@ -173,7 +277,8 @@ def _request(payload):
     return BrokerOrderRequest(value["client_order_id"], value["symbol"], BrokerSide(value["side"]),
         BrokerOrderType(value["order_type"]), Decimal(value["quantity"]),
         None if value["limit_price"] is None else Decimal(value["limit_price"]),
-        None if value["stop_price"] is None else Decimal(value["stop_price"]), TimeInForce(value["time_in_force"]))
+        None if value["stop_price"] is None else Decimal(value["stop_price"]), TimeInForce(value["time_in_force"]),
+        TradingSession(value.get("trading_session", "AUTO")))
 
 
 def _aware(value):

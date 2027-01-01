@@ -26,7 +26,6 @@ from app.configuration.loader import load_configuration
 from app.configuration.models import TradingEnvironment
 from app.live_execution.account_polling import poll_broker_account
 from app.live_execution.broker_factory import build_webull_broker
-from app.live_execution.recovery import reconcile_startup
 from app.operations_core import OperationsBus
 
 
@@ -145,9 +144,12 @@ def check_startup() -> int:
             flush=True,
         )
 
-        # Verify durable services before touching the network.
+        # Diagnostic checks must never dispatch, replay or reconcile orders.
+        # Reject uncertain durable state before any broker connection.
         authorization_registry.authorizations
-        execution_journal.pending
+        if execution_journal.pending:
+            print("CHECK FAILED: pending execution mutations exist.", file=sys.stderr, flush=True)
+            return 2
         market_store.reachable()
         emergency_stop.reachable()
 
@@ -167,24 +169,9 @@ def check_startup() -> int:
         print(f"Positions: {positions}", flush=True)
         print(f"Open orders: {orders}", flush=True)
 
-        results = reconcile_startup(
-            execution_journal,
-            broker,
-            authorization_registry,
-            utc_now(),
-        )
-
-        unresolved = tuple(
-            item
-            for item in execution_journal.pending
-            if getattr(item.state, "value", str(item.state))
-            == "UNRESOLVED"
-        )
-
-        print(
-            f"Reconciliation records processed: {len(results)}",
-            flush=True,
-        )
+        # Account reads are observational only; no recovery mutation is legal
+        # in --check. Pending state emerging during the read blocks the check.
+        unresolved = _unresolved_mutations(execution_journal)
         print(
             f"Pending execution mutations: "
             f"{len(execution_journal.pending)}",
@@ -195,9 +182,9 @@ def check_startup() -> int:
             flush=True,
         )
 
-        if unresolved:
+        if execution_journal.pending or unresolved:
             print(
-                "CHECK FAILED: unresolved execution mutations exist.",
+                "CHECK FAILED: pending or unresolved execution mutations exist.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -282,9 +269,11 @@ def run_observation(
     with OperationalRuntimeSession(runtime) as session:
         _validate_observation_mode(configuration, emergency_stop)
 
-        # Verify all durable dependencies before network access.
+        # Observation cannot safely repair an uncertain journal. Refuse it
+        # before even opening the broker connection.
         authorization_registry.authorizations
-        execution_journal.pending
+        if execution_journal.pending:
+            raise RuntimeError("observation mode refuses pending execution mutations")
         market_store.reachable()
         emergency_stop.reachable()
 
@@ -298,14 +287,7 @@ def run_observation(
 
         session.connect()
 
-        reconcile_startup(
-            execution_journal,
-            broker,
-            authorization_registry,
-            utc_now(),
-        )
-        unresolved = _unresolved_mutations(execution_journal)
-        if execution_journal.pending or unresolved:
+        if execution_journal.pending or _unresolved_mutations(execution_journal):
             raise RuntimeError(
                 "observation mode refuses pending or unresolved "
                 "execution mutations"
@@ -348,12 +330,7 @@ def run_observation(
             print(f"Positions: {positions}", flush=True)
             print(f"Open orders: {orders}", flush=True)
 
-            reconcile_startup(
-                execution_journal,
-                broker,
-                authorization_registry,
-                utc_now(),
-            )
+            # Check for new pending state, never reconcile or dispatch it.
             if execution_journal.pending or _unresolved_mutations(
                 execution_journal
             ):

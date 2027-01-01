@@ -43,7 +43,7 @@ def test_desktop_startup_checkpoints_cover_recovery_boundaries() -> None:
         "taxonomy_recovery_completed",
         "warrior_sidecar_construction_started",
         "warrior_sidecar_constructed",
-        "warrior_control_bound",
+        "native_only_execution_bound",
         "warrior_lifecycle_restore_started",
         "warrior_lifecycle_restore_completed",
         "optional_research_created",

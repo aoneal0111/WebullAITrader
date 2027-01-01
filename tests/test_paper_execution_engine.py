@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -306,3 +307,24 @@ def test_process_quote_with_no_orders_returns_empty_tuple() -> None:
     engine = PaperExecutionEngine()
 
     assert engine.process_quote(quote()) == ()
+
+def test_multiple_orders_share_only_their_executable_side_budget():
+    engine = PaperExecutionEngine(fill_id_factory=fill_ids())
+    engine.submit(make_order("B1", quantity=D("60")))
+    engine.submit(make_order("B2", quantity=D("60")))
+    engine.submit(make_order("S1", side=OrderSide.SELL))
+    engine.submit(make_order("S2", side=OrderSide.SELL))
+    current = replace(quote(volume="80"), bid_volume=D("150"), ask_volume=D("80"))
+    reports = engine.process_quote(current)
+    assert sum(r.order.filled_quantity for r in reports if r.order.request.side is OrderSide.BUY) == D("80")
+    assert sum(r.order.filled_quantity for r in reports if r.order.request.side is OrderSide.SELL) == D("150")
+    assert all(f.price == (D("101") if r.order.request.side is OrderSide.BUY else D("99"))
+               for r in reports for f in r.fills)
+
+
+def test_legacy_quote_volume_is_shared_across_orders():
+    engine = PaperExecutionEngine(fill_id_factory=fill_ids())
+    engine.submit(make_order("B1", quantity=D("70")))
+    engine.submit(make_order("S1", side=OrderSide.SELL, quantity=D("70")))
+    reports = engine.process_quote(quote(volume="100"))
+    assert sum(f.quantity for r in reports for f in r.fills) == D("100")

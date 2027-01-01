@@ -119,8 +119,9 @@ def test_every_family_passes_source_bound_permission_with_original_name(tmp_path
     assert not exp.claim_order(request)
 
 
+@pytest.mark.parametrize('competition',[False,True])
 @pytest.mark.parametrize('quote_valid,review_required',[(True,False),(True,True),(False,False)])
-def test_taxonomy_only_setup_survives_fresh_quote_reassessment(tmp_path,monkeypatch,quote_valid,review_required):
+def test_taxonomy_only_setup_survives_fresh_quote_reassessment(tmp_path,monkeypatch,quote_valid,review_required,competition):
     from datetime import timedelta
     from app.strategies.warrior_momentum.execution_quote import ExecutionQuoteSnapshot
     from app.strategies.warrior_momentum.paper_stream_quote import WarriorPaperStreamQuoteSource
@@ -137,7 +138,8 @@ def test_taxonomy_only_setup_survives_fresh_quote_reassessment(tmp_path,monkeypa
     source=WarriorPaperStreamQuoteSource(lambda symbol:calls.append(symbol) or quote,clock=lambda:at)
     store=ForwardCaptureStore(tmp_path/'capture.sqlite3');writer=ForwardCaptureWriter(store,flush_interval_seconds=.01)
     service=WarriorForwardCaptureService(store,writer,
-        config=replace(WarriorMomentumConfig(),taxonomy_paper_execution_enabled=True),
+        config=replace(WarriorMomentumConfig(),taxonomy_paper_execution_enabled=True,
+            taxonomy_paper_competition_enabled=competition),
         taxonomy_execution_bridge=TaxonomyPaperExecutionBridge(),execution_quote_source=source)
     offered=[]
     if review_required:

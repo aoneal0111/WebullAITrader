@@ -96,8 +96,9 @@ class QualifiedEquityTradingService:
     re-arms, prepared/Grok dispatches and replacements, need release approval.
     This is software authority, not a promise that an approved trade will win.
     """
-    def __init__(self, service, policy):
+    def __init__(self, service, policy, *, entry_exposure_check=None):
         self.service, self.policy = service, policy
+        self._entry_exposure_check = entry_exposure_check
         self.last_reason = 'NOT_EVALUATED'
         self._lock = RLock()
 
@@ -118,6 +119,18 @@ class QualifiedEquityTradingService:
                     AcknowledgementState.NOT_SENT, NormalizedOrderStatus.NOT_SUBMITTED,
                     OrderPlacementDecision.ORDER_REJECTED, self.last_reason,(),
                     {'source':'equity-qualification','qualification_reason':self.last_reason})
+            if self._entry_exposure_check is not None:
+                try:
+                    reason = self._entry_exposure_check(placement)
+                except Exception:
+                    reason = 'PAPER_ENTRY_EXPOSURE_UNVERIFIED'
+                if reason is not None:
+                    self.last_reason = reason
+                    performance_diagnostics.record_entry_funnel(symbol=placement.order.symbol,
+                        stage='STRATEGY_QUALIFICATION',outcome='REJECTED',reason=reason)
+                    return OrderPlacementResult(placement.order.request_id, placement.order.client_order_id,'',
+                        AcknowledgementState.NOT_SENT, NormalizedOrderStatus.NOT_SUBMITTED,
+                        OrderPlacementDecision.ORDER_REJECTED,reason,(),{'source':'paper-entry-exposure'})
             claim = getattr(self.policy,'claim_order',None)
             if claim is not None and not claim(placement):
                 self.last_reason='PAPER_EXPERIMENT_LIMIT_OR_EXPIRED'

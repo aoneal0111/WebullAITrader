@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from datetime import datetime
+from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -55,6 +55,12 @@ class ForwardCaptureStore:
                     ON capture_records(record_type, timestamp, sequence);
                 CREATE INDEX IF NOT EXISTS capture_symbol_type_sequence
                     ON capture_records(symbol, record_type, sequence);
+                -- Recovery needs chronological session boundaries and bars,
+                -- never diagnostic payloads. A partial index in sequence
+                -- order avoids both historical full scans and temp sorting.
+                CREATE INDEX IF NOT EXISTS capture_bar_recovery_sequence
+                    ON capture_records(sequence)
+                    WHERE record_type IN ('MINUTE_BAR', 'OBSERVATION_SESSION');
             """)
             row = connection.execute(
                 "SELECT schema_version FROM capture_metadata WHERE singleton=1"
@@ -109,23 +115,126 @@ class ForwardCaptureStore:
             ).fetchall()
         return self._materialize(rows)
 
-    def records_for_bar_recovery(self) -> Iterator[CaptureRecord]:
+    def stream_records_for_runtime_recovery(
+        self, *, cancelled: Callable[[], bool] | None = None,
+        include_bars: bool = True,
+        shadow_only: bool = False,
+    ) -> Iterator[CaptureRecord]:
+        """Read capture history without retaining a database-sized result tuple.
+
+        Recovery must preserve sequence ordering and historical lifecycle
+        attribution. Keep the SQLite connection owned by this generator.
+        """
+        connection = self._connect()
+        if cancelled is not None:
+            connection.set_progress_handler(
+                lambda: 1 if cancelled() else 0, 1000,
+            )
+        try:
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Warrior runtime recovery cancelled")
+            # The majority of a large capture database is observational
+            # evidence. The state machine requires session boundaries,
+            # completed bars, transitions, counterfactuals, and authoritative
+            # fills/contexts. Preserve additional arbitrary legacy provenance
+            # only when it carries lifecycle or signal-identity fields.
+            # The primary-key walk avoids an all-history ORDER BY sort.
+            types = (
+                CaptureRecordType.OBSERVATION_SESSION.value,
+                CaptureRecordType.PAPER_FILL.value,
+                CaptureRecordType.MANAGEMENT_CONTEXT.value,
+                CaptureRecordType.STATE_TRANSITION.value,
+                CaptureRecordType.COUNTERFACTUAL.value,
+            )
+            if shadow_only:
+                # Shadow recovery needs only the observation session identity
+                # boundaries and shadow records. Never decode the general
+                # lifecycle stream in its first pass.
+                types = (
+                    CaptureRecordType.OBSERVATION_SESSION.value,
+                    CaptureRecordType.SHADOW_EVALUATION.value,
+                    CaptureRecordType.SHADOW_OUTCOME.value,
+                )
+            elif include_bars:
+                types += (CaptureRecordType.MINUTE_BAR.value,)
+            placeholders = ",".join("?" for _ in types)
+            legacy_provenance_clause = (
+                "" if shadow_only else
+                "OR instr(payload_json, '\"lifecycle_id\"') > 0 "
+                "OR instr(payload_json, '\"generation_id\"') > 0 "
+                "OR instr(payload_json, '\"entry_trigger\"') > 0 "
+            )
+            cursor = connection.execute(
+                "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
+                "FROM capture_records NOT INDEXED "
+                f"WHERE record_type IN ({placeholders}) "
+                f"{legacy_provenance_clause}"
+                "ORDER BY sequence",
+                types,
+            )
+            while True:
+                if cancelled is not None and cancelled():
+                    raise RuntimeError("Warrior runtime recovery cancelled")
+                try:
+                    rows = cursor.fetchmany(256)
+                except sqlite3.OperationalError:
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("Warrior runtime recovery cancelled") from None
+                    raise
+                if not rows:
+                    break
+                for record in self._materialize(rows):
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("Warrior runtime recovery cancelled")
+                    yield record
+        finally:
+            connection.set_progress_handler(None, 0)
+            connection.close()
+
+    def records_for_bar_recovery(
+        self, *, cancelled: Callable[[], bool] | None = None,
+    ) -> Iterator[CaptureRecord]:
         """Stream only bars and identity boundaries; never decode diagnostic history.
 
         Session boundaries retain legacy inherited fingerprints. Explicitly close
         the generator if recovery is interrupted so its read connection is freed.
         """
         connection = self._connect()
+        # The partial recovery index contains only bar/session records and is
+        # already ordered by sequence. Unlike the type/time index, it needs
+        # no temporary B-tree and never visits unrelated diagnostic payloads.
+        # Session boundaries retain chronological fingerprint inheritance.
+        if cancelled is not None:
+            connection.set_progress_handler(
+                lambda: 1 if cancelled() else 0, 1000,
+            )
         try:
+            if cancelled is not None and cancelled():
+                raise RuntimeError("Warrior bar recovery cancelled")
             cursor = connection.execute(
                 "SELECT schema_version,record_id,record_type,symbol,timestamp,payload_json "
-                "FROM capture_records WHERE record_type IN (?,?) ORDER BY sequence",
-                (CaptureRecordType.MINUTE_BAR.value,
-                 CaptureRecordType.OBSERVATION_SESSION.value),
+                "FROM capture_records INDEXED BY capture_bar_recovery_sequence "
+                "WHERE record_type IN ('MINUTE_BAR','OBSERVATION_SESSION') "
+                "ORDER BY sequence",
             )
-            while rows := cursor.fetchmany(256):
-                yield from self._materialize(rows)
+            while True:
+                if cancelled is not None and cancelled():
+                    raise RuntimeError("Warrior bar recovery cancelled")
+                try:
+                    rows = cursor.fetchmany(32)
+                except sqlite3.OperationalError:
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("Warrior bar recovery cancelled") from None
+                    raise
+                if not rows:
+                    break
+                for record in self._materialize(rows):
+                    # A STOP may arrive between any two records in a batch.
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("Warrior bar recovery cancelled")
+                    yield record
         finally:
+            connection.set_progress_handler(None, 0)
             connection.close()
 
     def latest_records_for_symbol(
@@ -214,6 +323,51 @@ class ForwardCaptureStore:
         with self._connect() as connection:
             rows = connection.execute(query, values).fetchall()
         return self._materialize(rows)
+
+    def latest_record_timestamp_for_eastern_day(
+        self,
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+        eastern_date,
+        eastern_timezone,
+        exclude_record_type: CaptureRecordType | None = None,
+    ) -> datetime | None:
+        """Exact Eastern-day maximum with indexed, bounded timestamp ranges.
+
+        Stored ISO-8601 timestamps may have different UTC offsets; widen
+        lexical bounds by two days to cover their offsets and then check the
+        actual Eastern date and chronological maximum in Python. Equality on
+        record_type lets SQLite use both columns of capture_type_time.
+        """
+        _validate_utc_window(start_utc, end_utc)
+        lower = (start_utc - timedelta(days=2)).isoformat()
+        upper = (end_utc + timedelta(days=2)).isoformat()
+        latest = None
+        with self._connect() as connection:
+            for kind in CaptureRecordType:
+                if kind == exclude_record_type:
+                    continue
+                cursor = connection.execute(
+                    "SELECT timestamp FROM capture_records "
+                    "INDEXED BY capture_type_time "
+                    "WHERE record_type=? AND timestamp>=? AND timestamp<?",
+                    (kind.value, lower, upper),
+                )
+                try:
+                    while True:
+                        batch = cursor.fetchmany(256)
+                        if not batch:
+                            break
+                        for (raw,) in batch:
+                            candidate = datetime.fromisoformat(raw)
+                            if candidate.astimezone(eastern_timezone).date() != eastern_date:
+                                continue
+                            if latest is None or candidate > latest:
+                                latest = candidate
+                finally:
+                    cursor.close()
+        return latest
 
     def record_timestamps_between(
         self,

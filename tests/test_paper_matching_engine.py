@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -252,3 +253,31 @@ def test_match_order_rejects_symbol_mismatch() -> None:
     ):
         match_order(order, market_quote)
 
+
+
+def test_quote_uses_executable_side_volume_for_stop_and_entry():
+    current = replace(quote(volume="5"), bid_volume=D("100"), ask_volume=D("5"))
+    stop = accepted_order(side=OrderSide.SELL, order_type=OrderType.STOP,
+                          stop_price=D("100"))
+    sell = match_order(stop, current)
+    buy = match_order(accepted_order(), current)
+    assert sell.filled_quantity == D("100")
+    assert sell.execution_price == D("99")
+    assert sell.slippage == D("1")
+    assert buy.filled_quantity == D("5")
+    assert buy.execution_price == D("101")
+
+
+def test_zero_bid_does_not_prevent_buy_or_invent_sell_liquidity():
+    current = replace(quote(volume="0"), bid_volume=D("0"), ask_volume=D("100"))
+    assert match_order(accepted_order(), current).filled_quantity == D("100")
+    assert not match_order(accepted_order(side=OrderSide.SELL), current).matched
+
+
+def test_invalid_side_volume_rejected():
+    with pytest.raises(MatchingError):
+        replace(quote(), bid_volume=D("5"))
+    with pytest.raises(MatchingError):
+        replace(quote(), bid_volume=D("-1"), ask_volume=D("5"))
+    with pytest.raises(MatchingError):
+        replace(quote(), bid_volume=D("NaN"), ask_volume=D("5"))

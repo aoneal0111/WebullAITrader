@@ -2,6 +2,7 @@ from __future__ import annotations
 from app.asset_modules.paper_profiles import GROK_CONTROL_PROFILES
 
 import logging
+from types import SimpleNamespace
 from time import monotonic
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -169,11 +170,24 @@ def create_desktop_composition(
     paper_order_book: PaperOrderBook | None = None,
     paper_persistence_path: str | Path | None = None,
     paper_clock: Callable[[], datetime] | None = None,
+    startup_inspection_only: bool = False,
+    startup_recovery_probe_only: bool = False,
+    operational_launcher: bool = False,
     catalyst_providers: Sequence[object] = (),
     shadow_runtime_factory: Callable[..., SecShadowRuntimeComposition] = create_sec_shadow_runtime,
     observer_context_tap: object | None = None,
 ) -> DesktopComposition:
     """Construct the desktop application dependency graph."""
+
+    # PR163: the configured operator launcher is never a recovery authority.
+    # Reject before allocating a bus, loading configuration, opening a
+    # simulator store, constructing broker drivers, or mutating orders.
+    # Simulator tests use the explicit non-operational composition path.
+    if operational_launcher:
+        raise RuntimeError(
+            "OPERATIONAL_ATLAS_START_NOT_AUTHORIZED: "
+            "simulator recovery disposition and mutation lease unverified"
+        )
 
     _startup_started = monotonic()
     performance_diagnostics.start_run()
@@ -187,6 +201,66 @@ def create_desktop_composition(
         )
 
     operational_configuration = load_configuration()
+    if startup_recovery_probe_only and startup_inspection_only:
+        raise ValueError("ONLY_ONE_STARTUP_PROBE_ALLOWED")
+    if startup_recovery_probe_only:
+        from .paper_recovery_probe import probe_disposable_paper_recovery
+        # Exercise restored synthetic orders through the actual desktop
+        # entrypoint, but never reach broker construction or normal recovery.
+        probe_disposable_paper_recovery(
+            paper_persistence_path,
+            runtime_mode=configuration.runtime_mode.value,
+            environment=operational_configuration.environment.value,
+            live_trading_enabled=operational_configuration.live_trading_enabled,
+            warrior_enabled=operational_configuration.warrior_forward_paper_enabled,
+            scalper_enabled=operational_configuration.quick_scalper_enabled,
+            driver_factory=driver_factory,
+            placement_runtime=placement_runtime,
+            cancellation_runtime=cancellation_runtime,
+            order_book=paper_order_book,
+        )
+        raise AssertionError("RECOVERY_PROBE_MUST_NOT_RETURN_TO_OPERATIONAL_STARTUP")
+    if startup_inspection_only:
+        from .paper_startup_inspection import inspect_disposable_paper_startup
+        # Aborts *before* building the desktop broker driver, PAPER recovery,
+        # working-BUY quarantine, protection reconciliation or workers.
+        inspect_disposable_paper_startup(
+            paper_persistence_path,
+            runtime_mode=configuration.runtime_mode.value,
+            environment=operational_configuration.environment.value,
+            live_trading_enabled=operational_configuration.live_trading_enabled,
+            warrior_enabled=operational_configuration.warrior_forward_paper_enabled,
+            scalper_enabled=operational_configuration.quick_scalper_enabled,
+            driver_factory=driver_factory,
+            placement_runtime=placement_runtime,
+            cancellation_runtime=cancellation_runtime,
+            order_book=paper_order_book,
+        )
+        raise AssertionError("INSPECTION_MUST_NOT_RETURN_TO_OPERATIONAL_STARTUP")
+    from .grok_research_boundary import (
+        require_native_trading_with_research_only_grok,
+        legacy_grok_execution_trial_requested,
+        configured_equity_experiment_path,
+    )
+    # Reject legacy model-directed entries before constructing any provider,
+    # account controller or background order-review worker.
+    require_native_trading_with_research_only_grok(operational_configuration)
+    if legacy_grok_execution_trial_requested():
+        raise ValueError(
+            "GROK_EXECUTION_TRIAL_RETIRED: Grok is post-trade research only"
+        )
+    # Inspect the experiment manifest before constructing its mutable
+    # attempt ledger or starting a journal/provider worker. Legacy Grok
+    # execution profiles must be rejected without touching their database.
+    from app.equity_overhaul.paper_experiment import load as load_equity_experiment_manifest
+    experiment_path = configured_equity_experiment_path()
+    if experiment_path:
+        _, experiment_spec = load_equity_experiment_manifest(
+            experiment_path, allow_expired=True,
+        )
+        require_native_trading_with_research_only_grok(
+            operational_configuration, SimpleNamespace(spec=experiment_spec),
+        )
     from app.asset_modules.daily_research import configured_research
     daily_research = configured_research(operational_configuration, configuration.runtime_mode, observer_context_tap)
     if daily_research is not None:
@@ -203,8 +277,8 @@ def create_desktop_composition(
     from app.composition.learning_collection import create_learning_collector
     learning_collector = create_learning_collector(operational_configuration,
         configuration.runtime_mode, paper_persistence_path=paper_persistence_path)
-    from .grok_paper import create_grok_paper_suite, bind_grok_paper_entries
-    grok_suite = create_grok_paper_suite(operational_configuration, configuration.runtime_mode, clock=paper_clock)
+    # Grok has no PAPER execution suite in the post-trade research architecture.
+    grok_suite = None
     intelligence_composition = create_desktop_intelligence_composition(
         operational_configuration=operational_configuration,
     )
@@ -213,13 +287,14 @@ def create_desktop_composition(
     warrior_strategy_config = intelligence_composition.warrior_strategy_config
     from app.equity_overhaul.paper_experiment import configured as configured_equity_experiment
     equity_experiment = configured_equity_experiment(operational_configuration, configuration.runtime_mode.value)
+    require_native_trading_with_research_only_grok(operational_configuration, equity_experiment)
     if equity_experiment is not None:
         if daily_research is None:raise ValueError('EXPERIMENT_RECORDING_NOT_AVAILABLE')
         def capture_ready():
             status=daily_research.journal.status()
             return status['writer_alive'] and status['evidence_complete'] and not status['closed']
         equity_experiment.capture_ready=capture_ready
-        if not equity_experiment.account_sizing:
+        if not (equity_experiment.account_sizing or equity_experiment.controlled_native_sizing):
             warrior_strategy_config = replace(warrior_strategy_config, risk=replace(warrior_strategy_config.risk,
                 configured_per_trade_risk=min(warrior_strategy_config.risk.configured_per_trade_risk, Decimal('1')),
                 maximum_quantity=min(warrior_strategy_config.risk.maximum_quantity, 10),
@@ -343,6 +418,14 @@ def create_desktop_composition(
                 ),
                 strategy_lifecycle_id=lifecycle_id,
             )
+        from app.paper_trading.entry_exposure import PaperEntryExposureLimits
+        entry_exposure_limits = None
+        if (equity_experiment is not None and not equity_experiment.account_sizing
+                and not equity_experiment.continuous):
+            entry_exposure_limits = PaperEntryExposureLimits.from_bounded_experiment(
+                equity_experiment.spec["limits"], operational_configuration.max_open_positions,
+                controlled_native_sizing=equity_experiment.controlled_native_sizing,
+            )
         _composition_startup_phase(_startup_started, "paper_gateway_create_started")
         paper_trading_commands = create_paper_trading_command_composition(
             order_book=paper_order_book,
@@ -351,6 +434,7 @@ def create_desktop_composition(
             position_average_cost_source=trading_state_sources.position_average_cost,
             position_quantity_source=trading_state_sources.position_quantity,
             clock=paper_clock,
+            entry_exposure_limits=entry_exposure_limits,
         )
         _composition_startup_phase(_startup_started, "paper_gateway_created")
         if paper_trading_commands.durable_store is not None:
@@ -386,9 +470,18 @@ def create_desktop_composition(
     qualified_equity_service = None
     if paper_trading_commands is not None:
         qualified_equity_service = QualifiedEquityTradingService(
-            paper_trading_commands.trading_service, equity_qualification)
+            paper_trading_commands.trading_service, equity_qualification,
+            entry_exposure_check=(paper_trading_commands.gateway.precheck_entry_exposure
+                                  if entry_exposure_limits is not None else None))
         paper_trading_commands = replace(paper_trading_commands, trading_service=qualified_equity_service)
 
+    entry_quantity_cap = (
+        paper_trading_commands.gateway.entry_quantity_cap
+        if paper_trading_commands is not None
+        and paper_trading_commands.gateway.entry_exposure_limits is not None
+        and paper_trading_commands.gateway.entry_exposure_limits.displayed_depth_participation_fraction is not None
+        else None
+    )
     autonomous_paper_bridge = None
     paper_controller_service = None
     quick_scalper_runtime = None
@@ -433,11 +526,17 @@ def create_desktop_composition(
         quarantine_ok = qualified_equity_service.quarantine_working_buys(
             paper_trading_commands.order_book, paper_trading_commands.order_command_factory)
         _composition_startup_phase(_startup_started, "working_buy_quarantine_completed")
-        autonomous_paper_bridge.reconcile_protection()
+        # This is the last startup gate before potentially order-mutating
+        # STOP recovery. Failed/uncertain BUY quarantine forbids that dispatch.
+        from .paper_startup_quarantine_gate import (
+            reconcile_protection_after_confirmed_quarantine,
+        )
+        reconcile_protection_after_confirmed_quarantine(
+            quarantine_ok=quarantine_ok,
+            close_commands=paper_trading_commands.close,
+            reconcile_protection=autonomous_paper_bridge.reconcile_protection,
+        )
         _composition_startup_phase(_startup_started, "protection_reconciliation_completed")
-        if not quarantine_ok:
-            paper_trading_commands.close()
-            raise RuntimeError("Unqualified working BUY cancellation is unconfirmed; desktop startup stopped")
         scalper_execution_quote_source=execution_quote_source
         if equity_experiment is not None and equity_experiment.spec.get('scalper_clock_policy'):
             from app.strategies.warrior_momentum.paper_stream_quote import PaperStreamQuoteSource, WarriorPaperStreamQuoteSource
@@ -476,6 +575,7 @@ def create_desktop_composition(
             position_quantity_source=trading_state_sources.position_quantity,
             execution_quote_source=scalper_execution_quote_source,
             risk_config=warrior_strategy_config.risk,
+            entry_quantity_cap=entry_quantity_cap,
             live_trading_enabled=operational_configuration.live_trading_enabled,
             environment=operational_configuration.environment.value,
             ownership=shared_strategy_ownership,
@@ -550,6 +650,7 @@ def create_desktop_composition(
             else autonomous_paper_bridge.has_working_entry
         ),
         execution_quote_source=warrior_execution_quote_source,
+        entry_quantity_cap=entry_quantity_cap,
         order_flow_client=shared_rest_market_data,
         research_observer=trade_intelligence_observer,
         entry_value_observer=entry_opportunity_value_observer,
@@ -569,13 +670,9 @@ def create_desktop_composition(
         observability=warrior_observability,
     )
     _composition_startup_phase(_startup_started, "warrior_sidecar_constructed")
-    from app.asset_modules.grok_warrior_control import bind as bind_warrior_control
-    bind_warrior_control(warrior_forward_sidecar,autonomous_paper_bridge,paper_controller_service,
-        equity_experiment,shared_strategy_ownership,operational_configuration,clock=paper_clock or utc_now)
-    _composition_startup_phase(_startup_started, "warrior_control_bound")
-    if grok_suite is not None:
-        bind_grok_paper_entries(warrior_forward_sidecar, grok_suite, paper_controller_service,
-            autonomous_paper_bridge, clock=paper_clock or utc_now)
+    # No Grok native-review producer, director or provider can attach to an
+    # execution bridge. Post-session research consumes immutable exports only.
+    _composition_startup_phase(_startup_started, "native_only_execution_bound")
     if paper_trading_commands is not None:
         _composition_startup_phase(_startup_started, "warrior_lifecycle_restore_started")
         warrior_forward_sidecar.restore_execution_lifecycles(

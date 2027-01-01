@@ -157,3 +157,24 @@ def test_final_service_denies_correct_approval_with_other_engines_lifecycle():
         assert wrapped.quarantine_working_buys(SimpleNamespace(open_orders=lambda:(order,)),Mock())
         original.cancel_order.assert_called_once()
     finally:c.close()
+
+
+def test_exposure_refusal_does_not_claim_trial_attempt_and_does_not_block_sell():
+    c = create_session_paper_composition()
+    try:
+        p = Mock()
+        p.permits.return_value = True
+        underlying = Mock()
+        preview = Mock(return_value="PAPER_ENTRY_POSITION_LIMIT")
+        wrapped = QualifiedEquityTradingService(underlying, p, entry_exposure_check=preview)
+        buy = placement(c.order_command_factory, metadata={"strategy_owner": "WARRIOR_MOMENTUM"})
+        result = wrapped.place_order(buy)
+        assert not result.success and result.gateway_message == "PAPER_ENTRY_POSITION_LIMIT"
+        preview.assert_called_once_with(buy)
+        p.claim_order.assert_not_called()
+        underlying.place_order.assert_not_called()
+        sell = placement(c.order_command_factory, "SELL")
+        assert wrapped.place_order(sell) is underlying.place_order.return_value
+        preview.assert_called_once()
+    finally:
+        c.close()

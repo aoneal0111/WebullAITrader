@@ -30,6 +30,15 @@ CONTINUOUS_SCOPE='NATIVE_PAPER_OPERATION_V1'
 CONTINUOUS_POLICY=dict(scheduler='FAIR_WATCHLIST',batch_size=4,minimum_batch_seconds=10,minimum_symbol_seconds=60)
 EXTENDED_ENTRY_SESSIONS=frozenset({'PREMARKET','REGULAR','AFTER_HOURS'})
 WARRIOR_LIBRARY_POLICY='IMPLEMENTED_TAXONOMY_PAPER_V1'
+CONTROLLED_FULL_SESSION_HOURS=13
+CONTROLLED_FULL_SESSION_POLICY='CONTROLLED_LOCAL_PAPER_13H_V1'
+# Explicit simulator-only sizing trial: native strategy/account sizing inside
+# the normal absolute strategy ceilings, still time/attempt/notional bounded.
+CONTROLLED_NATIVE_SIZING_POLICY='CONTROLLED_LOCAL_NATIVE_SIZING_V1'
+CONTROLLED_WARRIOR_LIBRARY_POLICY='CONTROLLED_LOCAL_NATIVE_WARRIOR_LIBRARY_V1'
+CONTROLLED_NATIVE_LIMITS={**LIMITS, 'maximum_quantity':10000,
+    'maximum_position_dollars':'25000','maximum_initial_risk':'100',
+    'maximum_total_entry_notional':'50000'}
 
 
 def warrior_library_families():
@@ -42,13 +51,30 @@ def warrior_library_families():
 
 
 
-def create(directory,clock=lambda:datetime.now(UTC),*,profile='LEGACY_V1',extended_sessions=False,clock_tolerance=False,hours=8,continuous=False):
+def controlled_warrior_library_families():
+    """All implemented native entry families; never include model-directed entries."""
+    return [family for family in warrior_library_families() if family != 'GROK_DIRECTED']
+
+
+def create(directory,clock=lambda:datetime.now(UTC),*,profile='LEGACY_V1',extended_sessions=False,clock_tolerance=False,hours=8,continuous=False,controlled_full_session=False,controlled_native_sizing=False,controlled_warrior_library=False):
     if profile not in PROFILES:raise ValueError('UNKNOWN_EXPERIMENT_PROFILE')
     if type(clock_tolerance) is not bool or clock_tolerance and profile!=ACCOUNT_SIZING_PROFILE:
         raise ValueError('EXPLICIT_ACCOUNT_PAPER_CLOCK_PROFILE_REQUIRED')
     if type(extended_sessions) is not bool or extended_sessions and profile not in GROK_CONTROL_PROFILES:
         raise ValueError('EXPLICIT_GROK_PAPER_EXTENDED_SESSIONS_REQUIRED')
-    if type(hours) is not int or hours not in (8,24) or (hours!=8 and profile!=ACCOUNT_SIZING_PROFILE):
+    if (type(controlled_native_sizing) is not bool or controlled_native_sizing and
+            (profile!='CENT_DEFENSE_V4' or extended_sessions or clock_tolerance or continuous)):
+        raise ValueError('CONTROLLED_NATIVE_SIZING_PROFILE_REQUIRED')
+    if (type(controlled_warrior_library) is not bool or controlled_warrior_library and
+            (not controlled_native_sizing or profile!='CENT_DEFENSE_V4' or continuous)):
+        raise ValueError('CONTROLLED_WARRIOR_LIBRARY_REQUIRES_NATIVE_SIZING')
+    if type(controlled_full_session) is not bool:
+        raise ValueError('EXPLICIT_CONTROLLED_FULL_SESSION_REQUIRED')
+    if controlled_full_session:
+        if (profile!='CENT_DEFENSE_V4' or type(hours) is not int
+                or hours!=CONTROLLED_FULL_SESSION_HOURS or extended_sessions or clock_tolerance or continuous):
+            raise ValueError('CONTROLLED_FULL_SESSION_PROFILE_REQUIRED')
+    elif type(hours) is not int or hours not in (8,24) or (hours!=8 and profile!=ACCOUNT_SIZING_PROFILE):
         raise ValueError('EXPLICIT_ACCOUNT_PAPER_DURATION_REQUIRED')
     if type(continuous) is not bool or continuous and profile!=ACCOUNT_SIZING_PROFILE:
         raise ValueError('EXPLICIT_ACCOUNT_PAPER_OPERATION_REQUIRED')
@@ -60,7 +86,14 @@ def create(directory,clock=lambda:datetime.now(UTC),*,profile='LEGACY_V1',extend
     if profile in GROK_CONTROL_PROFILES:
         spec['families']={**V2_FAMILIES,'WARRIOR_MOMENTUM':(*V2_FAMILIES['WARRIOR_MOMENTUM'],'GROK_DIRECTED')}
     if profile==ACCOUNT_SIZING_PROFILE:spec.update(scope='NATIVE_PAPER_EXPERIMENT_V6',limits=dict(ACCOUNT_LIMITS))
+    if controlled_native_sizing:
+        spec['limits']=dict(CONTROLLED_NATIVE_LIMITS)
+        spec['controlled_native_sizing_policy']=CONTROLLED_NATIVE_SIZING_POLICY
+    if controlled_warrior_library:
+        spec['controlled_warrior_library_policy']=CONTROLLED_WARRIOR_LIBRARY_POLICY
+        spec['families']={**V2_FAMILIES,'WARRIOR_MOMENTUM':controlled_warrior_library_families()}
     spec['limits']['hours']=hours
+    if controlled_full_session:spec['controlled_full_session_policy']=CONTROLLED_FULL_SESSION_POLICY
     if extended_sessions:spec['entry_sessions']=sorted(EXTENDED_ENTRY_SESSIONS)
     if clock_tolerance:spec['scalper_clock_policy']=dict(CLOCK_POLICY)
     if continuous:
@@ -75,6 +108,9 @@ def load(path,clock=lambda:datetime.now(UTC),*,allow_expired=False):
     if path.stat().st_size>16384:raise ValueError('EXPERIMENT_SPEC_BOUND')
     spec=json.loads(path.read_text(encoding='utf-8'))
     if spec.get('scope')==CONTINUOUS_SCOPE:
+        if 'controlled_full_session_policy' in spec:raise ValueError('CONTROLLED_FULL_SESSION_POLICY_INVALID')
+        if 'controlled_native_sizing_policy' in spec:raise ValueError('CONTROLLED_NATIVE_SIZING_POLICY_INVALID')
+        if 'controlled_warrior_library_policy' in spec:raise ValueError('CONTROLLED_WARRIOR_LIBRARY_POLICY_INVALID')
         validate_continuous(spec,clock())
         return path,spec
     if 'entry_sessions' in spec and (spec.get('profile') not in GROK_CONTROL_PROFILES
@@ -89,7 +125,25 @@ def load(path,clock=lambda:datetime.now(UTC),*,allow_expired=False):
               if expected_profile in GROK_CONTROL_PROFILES else V2_FAMILIES if v2 else FAMILIES)
     duration=spec.get('limits',{}).get('hours')
     expected_limits=dict(ACCOUNT_LIMITS if expected_profile==ACCOUNT_SIZING_PROFILE else LIMITS)
-    if type(duration) is not int or duration not in ((8,24) if expected_profile==ACCOUNT_SIZING_PROFILE else (8,)):
+    if 'controlled_native_sizing_policy' in spec:
+        if (spec['controlled_native_sizing_policy']!=CONTROLLED_NATIVE_SIZING_POLICY
+                or expected_profile!='CENT_DEFENSE_V4' or 'entry_sessions' in spec
+                or 'scalper_clock_policy' in spec):
+            raise ValueError('CONTROLLED_NATIVE_SIZING_POLICY_INVALID')
+        expected_limits=dict(CONTROLLED_NATIVE_LIMITS)
+    if 'controlled_warrior_library_policy' in spec:
+        if (spec['controlled_warrior_library_policy']!=CONTROLLED_WARRIOR_LIBRARY_POLICY
+                or expected_profile!='CENT_DEFENSE_V4'
+                or spec.get('controlled_native_sizing_policy')!=CONTROLLED_NATIVE_SIZING_POLICY
+                or 'warrior_library_policy' in spec):
+            raise ValueError('CONTROLLED_WARRIOR_LIBRARY_POLICY_INVALID')
+        families={**V2_FAMILIES,'WARRIOR_MOMENTUM':controlled_warrior_library_families()}
+    if 'controlled_full_session_policy' in spec:
+        if (spec['controlled_full_session_policy']!=CONTROLLED_FULL_SESSION_POLICY
+                or expected_profile!='CENT_DEFENSE_V4' or type(duration) is not int
+                or duration!=CONTROLLED_FULL_SESSION_HOURS or 'entry_sessions' in spec or 'scalper_clock_policy' in spec):
+            raise ValueError('CONTROLLED_FULL_SESSION_POLICY_INVALID')
+    elif type(duration) is not int or duration not in ((8,24) if expected_profile==ACCOUNT_SIZING_PROFILE else (8,)):
         raise ValueError('EXPERIMENT_DURATION_INVALID')
     expected_limits['hours']=duration
     if (spec.get('scope') not in {'NATIVE_PAPER_EXPERIMENT_V1','NATIVE_PAPER_EXPERIMENT_V2','NATIVE_PAPER_EXPERIMENT_V3','NATIVE_PAPER_EXPERIMENT_V4','NATIVE_PAPER_EXPERIMENT_V5','NATIVE_PAPER_EXPERIMENT_V6'}
@@ -132,6 +186,8 @@ def configured(configuration,runtime_mode):
         or (configuration.grok_paper_entries_enabled and grok_lease is None) or not configuration.daily_research_enabled):
         raise ValueError('EXPERIMENT_REQUIRES_PAPER_LIVE_OFF_GROK_ORDERS_OFF_AND_CAPTURE')
     path,spec=load(value,allow_expired=True)
+    if spec.get('controlled_warrior_library_policy') and (configuration.grok_paper_entries_enabled or grok_lease is not None):
+        raise ValueError('CONTROLLED_WARRIOR_LIBRARY_REQUIRES_NATIVE_ONLY')
     result=PaperExperiment(path,spec);result.grok_execution=grok_lease
     return result
 
@@ -155,12 +211,21 @@ class PaperExperiment(EquityQualificationPolicy):
     def account_sizing(self):return self.spec.get('profile')==ACCOUNT_SIZING_PROFILE
 
     @property
+    def controlled_native_sizing(self):
+        return self.spec.get('controlled_native_sizing_policy')==CONTROLLED_NATIVE_SIZING_POLICY
+
+    @property
+    def controlled_warrior_library(self):
+        return self.spec.get('controlled_warrior_library_policy')==CONTROLLED_WARRIOR_LIBRARY_POLICY
+
+    @property
     def warrior_library_enabled(self):
-        return self.continuous and self.spec.get('warrior_library_policy')==WARRIOR_LIBRARY_POLICY
+        return self.controlled_warrior_library or (self.continuous and self.spec.get('warrior_library_policy')==WARRIOR_LIBRARY_POLICY)
 
     def warrior_config(self,config):
         if self.warrior_library_enabled:
             return replace(config,taxonomy_paper_execution_enabled=True,
+                taxonomy_paper_competition_enabled=self.controlled_warrior_library,
                 entry=replace(config.entry,allowed_sessions=EXTENDED_ENTRY_SESSIONS)
                     if self.spec.get('entry_sessions') else config.entry,
                 setups=replace(config.setups,allowed_setup_types=None))
@@ -211,8 +276,14 @@ class PaperExperiment(EquityQualificationPolicy):
             risk=D(str(metadata.get('risk_dollars','')))
             if (order.order_type.value!='LIMIT' or price is None or any(not v.is_finite() for v in (qty,price,stop,risk))
                 or qty<=0 or qty!=qty.to_integral_value() or not 0<stop<price or risk<=0
-                or (self.account_sizing and qty*(price-stop)>risk)
-                or (not self.account_sizing and (qty>10 or qty*price>100 or risk>1 or qty*(price-stop)>1))):return False
+                or ((self.account_sizing or self.controlled_native_sizing) and qty*(price-stop)>risk)):
+                return False
+            limits=self.spec['limits']
+            if not self.account_sizing and (qty>D(limits['maximum_quantity'])
+                    or qty*price>D(limits['maximum_position_dollars'])
+                    or risk>D(limits['maximum_initial_risk'])
+                    or qty*(price-stop)>D(limits['maximum_initial_risk'])):
+                return False
             notional=qty*price
             record=dict(trial_id=self.spec['trial_id'],request_id=order.request_id,symbol=order.symbol,
                 strategy_owner=metadata['strategy_owner'],strategy_family=metadata['strategy_family'],
@@ -223,7 +294,7 @@ class PaperExperiment(EquityQualificationPolicy):
                 duplicate=db.execute('SELECT 1 FROM attempts WHERE trial=? AND request=?',(self.spec['trial_id'],order.request_id)).fetchone()
                 rows=[] if self.account_sizing else db.execute('SELECT request,notional FROM attempts WHERE trial=?',(self.spec['trial_id'],)).fetchall()
                 if duplicate or (not self.account_sizing and
-                        (len(rows)>=50 or sum((D(row[1]) for row in rows),D(0))+notional>5000)):
+                        (len(rows)>=limits['maximum_entry_attempts'] or sum((D(row[1]) for row in rows),D(0))+notional>D(limits['maximum_total_entry_notional']))):
                     db.rollback();return False
                 if not self.active():db.rollback();return False
                 db.execute('INSERT INTO attempts VALUES (?,?,?,?)',(self.spec['trial_id'],order.request_id,str(notional),json.dumps(record)))
@@ -256,7 +327,10 @@ class PaperExperiment(EquityQualificationPolicy):
         profile=('Grok-directed Warrior; native five-cent-defense Scalper. ' if self.spec.get('profile') in GROK_CONTROL_PROFILES else 'V4 five-cent stop-defense floor; early native Warrior. ' if self.spec.get('profile')=='CENT_DEFENSE_V4' else 'V3 fill-anchored cent Scalper; early native Warrior. ' if self.spec.get('profile')=='CENT_EXECUTABLE_V3' else 'Early native Warrior; cent-pullback Scalper. ') if self.cent_early else ''
         mode='Grok WARRIOR review + directed entries/exits ON; Scalper native' if self.spec.get('profile') in GROK_CONTROL_PROFILES else 'Grok native order review ON; crypto requires its visible AI switch' if self.grok_execution else 'Grok orders OFF'
         sizing=('Native account sizing; no trial quantity, position, risk, attempt or cumulative-notional overrides; '
-            if self.account_sizing else 'Max 10 shares / $100 position / $1 modeled initial risk; 50 shared entry attempts; ')
+            if self.account_sizing else 'Native account sizing; simulator caps: 10,000 shares / $25,000 position / $100 modeled initial risk; 50 attempts / $50,000 entry notional; '
+            if self.controlled_native_sizing else 'Max 10 shares / $100 position / $1 modeled initial risk; 50 shared entry attempts; ')
+        if self.controlled_warrior_library:
+            profile+=f"Native Warrior library ({len(self.spec['families']['WARRIOR_MOMENTUM'])} entry families); "
         return ('EXPERIMENTAL PAPER: '+profile+state+'. '+sizing+'expires '+self.spec['expires_at']+'. '+mode+
                 ('. Entry sessions: PREMARKET / REGULAR / AFTER_HOURS' if self.spec.get('entry_sessions') else '')+
                 '. Position protection remains available.')

@@ -95,18 +95,25 @@ def test_pilot_ledger_also_refuses_stale_operator_sell_without_changing_default(
     finally:paper.close()
 
 
-def test_explicit_execution_recording_is_distinct_from_passive_observer(pilot,monkeypatch,tmp_path):
+def test_legacy_grok_execution_lease_cannot_become_passive_recording_authority(pilot,monkeypatch,tmp_path):
     from app.asset_modules.daily_research import DailyResearch
     from app.asset_modules.grok_execution_trial import ENV
     from app.equity_overhaul.paper_experiment import ENV as PARENT_ENV
     root,lease,_=pilot
-    monkeypatch.setenv(ENV,str(lease.path));monkeypatch.setenv(PARENT_ENV,str(root/'experiment.json'))
-    recorder=DailyResearch(configuration(),root=tmp_path/'recordings',clock=lambda:NOW)
+    monkeypatch.setenv(ENV,str(lease.path))
+    # A retired Grok execution lease is not automatically verified or
+    # attached by the native research recorder. This standalone recorder
+    # never enables Grok trading, even if the legacy lease file exists.
+    monkeypatch.delenv(PARENT_ENV,raising=False)
+    recorder=DailyResearch(replace(configuration(),grok_paper_entries_enabled=False),
+                           root=tmp_path/'recordings',clock=lambda:NOW)
     try:
         manifest=json.loads((recorder.directory/'research-manifest.json').read_text())
-        assert manifest['grok_order_review_enabled'] and manifest['automatic_grok_requests_on_operator_start']
-        assert manifest['grok_execution_trial']['trial_id']==lease.doc['trial_id']
+        assert not manifest['grok_order_review_enabled']
+        assert not manifest['automatic_grok_requests_on_operator_start']
+        assert manifest['grok_execution_trial'] is None
         assert manifest['live_trading_enabled'] is False
+        assert recorder.grok_execution is None
     finally:recorder.close()
 
 

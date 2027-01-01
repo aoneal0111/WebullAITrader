@@ -63,7 +63,7 @@ from .opportunity_engine import (
     WarriorOpportunityEngine, WarriorOpportunityState,
     WarriorOpportunityTransition,
 )
-from .risk import size_position
+from .risk import size_position, resolve_entry_quantity_cap
 from .quick_scalper import StrategyOwner, SymbolOwnershipRegistry
 from .session_risk import (
     assess_overnight_carry, entry_cutoff_reached, flatten_window_reached,
@@ -340,6 +340,7 @@ class _PaperState:
     profit_harvest_stage: int = 0
     pending_profit_harvest_role: str | None = None
     entry_fill_recorded: bool = False
+    position_strategy_observed_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,12 +405,15 @@ class WarriorForwardCaptureService:
         paper_entry_reviewer: Callable[..., object] | None = None,
         paper_entry_review_refresher: Callable[..., object] | None = None,
         observer_context_tap: object | None = None,
+        recovery_cancelled: Callable[[], bool] | None = None,
+        entry_quantity_cap: Callable[[str], int | None] | None = None,
     ) -> None:
         if observer_context_tap is not None:
             from app.asset_modules.grok_observer_runtime_tap import RuntimeContextTap
             if not isinstance(observer_context_tap,RuntimeContextTap):
                 raise TypeError('Passive RuntimeContextTap required')
         self._observer_context_tap = observer_context_tap
+        self._recovery_cancelled = recovery_cancelled
         self.store = store
         self.writer = writer
         self.config = config
@@ -433,6 +437,7 @@ class WarriorForwardCaptureService:
         self._paper_exit_fill_source = paper_exit_fill_source
         self._paper_working_entry_source = paper_working_entry_source
         self._execution_quote_source = execution_quote_source
+        self._entry_quantity_cap = entry_quantity_cap
         self._execution_permitted = execution_permitted or (lambda: True)
         self._account_refresh_source = account_refresh_source
         self._entry_value_observer = entry_value_observer
@@ -549,6 +554,7 @@ class WarriorForwardCaptureService:
         self._shadow = (
             ShadowOpportunityAnalyzer(
                 store, configuration_fingerprint=configuration_fingerprint,
+                recovery_cancelled=recovery_cancelled,
             )
             if capture_config.shadow_analysis_enabled else None
         )
@@ -870,6 +876,9 @@ class WarriorForwardCaptureService:
         symbol = observation.symbol.strip().upper()
         observer_quote = None
         downstream_clear_reason: str | None = None
+        prebridge_reasons: tuple[str, ...] = ()
+        competition_evidence = None
+        position_strategy_evidence = {}
         self._remember_latest_observation(symbol, value, account)
         with _service_stage("execution_price_path", symbol=symbol):
             self._observe_execution_price_path(value)
@@ -946,12 +955,30 @@ class WarriorForwardCaptureService:
                 and self._taxonomy_execution_bridge is not None):
             # Every selected taxonomy pattern enters BEFORE the same technical,
             # quote, account, reward, risk, Grok and ownership gates as Warrior.
-            # Retain a valid native setup when it already supplies an entry.
+            # Keep the legacy native priority outside the bounded competition profile.
             try:
-                selected = self._taxonomy_execution_bridge.select_paper_candidate(
-                    value, candidate, self.capture_config.quote_stale_after_seconds)
-                if self.runtime.technical_entry_signal(candidate) is None:
-                    candidate = selected
+                if self.config.taxonomy_paper_competition_enabled and symbol not in self._paper:
+                    candidate, competition_evidence = self._taxonomy_execution_bridge.select_competing_candidate(
+                        value, candidate, self.capture_config.quote_stale_after_seconds,
+                        runtime=self.runtime, completed=completed)
+                    candidate = _bind_decision_generation(candidate, value)
+                else:
+                    if self.config.taxonomy_paper_competition_enabled and symbol in self._paper:
+                        # The original native manager remains the sole order
+                        # owner. Sample evidence from the same discovery pass.
+                        def observe_position(batch, context):
+                            evidence = self._position_strategy_snapshot(
+                                symbol, candidate, batch, context.decision_cutoff)
+                            if evidence is not None:
+                                position_strategy_evidence.update(evidence)
+                        selected = self._taxonomy_execution_bridge.select_paper_candidate(
+                            value, candidate, self.capture_config.quote_stale_after_seconds,
+                            position_observer=observe_position)
+                    else:
+                        selected = self._taxonomy_execution_bridge.select_paper_candidate(
+                            value, candidate, self.capture_config.quote_stale_after_seconds)
+                    if self.runtime.technical_entry_signal(candidate) is None:
+                        candidate = selected
             except Exception:
                 performance_diagnostics.record_entry_funnel(symbol,
                     stage="TAXONOMY_CANDIDATE", outcome="REJECTED",
@@ -1205,11 +1232,17 @@ class WarriorForwardCaptureService:
                         # taxonomy-only setups and labels the original identity
                         # obsolete even when the fresh quote leaves it valid.
                         if (self.config.taxonomy_paper_execution_enabled
-                                and self._taxonomy_execution_bridge is not None
-                                and self.runtime.technical_entry_signal(refreshed_candidate) is None):
+                                and self._taxonomy_execution_bridge is not None):
                             try:
-                                refreshed_candidate = self._taxonomy_execution_bridge.select_paper_candidate(
-                                    refreshed_value,refreshed_candidate,entry_quote_age_limit)
+                                if self.config.taxonomy_paper_competition_enabled and symbol not in self._paper:
+                                    competition_evidence = None
+                                    refreshed_candidate, competition_evidence = self._taxonomy_execution_bridge.select_competing_candidate(
+                                        refreshed_value, refreshed_candidate, entry_quote_age_limit,
+                                        runtime=self.runtime, completed=completed)
+                                    refreshed_candidate = _bind_decision_generation(refreshed_candidate, refreshed_value)
+                                elif self.runtime.technical_entry_signal(refreshed_candidate) is None:
+                                    refreshed_candidate = self._taxonomy_execution_bridge.select_paper_candidate(
+                                        refreshed_value,refreshed_candidate,entry_quote_age_limit)
                             except Exception:
                                 performance_diagnostics.record_entry_funnel(symbol,
                                     stage="TAXONOMY_CANDIDATE",outcome="REJECTED",
@@ -1227,6 +1260,11 @@ class WarriorForwardCaptureService:
                         )
                         generation_matches = (
                             refreshed_generation == expected_generation
+                            and (not self.config.taxonomy_paper_competition_enabled
+                                 or symbol in self._paper
+                                 or (refreshed_technical is not None
+                                     and refreshed_technical.taxonomy_strategy_id == technical_signal.taxonomy_strategy_id
+                                     and refreshed_technical.setup_type == technical_signal.setup_type))
                             and self.opportunity_engine.quote_matches(
                                 symbol, expected_generation,
                             )
@@ -1626,7 +1664,9 @@ class WarriorForwardCaptureService:
         entry_value_state = assessed.status.value
         records.extend(self._evidence_records(value))
         records.append(_discovery_record(value, assessed))
-        decision_record = _decision_record(value, assessed, completed, features)
+        decision_record = _decision_record(value, assessed, completed, features,
+            competition_evidence=competition_evidence,
+            position_strategy_evidence=position_strategy_evidence or None)
         records.append(decision_record)
         if create_latched_shadow and self._latched_shadow is not None:
             records.extend(self._latched_shadow.create(
@@ -1734,6 +1774,25 @@ class WarriorForwardCaptureService:
                         lifecycle_id=lifecycle_identity(signal), **details,
                     ),
                 )
+                depth_cap = None
+                depth_wait = False
+                if not opportunity_assessment.reason_codes and self._entry_quantity_cap is not None:
+                    depth_cap = resolve_entry_quantity_cap(self._entry_quantity_cap, symbol)
+                    depth_wait = depth_cap == 0
+                    performance_diagnostics.record_entry_funnel(
+                        symbol, stage="DISPLAYED_DEPTH_SIZING",
+                        outcome="WAIT" if depth_wait else "ACCEPTED",
+                        reason="FRESH_DISPLAYED_DEPTH_UNAVAILABLE_OR_INSUFFICIENT" if depth_wait else None,
+                        displayed_depth_cap=depth_cap,
+                        timestamp=value.evaluation_timestamp or observation.timestamp,
+                    )
+                    if depth_wait:
+                        # Temporary depth uncertainty must not retire the
+                        # technical generation or acquire strategy ownership.
+                        opportunity_assessment = replace(
+                            opportunity_assessment, adaptive_result=AdaptiveOpportunityResult.WAIT,
+                            reason_codes=(OpportunityReason.EXECUTION_QUALITY_WAIT,),
+                        )
                 opportunity = self.opportunity_engine.apply_assessment(
                     opportunity_assessment
                 )
@@ -1745,7 +1804,11 @@ class WarriorForwardCaptureService:
                     # one snapshot instead of allowing serial gate churn to
                     # manufacture a different "rejection" on each tick.
                     downstream_clear_reason = "WAIT_ADAPTIVE_OPPORTUNITY"
+                    prebridge_reasons = tuple(sorted(reason.value for reason in opportunity_reasons))
                     adaptive_labels: list[str] = []
+                    if depth_wait:
+                        prebridge_reasons += ("FRESH_DISPLAYED_DEPTH_UNAVAILABLE_OR_INSUFFICIENT",)
+                        adaptive_labels.append("displayed depth")
 
                     if (
                         OpportunityReason.EXCESSIVE_CURRENT_STRUCTURE_DISPLACEMENT
@@ -1856,6 +1919,7 @@ class WarriorForwardCaptureService:
                         },
                         broker_restriction=account.broker_restriction,
                         config=self.config.risk,
+                        quantity_cap=depth_cap,
                         symbol_authorized=symbol_authorization.authorized,
                         diagnostic=lambda reason, details: performance_diagnostics.record_entry_funnel(
                             symbol, stage="RISK_AUTHORIZATION", outcome="REJECTED",
@@ -1870,6 +1934,7 @@ class WarriorForwardCaptureService:
                         timestamp=value.evaluation_timestamp or observation.timestamp,
                     )
                 elif position is not None:
+                    prebridge_reasons = tuple(code.value for code in position.reason_codes)
                     downstream_clear_reason = (
                         "CLEAR_ACCOUNT"
                         if ReasonCode.EXECUTION_NOT_ALLOWED in position.reason_codes
@@ -1904,6 +1969,7 @@ class WarriorForwardCaptureService:
                         )
                     )
                     if not ownership_acquired:
+                        prebridge_reasons = ("SYMBOL_OWNED_BY_OTHER_STRATEGY",)
                         evaluated = self.opportunity_engine.mark_authorization_evaluated(
                             symbol, generation,
                             at=value.evaluation_timestamp or observation.timestamp,
@@ -2085,6 +2151,8 @@ class WarriorForwardCaptureService:
                     stale_after=self.capture_config.quote_stale_after_seconds,
                     execution_permitted=self._execution_permitted(),
                     existing_execution_reason=existing_execution_reason,
+                    prebridge_stage=downstream_clear_reason,
+                    prebridge_reasons=prebridge_reasons,
                 )
             except Exception:
                 execution_record = None
@@ -3261,6 +3329,7 @@ class WarriorForwardCaptureService:
             broker_restriction=account.broker_restriction,
             config=self.config.risk,
             symbol_authorized=_paper_symbol_authorization(signal, account).authorized,
+            quantity_cap=resolve_entry_quantity_cap(self._entry_quantity_cap, signal.symbol),
         )
         if not position.approved:
             return
@@ -3352,6 +3421,7 @@ class WarriorForwardCaptureService:
             exposure_limit=account.exposure_limit, risk_engine_approved=account.risk_engine_approved,
             broker_restriction=account.broker_restriction, config=self.config.risk,
             symbol_authorized=_paper_symbol_authorization(signal, account).authorized,
+            quantity_cap=resolve_entry_quantity_cap(self._entry_quantity_cap, signal.symbol),
         )
         if (
             not position.approved or self._paper_entry_submitter is None
@@ -3430,6 +3500,7 @@ class WarriorForwardCaptureService:
             exposure_limit=account.exposure_limit, risk_engine_approved=account.risk_engine_approved,
             broker_restriction=account.broker_restriction, config=self.config.risk,
             symbol_authorized=_paper_symbol_authorization(signal, account).authorized,
+            quantity_cap=resolve_entry_quantity_cap(self._entry_quantity_cap, signal.symbol),
         )
         if not position.approved or self._paper_entry_submitter is None:
             return False
@@ -4887,6 +4958,33 @@ class WarriorForwardCaptureService:
         except Exception:
             # Diagnostics are strictly observational and cannot affect exits.
             return
+
+    def _position_strategy_snapshot(self, symbol, candidate, batch, cutoff):
+        """Read contemporary evidence only; never change trade ownership.
+
+        Sample at most once per five seconds per lifecycle. An explicit
+        current quantity is required: remembered remaining shares alone may
+        be stale after a stop fill or while an entry is still working.
+        """
+        state = self._paper.get(symbol)
+        if (state is None or not state.authoritative_position_seen
+                or state.remaining <= 0 or cutoff < state.signal.timestamp
+                or self._paper_position_quantity_source is None):
+            return None
+        previous = state.position_strategy_observed_at
+        if previous is not None and cutoff < previous + timedelta(seconds=5):
+            return None
+        state.position_strategy_observed_at = cutoff
+        if self._paper_position_quantity_source(symbol) != state.remaining:
+            return None
+        from .position_strategy_review import build_position_strategy_snapshot
+        return build_position_strategy_snapshot(
+            symbol=symbol, lifecycle_id=lifecycle_identity(state.signal),
+            signal=state.signal, entry_price=state.entry_price,
+            remaining=state.remaining, current_stop=state.stop, cutoff=cutoff,
+            exit_evidence=state.latest_exit_evidence,
+            native_setup=candidate.setup if candidate.timestamp <= cutoff else None,
+            batch=batch)
 
     def _capture_exit_evidence(
         self, state: _PaperState, value: PointInTimeObservation,
@@ -7086,8 +7184,63 @@ class WarriorForwardCaptureService:
         ),)
 
     def _recover(self) -> None:
+        # Historical capture can be tens of gigabytes. Keep only evidence
+        # needed for lifecycle recovery, not the complete immutable stream.
+        # Preserve all lifecycle-attributed provenance and authoritative fills.
+        retained: list[tuple[int, CaptureRecord, str | None]] = []
+        latest_transitions: dict[str, tuple[int, CaptureRecord, str | None]] = {}
+        seen_tails: dict[str, list[datetime]] = {}
+        for ordinal, (record, fingerprint) in enumerate(
+            records_with_configuration_fingerprint(
+                self.store.stream_records_for_runtime_recovery(
+                    cancelled=self._recovery_cancelled,
+                )
+            )
+        ):
+            if record.record_type is CaptureRecordType.MINUTE_BAR:
+                if fingerprint == self.configuration_fingerprint:
+                    try:
+                        timestamp = datetime.fromisoformat(
+                            record.payload["bar_timestamp"]
+                        )
+                    except (KeyError, ValueError):
+                        continue
+                    tail = seen_tails.setdefault(record.symbol, [])
+                    if timestamp not in tail:
+                        from bisect import insort
+                        insort(tail, timestamp)
+                        if len(tail) > 120:
+                            del tail[:-120]
+                continue
+            payload = record.payload
+            lifecycle = _persisted_lifecycle_id(record, payload)
+            if record.record_type is CaptureRecordType.STATE_TRANSITION:
+                if fingerprint == self.configuration_fingerprint:
+                    latest_transitions[record.symbol] = (
+                        ordinal, record, fingerprint
+                    )
+            if (
+                lifecycle is not None
+                or record.record_type in {
+                    CaptureRecordType.PAPER_FILL,
+                    CaptureRecordType.MANAGEMENT_CONTEXT,
+                    CaptureRecordType.COUNTERFACTUAL,
+                }
+            ):
+                retained.append((ordinal, record, fingerprint))
+        retained_ordinals = {ordinal for ordinal, _, _ in retained}
+        retained.extend(
+            item for item in latest_transitions.values()
+            if item[0] not in retained_ordinals
+        )
+        retained.sort(key=lambda item: item[0])
         all_attributed = tuple(
-            records_with_configuration_fingerprint(self.store.records())
+            (record, fingerprint) for _, record, fingerprint in retained
+        )
+        self._seen_bars.update(
+            (symbol, timestamp)
+            for symbol, timestamps in seen_tails.items()
+            for timestamp in timestamps
         )
         attributed = all_attributed
         if self.paper_campaign_id is not None:
@@ -7525,6 +7678,8 @@ def _prebridge_execution_gate_record(
     stale_after: Decimal,
     execution_permitted: bool,
     existing_execution_reason: PaperEntryAuthorizationReason | None = None,
+    prebridge_stage: str | None = None,
+    prebridge_reasons: tuple[str, ...] = (),
 ) -> CaptureRecord:
     """Explain a refusal/deferment before the PAPER bridge was invoked."""
 
@@ -7596,6 +7751,16 @@ def _prebridge_execution_gate_record(
         reason = PaperEntryAuthorizationReason.AUTHORIZATION_OUTCOME_UNAVAILABLE
         gates = (*gates, PaperEntryGateDecision(
             "execution_boundary_observed", False, "UNAVAILABLE", "AVAILABLE",
+        ))
+    # These are actual runtime observations, not inferred shadow reasons.
+    # They enrich the evidence without manufacturing an authorization result.
+    if prebridge_stage is not None:
+        gates = (*gates, PaperEntryGateDecision(
+            "prebridge_stage", False, _bounded_reason(prebridge_stage), "BRIDGE_REACHED",
+        ))
+    for code in tuple(dict.fromkeys(prebridge_reasons)):
+        gates = (*gates, PaperEntryGateDecision(
+            "prebridge_reason", False, _bounded_reason(code), "CLEAR",
         ))
     decision = PaperEntryAuthorizationDecision(
         result, reason, signal.symbol, lifecycle_identity(signal), gates,
@@ -7806,7 +7971,8 @@ def _bounded_reason(value: str) -> str:
     return "OTHER"
 
 
-def _decision_record(value, candidate, completed, features) -> CaptureRecord:
+def _decision_record(value, candidate, completed, features, *, competition_evidence=None,
+                     position_strategy_evidence=None) -> CaptureRecord:
     from .setup_diagnostics import production_setup_diagnostics
 
     observation = value.observation
@@ -7885,6 +8051,10 @@ def _decision_record(value, candidate, completed, features) -> CaptureRecord:
             item.as_payload() for item in production_setup_diagnostics(completed)
         ),
     }
+    if competition_evidence is not None:
+        payload["strategy_competition"] = competition_evidence
+    if position_strategy_evidence is not None:
+        payload["position_strategy_observation"] = position_strategy_evidence
     return CaptureRecord.create(CaptureRecordType.DECISION, candidate.symbol,
                                 candidate.timestamp, payload)
 

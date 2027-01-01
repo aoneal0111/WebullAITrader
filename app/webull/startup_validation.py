@@ -17,6 +17,7 @@ class TradingProbeState(StrEnum):
     FAILED = "FAILED"
     ENABLED = "ENABLED"
     DISABLED = "DISABLED"
+    READ_ONLY = "READ_ONLY"
     NOT_TESTED = "NOT_TESTED"
 
 
@@ -37,7 +38,7 @@ class TradingProbeResult:
             and self.account is TradingProbeState.CONNECTED
             and self.buying_power is TradingProbeState.OK
             and self.positions is TradingProbeState.OK
-            and self.paper_trading is TradingProbeState.ENABLED
+            and self.paper_trading in {TradingProbeState.ENABLED, TradingProbeState.READ_ONLY}
         )
 
 
@@ -65,10 +66,17 @@ class RuntimeStartupValidator:
         broker: object,
         trading: TradingConfiguration,
         market_data_probe: object,
+        *,
+        paper_observation_only: bool = False,
     ) -> None:
         self._broker = broker
         self._trading = trading
         self._market_data_probe = market_data_probe
+        if type(paper_observation_only) is not bool:
+            raise ValueError("paper_observation_only must be boolean")
+        if paper_observation_only and trading.environment.value != "PAPER":
+            raise ValueError("observation-only desktop trading requires PAPER")
+        self._paper_observation_only = paper_observation_only
 
     def run(self) -> StartupValidationResult:
         trading = self._validate_trading()
@@ -116,7 +124,8 @@ class RuntimeStartupValidator:
             TradingProbeState.CONNECTED if account_ok else TradingProbeState.FAILED,
             TradingProbeState.OK if buying_power_ok else TradingProbeState.FAILED,
             TradingProbeState.OK if positions_ok else TradingProbeState.FAILED,
-            TradingProbeState.ENABLED if paper_enabled else TradingProbeState.DISABLED,
+            (TradingProbeState.READ_ONLY if self._paper_observation_only
+             else TradingProbeState.ENABLED if paper_enabled else TradingProbeState.DISABLED),
         )
 
 

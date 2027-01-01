@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from statistics import fmean
+from statistics import median
 from time import perf_counter
 
 import pytest
@@ -63,7 +63,7 @@ def test_complete_history_does_not_affect_observation_cost(tmp_path) -> None:
     journal = PaperTradeExperimentJournal(tmp_path / "complete-history.sqlite3")
     _seed_rows(journal, start=0, count=25, active=True)
     prior = 0
-    means = []
+    medians = []
     for size in (100, 500, 1000, 2500, 5000, 10000, 25000, 50000):
         _seed_rows(
             journal, start=100000 + prior, count=size - prior, active=False
@@ -74,8 +74,10 @@ def test_complete_history_does_not_affect_observation_cost(tmp_path) -> None:
             started = perf_counter()
             journal.observe_price("SCALE", T0 + timedelta(seconds=30), 5)
             samples.append((perf_counter() - started) * 1000)
-        means.append(fmean(samples))
-    assert max(means) < max(1.0, min(means) * 5)
+        # Median rejects scheduler/SQLite checkpoint stalls on shared CI hosts;
+        # the test still detects a sustained increase across 50k history rows.
+        medians.append(median(samples))
+    assert max(medians) < max(1.0, min(medians) * 5)
     assert journal.completeness_snapshot()["active_candidate_count"] == 25
 
 

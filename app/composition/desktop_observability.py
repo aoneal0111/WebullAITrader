@@ -89,7 +89,7 @@ def create_desktop_memory_observability(
                 adaptive_entry_research_observer, "_worker"
             ),
             "crypto_research": crypto_research_runtime.memory_metrics,
-            "paper_order_book": paper_order_book.memory_metrics,
+            "paper_order_book": lambda: optional_metrics(paper_order_book),
             "order_projection": runtime_projections.order_projection.memory_metrics,
             "position_projection": (
                 runtime_projections.position_projection.memory_metrics

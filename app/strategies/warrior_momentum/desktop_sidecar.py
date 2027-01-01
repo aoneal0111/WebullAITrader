@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import insort
+from contextlib import closing
 from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -12,7 +13,7 @@ from hashlib import sha256
 import logging
 from pathlib import Path
 import re
-from threading import Lock, RLock
+from threading import Event, Lock, RLock
 from time import monotonic, perf_counter
 from typing import Callable, Iterable
 
@@ -309,6 +310,7 @@ class WarriorDesktopSidecar:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         paper_order_source: Callable[[str], object] | None = None,
         paper_acknowledgement_adopter: Callable[..., bool] | None = None,
+        entry_quantity_cap: Callable[[str], int | None] | None = None,
         observer_context_tap: object | None = None,
     ) -> None:
         self._observer_context_tap = observer_context_tap
@@ -339,6 +341,7 @@ class WarriorDesktopSidecar:
         self._paper_exit_fill_source = paper_exit_fill_source
         self._paper_working_entry_source = paper_working_entry_source
         self._execution_quote_source = execution_quote_source
+        self._entry_quantity_cap = entry_quantity_cap
         self._order_flow = OrderFlowPollingService(order_flow_client)
         self._research_observer = research_observer
         self._entry_value_observer = entry_value_observer
@@ -361,6 +364,7 @@ class WarriorDesktopSidecar:
         # evaluation worker is the sole writer of the mutable candidate
         # projection; GUI readers take only short copy-out sections.
         self._processing_lock = Lock()
+        self._bar_recovery_cancel = Event()
         self._adapter: MarketEventScannerAdapter | None = None
         self._scanner_decision_source: Callable[[str], object | None] | None = None
         self._scanner_ranked_source: Callable[[str], bool] | None = None
@@ -722,6 +726,9 @@ class WarriorDesktopSidecar:
                 return  # Complete Stop before opening a new session.
             self._entry_revocation_reason = None
             self._accept_execution = False
+            # Clear cancellation only when a new lifecycle is accepted under
+            # the same lock used by STOP to revoke execution.
+            self._bar_recovery_cancel.clear()
             self._health = WarriorCaptureHealth.STARTING
             if environment:
                 self.environment = environment.strip().upper()
@@ -740,16 +747,29 @@ class WarriorDesktopSidecar:
                 )
                 if callable(intelligence_start):
                     intelligence_start(self.environment)
-                self._store = ForwardCaptureStore(self.storage_path)
+                stage_started = perf_counter()
+                try:
+                    self._store = ForwardCaptureStore(self.storage_path)
+                finally:
+                    performance_diagnostics.record_component_duration(
+                        "warrior.startup.capture_store_open",
+                        (perf_counter() - stage_started) * 1000,
+                    )
+                stage_started = perf_counter()
                 self._writer = ForwardCaptureWriter(
                     self._store, capacity=self.capture_config.queue_capacity,
                     batch_size=self.capture_config.batch_size,
                     flush_interval_seconds=self.capture_config.flush_interval_seconds,
                     configuration_fingerprint=self.configuration_fingerprint,
                 )
+                performance_diagnostics.record_component_duration(
+                    "warrior.startup.capture_writer_create",
+                    (perf_counter() - stage_started) * 1000,
+                )
                 if self._grok_native_producer is not None and (
                         self.environment != "PAPER" or self._grok_native_producer.review._closed):
                     raise ValueError("Bind a fresh PAPER native producer before starting")
+                stage_started = perf_counter()
                 self._service = WarriorForwardCaptureService(
                     self._store, self._writer, self.strategy_config,
                     self.capture_config,
@@ -768,6 +788,7 @@ class WarriorDesktopSidecar:
                     paper_exit_fill_source=self._paper_exit_fill_source,
                     paper_working_entry_source=self._paper_working_entry_source,
                     execution_quote_source=self._execution_quote_source,
+                    entry_quantity_cap=self._entry_quantity_cap,
                     execution_permitted=lambda: self._accept_execution,
                     account_refresh_source=self._account_source,
                     entry_value_observer=getattr(
@@ -790,6 +811,11 @@ class WarriorDesktopSidecar:
                     async_observation_records=self._async_observation_records,
                     async_decision_intelligence=self._async_decision_intelligence,
                     strategy_ownership=self._strategy_ownership,
+                    recovery_cancelled=self._bar_recovery_cancel.is_set,
+                )
+                performance_diagnostics.record_component_duration(
+                    "warrior.startup.forward_service_create",
+                    (perf_counter() - stage_started) * 1000,
                 )
                 if self._execution_recovery_orders:
                     self._service.restore_execution_lifecycles(
@@ -809,12 +835,17 @@ class WarriorDesktopSidecar:
                     f"{self.configuration_fingerprint}|{self.environment}|{now.isoformat()}".encode()
                 ).hexdigest()
                 self._writer.submit(self._session_record("START", now))
+                stage_started = perf_counter()
                 self._report_worker = self._report_worker_factory(
                     self._store,
                     report_sink=self._accept_report,
                     failure_sink=self._record_report_failure,
                 )
                 self._request_report_refresh(now.astimezone(EASTERN).date())
+                performance_diagnostics.record_component_duration(
+                    "warrior.startup.report_worker_launch",
+                    (perf_counter() - stage_started) * 1000,
+                )
                 performance_diagnostics.set_diagnostic_sink(
                     self._persist_latency_diagnostic
                 )
@@ -869,6 +900,8 @@ class WarriorDesktopSidecar:
                         pass
 
     def stop(self) -> None:
+        # Signal recovery cancellation before waiting on its processing lock.
+        self._bar_recovery_cancel.set()
         with self._lock:
             self._entry_revocation_reason = self._entry_revocation_reason or "STOP_REQUESTED"
             self._accept_execution = False
@@ -932,7 +965,9 @@ class WarriorDesktopSidecar:
                 self._request_report_refresh(
                     now.astimezone(EASTERN).date(), persist=True
                 )
-                if not report_worker.close(timeout_seconds=5.0):
+                if not report_worker.close(
+                    timeout_seconds=5.0, final_drain_seconds=5.0,
+                ):
                     # The worker may still persist the final report. Keep its
                     # writer/service ownership until a subsequent Stop drains
                     # it; do not advertise a clean stop or allow a new session.
@@ -2154,24 +2189,29 @@ class WarriorDesktopSidecar:
 
     def _restore_bars(self) -> None:
         assert self._store is not None
-        records = (
-            record for record, fingerprint in records_with_configuration_fingerprint(
-                self._store.records_for_bar_recovery()
-            ) if fingerprint == self.configuration_fingerprint
-            and record.record_type is CaptureRecordType.MINUTE_BAR
-        )
-        for record in records:
-            payload = record.payload
-            bar = MinuteBar(
-                record.symbol, datetime.fromisoformat(payload["bar_timestamp"]),
-                Decimal(payload["open"]), Decimal(payload["high"]),
-                Decimal(payload["low"]), Decimal(payload["close"]),
-                Decimal(payload["volume"]),
-            )
-            values = self._bars.setdefault(record.symbol, [])
-            insort(values, bar, key=lambda item: item.timestamp)
-            if len(values) > 120:
-                del values[:-120]
+        # Explicitly close the generator on cancellation or decoding failure,
+        # releasing the SQLite reader before STOP attempts teardown.
+        with closing(self._store.records_for_bar_recovery(
+            cancelled=self._bar_recovery_cancel.is_set,
+        )) as source:
+            for record, fingerprint in records_with_configuration_fingerprint(source):
+                if self._bar_recovery_cancel.is_set():
+                    raise RuntimeError("Warrior bar recovery cancelled")
+                if fingerprint != self.configuration_fingerprint or (
+                    record.record_type is not CaptureRecordType.MINUTE_BAR
+                ):
+                    continue
+                payload = record.payload
+                bar = MinuteBar(
+                    record.symbol, datetime.fromisoformat(payload["bar_timestamp"]),
+                    Decimal(payload["open"]), Decimal(payload["high"]),
+                    Decimal(payload["low"]), Decimal(payload["close"]),
+                    Decimal(payload["volume"]),
+                )
+                values = self._bars.setdefault(record.symbol, [])
+                insort(values, bar, key=lambda item: item.timestamp)
+                if len(values) > 120:
+                    del values[:-120]
 
     def _session_record(self, action: str, now: datetime) -> CaptureRecord:
         metrics = None if self._writer is None else self._writer.metrics()

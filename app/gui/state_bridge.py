@@ -44,6 +44,7 @@ class QtStateBridge(QObject):
         self._latest_state: ApplicationState | None = None
         self._last_revision = -1
         self._last_flush_at = perf_counter()
+        self._last_heartbeat_at = self._last_flush_at
         self._last_log_at = self._last_flush_at
         self._listener_id = state_store.subscribe(self._forward_state)
         self._timer = QTimer(self)
@@ -67,6 +68,16 @@ class QtStateBridge(QObject):
         self._diagnostics.set_pending_gui_updates(1)
 
     def _flush(self) -> None:
+        # Record every Qt timer delivery, even when no new market/state
+        # snapshot arrived. Quiet markets must not look like GUI starvation.
+        tick = perf_counter()
+        heartbeat_interval = tick - self._last_heartbeat_at
+        self._last_heartbeat_at = tick
+        self._diagnostics.record_component_duration(
+            "gui.event_loop_heartbeat",
+            heartbeat_interval * 1000.0,
+            event_type="GUI_REFRESH",
+        )
         lock_started = perf_counter()
         self._lock.acquire()
         self._diagnostics.record_component_duration(
@@ -85,15 +96,6 @@ class QtStateBridge(QObject):
 
         started = perf_counter()
         interval = started - self._last_flush_at
-        # This interval is the operator-visible Qt event-loop heartbeat.  It
-        # is intentionally diagnostic-only and records scheduling delay, not
-        # widget work, so tab-switch starvation is distinguishable from a
-        # slow presenter.
-        self._diagnostics.record_component_duration(
-            "gui.event_loop_heartbeat",
-            interval * 1000.0,
-            event_type="GUI_REFRESH",
-        )
         self.state_changed.emit(state)
         duration_ms = (perf_counter() - started) * 1000.0
         self._last_flush_at = started

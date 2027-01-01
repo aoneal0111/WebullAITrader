@@ -38,7 +38,7 @@ from .quick_scalper import (
     QuickScalper, QuickScalperConfig, ScalpDecision, StrategyOwner,
     SymbolOwnershipRegistry,
 )
-from .risk import size_execution_position
+from .risk import size_execution_position, resolve_entry_quantity_cap
 
 ZERO = Decimal("0")
 OWNER = StrategyOwner.QUICK_SCALPER.value
@@ -157,6 +157,7 @@ class QuickScalperPaperRuntimeAdapter:
         position_quantity_source: Callable[[str], Decimal],
         execution_quote_source: Callable[[str], ExecutionQuoteSnapshot | None],
         risk_config: RiskConfig = RiskConfig(),
+        entry_quantity_cap: Callable[[str], int | None] | None = None,
         live_trading_enabled: bool = False, environment: str = "PAPER",
         engine: WarriorOpportunityEngine | None = None,
         ownership: SymbolOwnershipRegistry | None = None,
@@ -179,6 +180,7 @@ class QuickScalperPaperRuntimeAdapter:
         self.position_quantity_source = position_quantity_source
         self.execution_quote_source = execution_quote_source
         self.risk_config = risk_config
+        self._entry_quantity_cap = entry_quantity_cap
         self.live_trading_enabled = bool(live_trading_enabled)
         self.environment = str(environment).strip().upper()
         self.engine = engine or WarriorOpportunityEngine()
@@ -809,6 +811,7 @@ class QuickScalperPaperRuntimeAdapter:
             risk_engine_approved=account.risk_engine_approved,
             broker_restriction=account.broker_restriction,
             config=self.risk_config,
+            quantity_cap=resolve_entry_quantity_cap(self._entry_quantity_cap, refreshed.symbol),
             diagnostic=self._risk_diagnostic,
         )
         if not sized.approved:

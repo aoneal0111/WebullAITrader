@@ -316,8 +316,12 @@ class WarriorMomentumConfig:
     observability_session_id: str | None = field(default=None, repr=False)
     adaptive_context_enabled: bool = False
     taxonomy_paper_execution_enabled: bool = False
+    # Opt-in bounded local PAPER strategy competition, never a live permission.
+    taxonomy_paper_competition_enabled: bool = False
 
     def __post_init__(self) -> None:
+        if self.taxonomy_paper_competition_enabled and not self.taxonomy_paper_execution_enabled:
+            raise ValueError("PAPER strategy competition requires the native taxonomy library")
         if self.live_execution_enabled:
             raise ValueError("WARRIOR_MOMENTUM_V1 is paper/replay only")
         if self.observability_enabled:

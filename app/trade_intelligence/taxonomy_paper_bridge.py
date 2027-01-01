@@ -14,6 +14,7 @@ from app.opportunity_discovery import (
     TaxonomyEpisodeRecovery,
 )
 from app.performance_diagnostics import performance_diagnostics
+from app.trade_intelligence.competition_capture import freeze_adapted_plan
 
 
 class TaxonomyPaperExecutionBridge:
@@ -25,7 +26,7 @@ class TaxonomyPaperExecutionBridge:
         self.discovery = MultiStrategyDiscoveryEngine()
         self.discovery._taxonomy_episodes.restore(recovery)
 
-    def select_paper_candidate(self, value, candidate, stale_after):
+    def select_paper_candidate(self, value, candidate, stale_after, *, position_observer=None):
         """Select implemented geometry, without claiming an order or cached quote.
 
         Rule completion uses the native 90/65 triggered/forming score scale.
@@ -37,6 +38,13 @@ class TaxonomyPaperExecutionBridge:
         context, premarket = _discovery_context(value)
         _record_premarket_context(value, premarket)
         batch = self.discovery.observe(context)
+        # Share the same point-in-time discovery pass. Observation failures
+        # must never change the existing candidate selection.
+        if position_observer is not None:
+            try:
+                position_observer(batch, context)
+            except Exception:
+                pass
         # Re-evaluate only current detections; a previous DETECTED membership
         # retained for research overlap history must never authorize a new buy.
         current = normalize_detections(tuple(item for item in batch.lifecycle_detections
@@ -60,6 +68,112 @@ class TaxonomyPaperExecutionBridge:
                     execution_identity=result.candidate.execution_identity)
                 return replace(candidate, setup=setup)
         return candidate
+
+    def select_competing_candidate(self, value, candidate, stale_after, *, runtime, completed):
+        """Compare all *current* triggered taxonomy members and the native setup.
+
+        No episode is claimed and no order authority is acquired here. A
+        rejected candidate cannot displace a usable candidate merely because
+        it was encountered first. Canonical execution checks still run once
+        for the chosen candidate, including renewed quote generation checks.
+        """
+        from app.opportunity_discovery import DetectionState, normalize_detections
+        from app.strategies.warrior_momentum.adaptive_exit import adapt_initial_stop
+        from app.momentum_scanner.models import ExecutionQuality
+        from app.strategies.warrior_momentum.strategy_competition import compare_geometry
+
+        context, premarket = _discovery_context(value)
+        _record_premarket_context(value, premarket)
+        batch = self.discovery.observe(context)
+        current = normalize_detections(tuple(item for item in batch.lifecycle_detections
+            if item.state is DetectionState.DETECTED))
+        proposals = [candidate]
+        for opportunity in current:
+            for item in opportunity.memberships:
+                # A single-member view preserves the same structural episode
+                # identity, but prevents the adapter's tie priority from hiding
+                # the geometry of another currently triggered member.
+                single = replace(opportunity, memberships=(item,), primary_strategy_id=item.strategy_id)
+                result = self.adapter.adapt(single, strategy_scores={item.strategy_id: Decimal("90")},
+                    observed_at=value.evaluation_timestamp or value.observation.timestamp,
+                    freshness_max_age=timedelta(seconds=float(stale_after)),
+                    freshness_authority=value.quote_provenance,
+                    spread_percent=candidate.spread_percent, dollar_volume=candidate.dollar_volume,
+                    claim_identity=False)
+                if result.candidate is None or result.candidate.formation_state is not DetectionState.DETECTED:
+                    continue
+                setup = replace(result.candidate.as_warrior_setup(),
+                    taxonomy_strategy_memberships=tuple(m.strategy_id for m in opportunity.memberships))
+                proposals.append(replace(candidate, setup=setup))
+                if len(proposals) > 64:
+                    raise ValueError("STRATEGY_COMPETITION_PROPOSAL_BOUND")
+
+        # Every alternative starts from an isolated snapshot of the rolling
+        # adaptive history. No comparison counts as another market observation.
+        ranked = []
+        evaluations = []
+        technically_ready = []
+        obs = value.observation
+        for index, proposal in enumerate(proposals):
+            setup = proposal.setup
+            if setup is None:
+                continue
+            family = setup.taxonomy_strategy_id or setup.setup_type.value
+            preview = runtime.fork_entry_preview(proposal)
+            strict_ready = preview.entry_signal(proposal) is not None
+            signal = preview.technical_entry_signal(proposal)
+            evaluation = dict(strategy=family, source="NATIVE" if index == 0 else "TAXONOMY",
+                              structural_trigger=setup.trigger, structural_stop=setup.stop_price,
+                              technical_signal=signal is not None, selected=False)
+            evaluations.append(evaluation)
+            if signal is None:
+                evaluation["reasons"] = ("TECHNICAL_SIGNAL_UNAVAILABLE",)
+                continue
+            technically_ready.append((index, proposal, evaluation))
+            plan = adapt_initial_stop(signal, completed, spread_percent=proposal.spread_percent,
+                config=runtime.config.trade_management,
+                maximum_risk_per_share=runtime.config.entry.maximum_risk_per_share)
+            comparison = compare_geometry(bid=obs.bid, ask=obs.ask,
+                trigger=plan.structural_entry_trigger or plan.entry_trigger, stop=plan.stop_price,
+                targets=plan.target_levels,
+                maximum_displacement_percent=preview.execution_displacement_percent(proposal),
+                minimum_first_r=runtime.config.entry.minimum_remaining_first_target_r,
+                minimum_final_r=runtime.config.entry.minimum_remaining_final_target_r)
+            reasons = list(comparison.reasons)
+            if proposal.execution_quality in {ExecutionQuality.POOR, ExecutionQuality.TEMPORARILY_BLOCKED}:
+                reasons.append("EXECUTION_QUALITY_WAIT")
+            evaluation.update(strict_ready=strict_ready, first_target_r=comparison.first_target_r,
+                final_target_r=comparison.final_target_r, displacement_percent=comparison.displacement_percent,
+                reasons=tuple(reasons),
+                adapted_plan=freeze_adapted_plan(plan))
+            if comparison.eligible and not reasons:
+                # Prefer an immediately strict-ready proposal, then risk-adjusted
+                # remaining reward. A native tie retains its identity.
+                ranked.append((comparison.ranking_key(strict_ready=strict_ready,setup_score=plan.setup_score),
+                               -index, proposal, evaluation))
+
+        selected = candidate
+        winner = None
+        if ranked:
+            _, _, selected, winner = max(ranked, key=lambda item: (item[0],item[1]))
+        elif technically_ready:
+            # Preserve a valid technical generation for quote/reward repair;
+            # this fallback is NOT an execution-ready claim.
+            _, selected, winner = technically_ready[0]
+        if winner is not None:
+            winner["selected"] = True
+        evidence = dict(policy="CONTROLLED_PAPER_GEOMETRY_COMPETITION_V1",
+            winner=None if winner is None else winner["strategy"],
+            result="GEOMETRY_RANKED" if ranked else "TECHNICAL_FALLBACK" if winner else "NO_TECHNICAL_CANDIDATE",
+            bid=obs.bid, ask=obs.ask, candidates=tuple(evaluations),
+            authority="OBSERVATION_ONLY")
+        performance_diagnostics.record_strategy_selection(symbol=candidate.symbol,
+            strategies_evaluated=tuple(item["strategy"] for item in evaluations),
+            selected_execution_strategy=evidence["winner"],
+            composition_outcome=evidence["result"],
+            selection_scoring="REMAINING_REWARD_GEOMETRY_NOT_WIN_PROBABILITY",
+            strategy_evaluations=tuple(evaluations))
+        return selected, evidence
 
     def evaluate(self, value, legacy_candidate, legacy_signal, stale, runtime, stale_after):
         if stale:
@@ -156,7 +270,8 @@ def _discovery_context(value):
     # deriving a reference from a silently truncated session.
     premarket_complete = len(premarket) <= 64
     if premarket_complete:
-        bars = premarket + regular[-max(0, 64 - len(premarket)):]
+        remaining = 64 - len(premarket)
+        bars = premarket + (regular[-remaining:] if remaining else ())
         bars = tuple(sorted(bars, key=lambda item: item.completed_at))
     else:
         bars = regular[-64:]

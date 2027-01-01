@@ -83,11 +83,43 @@ def entry_valid_until(order: PaperOrder) -> datetime | None:
     return expiry
 
 
+def regular_close_entry_window(at: datetime, buffer_seconds: int) -> tuple[str | None, datetime | None]:
+    """Return rejection and pre-close expiry using the exchange calendar.
+
+    Applies only when an explicit controlled profile supplies a buffer.
+    The pre-close deadline is persisted for accepted BUYs so unfilled entry
+    authority cannot carry through the transition. After the buffer, normal
+    admission still applies; this function does not authorize extended hours.
+    """
+    if not buffer_seconds:
+        return None, None
+    try:
+        if at.utcoffset() is None:
+            raise ValueError("aware entry clock required")
+        local = at.astimezone(EASTERN)
+        schedule = trading_day_schedule(local)
+        if schedule is None:
+            return "PAPER_ENTRY_CLOSE_CALENDAR_UNAVAILABLE", at
+        close = schedule.market_close
+        buffer = timedelta(seconds=buffer_seconds)
+        deadline = close - buffer
+        if local < deadline:
+            return None, deadline
+        if local < close + buffer:
+            return "PAPER_ENTRY_REGULAR_CLOSE_BUFFER", at
+        return None, None
+    except Exception:
+        # Calendar failures deny new entry exposure, not long management.
+        return "PAPER_ENTRY_CLOSE_CALENDAR_UNAVAILABLE", at
+
+
 def temporal_terminal_reason(
     order: PaperOrder,
     *,
     evaluated_at: datetime,
     long_position_quantity: Decimal,
+    regular_close_entry_buffer_seconds: int = 0,
+    market_timestamp: datetime | None = None,
 ) -> OrderTerminalReason | None:
     """Return the terminal reason due before matching, if any.
 
@@ -104,6 +136,17 @@ def temporal_terminal_reason(
         return None
     if evaluated_at.tzinfo is None or evaluated_at.utcoffset() is None:
         raise ValueError("evaluated_at must be timezone-aware")
+
+    if order.side is OrderSide.BUY and regular_close_entry_buffer_seconds:
+        # Compare the original authority and the local processing clock.
+        # A market quote from across the boundary cannot fill a pre-close
+        # entry even when that quote arrives before the local clock catches up.
+        guard_at = max(evaluated_at, market_timestamp) if market_timestamp is not None else evaluated_at
+        original_reason, deadline = regular_close_entry_window(
+            order.created_at, regular_close_entry_buffer_seconds)
+        current_reason, _ = regular_close_entry_window(guard_at, regular_close_entry_buffer_seconds)
+        if original_reason or current_reason or (deadline is not None and guard_at >= deadline):
+            return OrderTerminalReason.ENTRY_STALE
 
     preserves_long_management = (
         order.side is OrderSide.SELL
@@ -131,4 +174,5 @@ __all__ = [
     "entry_valid_until",
     "is_autonomous_warrior_entry",
     "temporal_terminal_reason",
+    "regular_close_entry_window",
 ]

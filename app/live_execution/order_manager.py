@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import datetime
 
 from app.broker_protocol.protocol import Broker
-from app.broker_protocol.models import BrokerFill,BrokerOrderStatus as LiveOrderStatus
+from app.broker_protocol.models import BrokerFill, BrokerOrder, BrokerOrderStatus as LiveOrderStatus
 from app.authorization.models import ValidatedExecutionIntent
 from app.authorization.registry import AuthorizationRegistry,consume
 from app.live_execution.events import ExecutionEventLog, ExecutionEventType, append_event
@@ -33,13 +33,16 @@ def submit(intent: ValidatedExecutionIntent, broker: Broker, state: LocalPortfol
         durable_journal.transition(mutation_id,MutationState.PREPARED,MutationState.AUTHORIZED,timestamp)
         durable_journal.transition(mutation_id,MutationState.AUTHORIZED,MutationState.DISPATCHING,timestamp)
     response = broker.submit_order(request)
-    if durable_journal is not None:
-        durable_journal.transition(mutation_id,MutationState.DISPATCHING,MutationState.ACKNOWLEDGED,
-                                   timestamp,response.broker_order_id)
+    # An invalid/mismatched response leaves the journal DISPATCHING for
+    # reconciliation, rather than durably certifying a failed acknowledgement.
     local = _apply_broker_order(local, response, timestamp)
     log = append_event(log, _event_for_status(local.status), request.client_order_id, timestamp,
                        (("broker_order_id", response.broker_order_id),))
-    return upsert_order(state, local), log
+    updated_state = upsert_order(state, local)
+    if durable_journal is not None:
+        durable_journal.transition(mutation_id,MutationState.DISPATCHING,MutationState.ACKNOWLEDGED,
+                                   timestamp,response.broker_order_id)
+    return updated_state, log
 
 
 def cancel(client_order_id:str,validated_intent:ValidatedExecutionIntent,broker:Broker,
@@ -56,10 +59,14 @@ def cancel(client_order_id:str,validated_intent:ValidatedExecutionIntent,broker:
         durable_journal.transition(mutation_id,MutationState.PREPARED,MutationState.AUTHORIZED,timestamp)
         durable_journal.transition(mutation_id,MutationState.AUTHORIZED,MutationState.DISPATCHING,timestamp)
     response = broker.cancel_order(client_order_id)
-    if durable_journal is not None:durable_journal.transition(mutation_id,MutationState.DISPATCHING,MutationState.ACKNOWLEDGED,timestamp,response.broker_order_id)
     updated = _apply_broker_order(local, response, timestamp)
     if updated.status is not LiveOrderStatus.CANCELLED: raise ValueError("broker did not confirm cancellation")
-    return upsert_order(state, updated), append_event(log, ExecutionEventType.CANCELLED, client_order_id, timestamp)
+    if local.broker_order_id != response.broker_order_id:
+        raise ValueError("broker cancellation order identity mismatch")
+    updated_state = upsert_order(state, updated)
+    updated_log = append_event(log, ExecutionEventType.CANCELLED, client_order_id, timestamp)
+    if durable_journal is not None:durable_journal.transition(mutation_id,MutationState.DISPATCHING,MutationState.ACKNOWLEDGED,timestamp,response.broker_order_id)
+    return updated_state, updated_log
 
 
 def replace_order(replacement: ReplacementRequest, broker: Broker, state: LocalPortfolioState,
@@ -84,10 +91,11 @@ def replace_order(replacement: ReplacementRequest, broker: Broker, state: LocalP
         durable_journal.transition(mutation_id,MutationState.PREPARED,MutationState.AUTHORIZED,timestamp)
         durable_journal.transition(mutation_id,MutationState.AUTHORIZED,MutationState.DISPATCHING,timestamp)
     response = broker.replace_order(replacement.client_order_id, request)
-    if durable_journal is not None:durable_journal.transition(mutation_id,MutationState.DISPATCHING,MutationState.ACKNOWLEDGED,timestamp,response.broker_order_id)
     updated = _apply_broker_order(replace(local, request=request), response, timestamp)
-    return upsert_order(state, updated), append_event(log, ExecutionEventType.REPLACED,
-                                                       replacement.client_order_id, timestamp)
+    updated_state = upsert_order(state, updated)
+    updated_log = append_event(log, ExecutionEventType.REPLACED, replacement.client_order_id, timestamp)
+    if durable_journal is not None:durable_journal.transition(mutation_id,MutationState.DISPATCHING,MutationState.ACKNOWLEDGED,timestamp,response.broker_order_id)
+    return updated_state, updated_log
 
 
 def reconcile_fills(state: LocalPortfolioState, fills: tuple[BrokerFill, ...], log: ExecutionEventLog):
@@ -106,7 +114,17 @@ def reconcile_fills(state: LocalPortfolioState, fills: tuple[BrokerFill, ...], l
 
 
 def _apply_broker_order(local, response, timestamp):
+    if (not isinstance(response, BrokerOrder)
+            or type(response.broker_order_id) is not str
+            or not response.broker_order_id
+            or response.broker_order_id != response.broker_order_id.strip()):
+        raise ValueError("broker order response is unverified")
     if response.client_order_id != local.request.client_order_id: raise ValueError("broker client order ID mismatch")
+    if (response.symbol.upper() != local.request.symbol.upper()
+            or any(getattr(response, field) != getattr(local.request, field) for field in (
+                "side", "order_type", "quantity", "limit_price", "stop_price", "time_in_force",
+            ))):
+        raise ValueError("broker order response geometry mismatch")
     local = replace(local, broker_order_id=response.broker_order_id)
     return transition(local, response.status, timestamp)
 

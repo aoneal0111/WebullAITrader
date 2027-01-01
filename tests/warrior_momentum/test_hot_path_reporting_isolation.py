@@ -74,7 +74,7 @@ class _RequestOnlyWorker:
         self.requests.append((trading_date, kwargs))
         return len(self.requests)
 
-    def close(self, *, timeout_seconds=5.0):
+    def close(self, *, timeout_seconds=5.0, final_drain_seconds=5.0):
         self.closed = True
         return True
 
@@ -88,7 +88,7 @@ def test_report_timeout_retains_capture_ownership_and_refuses_restart_until_drai
     class PendingWorker(_RequestOnlyWorker):
         ready = False
 
-        def close(self, *, timeout_seconds=5.0):
+        def close(self, *, timeout_seconds=5.0, final_drain_seconds=5.0):
             self.closed = self.ready
             return self.closed
 

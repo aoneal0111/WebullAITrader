@@ -4,7 +4,8 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
 from app.gui.models import (ActivityEntry, ActivitySnapshot, PositionsSnapshot, PositionManagementRow,
-    OrdersSnapshot, PortfolioDashboardSnapshot, WatchlistSnapshot, WatchlistRow)
+    OrdersSnapshot, PortfolioDashboardSnapshot, WatchlistSnapshot, WatchlistRow,
+    DecisionRow, DecisionDetail, DecisionsSnapshot)
 from app.read_models.orders import OrderReadModel, OrdersReadModelSnapshot
 
 
@@ -41,6 +42,29 @@ def stamp(value):
     except (ValueError,TypeError):return None
 
 
+def crypto_order_status(item, *, working):
+    """Keep native working and historical order facts separate from signals."""
+    raw=text(item.get('status')).strip().upper().replace(' ', '_')
+    filled, amount, remaining=(number(item.get(key)) for key in ('filled','amount','remaining'))
+    if working:
+        return 'PARTIALLY_FILLED' if filled is not None and remaining is not None and filled>0 and remaining>0 else 'WORKING'
+    if raw in {'CANCELED','CANCELLED'}:return 'CANCELLED'
+    if raw in {'EXPIRED','REJECTED','FAILED','FILLED'}:return raw
+    if raw=='CLOSED':
+        return ('FILLED' if filled is not None and amount is not None and amount>0 and filled==amount
+                and (remaining is None or remaining==0) else 'CLOSED')
+    # A nonworking ledger record with an unknown or conflicting raw status
+    # must never be presented as an active order or an invented fill.
+    return 'NOT WORKING'
+
+
+def crypto_order_time(item):
+    for key, label in (('order_update_date','updated'),('order_filled_date','fill recorded'),('order_date','created')):
+        at=stamp(item.get(key))
+        if at is not None:return at,label
+    return None,'unavailable'
+
+
 @dataclass(frozen=True)
 class MarketView:
     notice:str
@@ -54,6 +78,8 @@ class MarketView:
     activity:ActivitySnapshot=ActivitySnapshot(())
     scanner:WatchlistSnapshot=WatchlistSnapshot(empty_title='Scanner unavailable',
         empty_detail='No market quote source attached.',scanner_status='NOT CONNECTED')
+    decisions:DecisionsSnapshot=DecisionsSnapshot()
+    decision_details:tuple[DecisionDetail,...]=()
 
 
 def portfolio(*,cash=None,realized=None,positions=None,orders=None):
@@ -65,17 +91,95 @@ def portfolio(*,cash=None,realized=None,positions=None,orders=None):
         ('Open Positions',text(positions)),('Exposure','--'),('Working Orders',text(orders)))),())
 
 
+def crypto_decision_evidence(bot, telemetry, checked_at, *, available):
+    """Dated worker observations and ledger lifecycle evidence, not inferred orders.
+
+    Source signals are snapshots (not proof of dispatch); open/closed rows are
+    ledger records (not invented model confidence or execution timestamps).
+    """
+    if not available:
+        return (), ()
+    rows, details = [], []
+    wallet = text(bot.get('work') or bot.get('label'))
+    label = text(bot.get('label'))
+
+    def add(identity, at, symbol, action, reasoning, outcome, *, qty='--',
+            order_id='--', risk='--', lifecycle=()):
+        if at is None or not symbol or symbol == '--':
+            return
+        if any(row.decision_id == identity for row in rows):
+            return
+        rows.append(DecisionRow(at, label, symbol, action, '--', reasoning,
+                                risk, qty, order_id, outcome, identity))
+        details.append(DecisionDetail(identity, f'{action} {symbol}', '--', reasoning,
+                                      risk, qty, order_id, lifecycle, outcome))
+
+    for item in bot.get('holdings', ()):
+        at = stamp(item.get('open_date'))
+        symbol = text(item.get('pair'))
+        identity = f'{wallet}:open:{item.get("id", symbol)}:{at}'
+        add(identity, at, symbol, 'POSITION OPEN',
+            f'Native paper ledger records an open lifecycle. Entry tag: {text(item.get("enter_tag"))}; '
+            f'entry price: {price(item.get("open_rate"))}. Open date is a ledger timestamp, not a fill timestamp.',
+            'LEDGER OPEN', qty=text(item.get('amount')),
+            risk=f'Stored stop: {price(item.get("stop_loss"))}',
+            lifecycle=('Open ledger record', 'Position still recorded as open'))
+    for item in bot.get('closed', ()):
+        at = stamp(item.get('close_date'))
+        symbol = text(item.get('pair'))
+        identity = f'{wallet}:closed:{item.get("id", symbol)}:{at}'
+        add(identity, at, symbol, 'POSITION CLOSED',
+            f'Native paper ledger exit reason: {text(item.get("exit_reason"))}; '
+            f'net P/L: {money(item.get("close_profit_abs"), signed=True)}.',
+            'LEDGER CLOSED', qty=text(item.get('amount')),
+            lifecycle=('Closed ledger record', 'Historical lifecycle only'))
+    for item in bot.get('orders', ()):
+        at = stamp(item.get('order_date'))
+        symbol = text(item.get('symbol'))
+        oid = text(item.get('order_id'))
+        if oid == '--':
+            continue
+        add(f'{wallet}:order:{oid}', at, symbol, text(item.get('ft_order_side')).upper()+' ORDER',
+            f'Native paper ledger working order; type: {text(item.get("order_type"))}; '
+            f'filled: {text(item.get("filled"))}; remaining: {text(item.get("remaining"))}.',
+            'WORKING', qty=text(item.get('amount')), order_id=oid,
+            lifecycle=('Observed working order',))
+    observed = stamp(telemetry.get('updated_at'))
+    checked = stamp(checked_at)
+    if observed is not None and checked is not None and 0 <= (checked-observed).total_seconds() <= 90:
+        for pair, market in telemetry.get('markets', {}).items():
+            source = market.get('source') or {}
+            reason = text(source.get('state'))
+            if reason == '--':
+                continue
+            ready = market.get('ready') is True
+            action = ('BUY SIGNAL' if source.get('buy') == 1 else 'NO BUY SIGNAL' if source.get('buy') == 0 else 'SOURCE STATE') if ready else 'NOT READY'
+            add(f'{wallet}:source:{pair}', observed, text(pair), action,
+                f'Worker source state: {reason}. Completed candle: {text(market.get("candle_closed_at"))}. '
+                f'Entry tag: {text(source.get("enter_tag"))}. Indicators: {text(source.get("entry_inputs"))}. '
+                'This is the latest worker observation, not an order or a fill.',
+                'SIGNAL OBSERVED' if ready else 'NOT READY',
+                lifecycle=('Worker snapshot', 'Dispatch not inferred'))
+    rows.sort(key=lambda row: (row.timestamp, row.decision_id), reverse=True)
+    return tuple(rows), tuple(details)
+
+
 def crypto_view(bot,checked_at):
     if bot is None:return MarketView('No prepared crypto paper wallet found.',
         scanner=WatchlistSnapshot(empty_title='No crypto scanner detail',empty_detail='No wallet selected.',scanner_status='UNAVAILABLE'))
     label=text(bot.get('label'));health=text(bot.get('health'));container=text(bot.get('container_state'))
-    live=not bot.get('read_error') and bot.get('container_running') is True and health=='RECENT_CHECKPOINT' and bot.get('state')=='RUNNING'
+    live=(not bot.get('read_error') and bot.get('container_running') is True
+          and container=='running' and health=='RECENT_CHECKPOINT' and bot.get('state')=='RUNNING')
     state=('FAILED' if bot.get('read_error') else 'RUNNING' if live else 'FAILED' if health in {'READ_ERROR','CAPTURE_ERROR','FAILED'}
            else 'STOPPED' if bot.get('container_running') is False or bot.get('state')=='STOPPED' else 'UNVERIFIED')
+    entry_notice=('Entries paused.' if bot.get('pause_new_entries') is True else
+                  'Entries not paused.' if bot.get('pause_new_entries') is False else 'Entry status unknown.')
+    if not live:
+        entry_notice=('Worker stopped or unverified; active entry and exit management not confirmed. '
+                      'Positions and orders below are saved ledger records.')
     notice=(f'{label} · PAPER · {health} · Bot {container}. '
         'Selected wallet only. Current balances and unrealized P/L unavailable. '+
-        ('Entries paused.' if bot.get('pause_new_entries') is True else
-         'Entries not paused.' if bot.get('pause_new_entries') is False else 'Entry status unknown.'))
+        entry_notice)
     if bot.get('read_error'):notice+=' Read error: '+text(bot['read_error'])
     available=bot.get('ledger_present') is True and not bot.get('read_error')
     holdings=bot.get('holdings',[]) if available else []
@@ -118,16 +222,28 @@ def crypto_view(bot,checked_at):
         if at:events.append(ActivityEntry(at,f"Closed · Net {money(h.get('close_profit_abs'))} · {text(h.get('exit_reason'))}",
             'PAPER','INFO',label,symbol))
     order_rows=[];models=[];updates=[]
-    for i,o in enumerate(bot.get('orders',[]) if available else []):
+    observed_orders=([(o,True) for o in bot.get('orders',[])] +
+                     [(o,False) for o in bot.get('recent_orders',[])]) if available else []
+    for o,working in observed_orders:
         symbol=text(o.get('symbol'));side=text(o.get('ft_order_side')).upper();kind=text(o.get('order_type')).upper()
-        at=stamp(o.get('order_date'))
+        at,basis=crypto_order_time(o)
+        status=crypto_order_status(o,working=working)
+        filled,average=number(o.get('filled')),number(o.get('average'))
+        recorded_average=(text(o['average']) if filled is not None and filled>0
+                          and average is not None and average>0 else '--')
         row=(symbol,side,kind,text(o.get('amount')),text(o.get('filled')),text(o.get('remaining')),
-            text(o.get('price')),'--','--','WORKING')
-        order_rows.append(row);updates.append(text(o.get('order_date')))
+            text(o.get('price')),'--',recorded_average,status)
+        order_rows.append(row);updates.append(f'{at.isoformat()} ({basis})' if at else '--')
         # Do not manufacture an order event timestamp from a GUI refresh.
-        if at:models.append(OrderReadModel(text(o.get('order_id',i)),symbol,side,text(o.get('amount')),
-            'WORKING',at,order_type=kind,limit_price=None if o.get('price') is None else text(o['price']),
-            filled_quantity=text(o.get('filled')),remaining_quantity=text(o.get('remaining')),execution_source=label))
+        oid=text(o.get('order_id')).strip()
+        if at and oid not in {'','--'}:
+            models.append(OrderReadModel(oid,symbol,side,text(o.get('amount')),
+                status,at,order_type=kind,limit_price=None if o.get('price') is None else text(o['price']),
+                filled_quantity=text(o.get('filled')),remaining_quantity=text(o.get('remaining')),
+                average_fill_price=None if recorded_average=='--' else recorded_average,
+                submitted_at=stamp(o.get('order_date')),
+                execution_reason=f'Native ledger status: {text(o.get("status"))}; timestamp: {basis}.',
+                execution_source=label))
     realized=None
     if available:
         closed_net=number(bot.get('closed_lifecycle_net_usd'))
@@ -135,6 +251,8 @@ def crypto_view(bot,checked_at):
         if partial_net is None and bot.get('open_positions')==0:partial_net=Decimal(0)
         if closed_net is not None and partial_net is not None:realized=closed_net+partial_net
     conditions=', '.join(f'{text(k)}: {text(v)}' for k,v in (bot.get('source_states') or {}).items())
+    if not live and conditions:
+        conditions='Last recorded checkpoint (not current signals): '+conditions
     markets=telemetry.get('markets',{})
     scanner_rows=[]
     for pair,market in markets.items():
@@ -166,13 +284,23 @@ def crypto_view(bot,checked_at):
         notice=(f'{label} · PAPER · {health}. Selected wallet. Native balances; marks may be completed-candle estimates. '
             'Stop retains holdings and stops exit management. '+('Entries paused.' if bot.get('pause_new_entries') else 'Entries not paused.'))
     else:notice+=' Worker display telemetry: '+text(bot.get('workspace_telemetry_state','UNAVAILABLE'))+'.'
+    if available:
+        total = bot.get('closed_trades')
+        visible = len(closed)
+        if type(total) is int and total >= visible:
+            notice += f' Closed history: {visible} of {total} trades. '
+        else:
+            notice += f' Closed history: {visible} trades (total unavailable). '
+        notice += 'Recent Orders shows working and recent recorded orders; Positions / Closed and Activity show trade history.'
+    decision_rows, decision_details = crypto_decision_evidence(bot, telemetry, checked_at, available=available)
     return MarketView(notice,state,'WORKER MARKS' if telemetry else 'RECENT CANDLES' if live else health,'PAPER SIMULATOR',
         PortfolioDashboardSnapshot(tuple(metrics.items()),()),
         PositionsSnapshot(tuple(rows),tuple(management),tuple(closed)),OrdersSnapshot(tuple(order_rows),updated_at=tuple(updates)),
         OrdersReadModelSnapshot(tuple(models)),ActivitySnapshot(tuple(events)),
         WatchlistSnapshot(rows=tuple(scanner_rows),empty_title='Worker display telemetry unavailable',
-            empty_detail=f"Fresh pairs: {text(bot.get('fresh_ready_pairs'))}. {conditions or 'No source-condition snapshot.'}",
-            scanner_status=health,candidate_count=len(scanner_rows)))
+            empty_detail=f"Fresh pairs: {text(bot.get('fresh_ready_pairs') if live else None)}. {conditions or 'No source-condition snapshot.'}",
+            scanner_status=health,candidate_count=len(scanner_rows)),
+        decisions=DecisionsSnapshot(decision_rows), decision_details=decision_details)
 
 
 
