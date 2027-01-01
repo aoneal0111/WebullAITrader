@@ -99,13 +99,15 @@ def _metrics(rows):
         mean_holding_seconds=sum(row["holding_seconds"] for row in rows)/len(rows) if rows else None)
 
 
-def build_baseline(sessions, *, configured_warrior_families):
+def build_baseline(sessions, *, configured_warrior_families=()):
     """Compare earlier closed sessions with the latest non-overlapping session.
 
     No policy is fit, selected, or applied. The held-out session is separate
     to prevent reporting retrospective in-sample rankings as validation.
     Each session is already verified by review(); duplicated lifecycles and
     overlapping session trade intervals are rejected rather than counted twice.
+    Catalog membership is independent of fill evidence. The optional Warrior
+    list is retained for callers of the original API.
     """
     if not 1 <= len(sessions) <= MAX_SESSIONS:
         raise ValueError("BASELINE_SESSION_COUNT_BOUND")
@@ -114,25 +116,37 @@ def build_baseline(sessions, *, configured_warrior_families):
     identities = set()
     empty = []
     incomplete = 0
+    unverified_closed = 0
+    catalog = {("WARRIOR_MOMENTUM", family) for family in configured_warrior_families}
+    recorded_catalog = set()
     for name, report in sessions:
         if name in names or report.get("execution_authorized") is not False or report.get("policy_changes_applied") is not False:
             raise ValueError("BASELINE_DUPLICATE_OR_UNVERIFIED_SESSION")
         names.add(name)
+        for family in report.get("strategy_baseline", {}).get("families", []):
+            if family["listed_in_recorded_config"] is True:
+                recorded_catalog.add((family["owner"], family["family"]))
         all_rows = report["trades"]
-        closed = [row for row in all_rows if row["status"]=="CLOSED"]
+        nominally_closed = [row for row in all_rows if row["status"]=="CLOSED"]
+        closed = [row for row in nominally_closed if
+                  isinstance(row.get("inventory_replay"), dict)
+                  and row["inventory_replay"].get("status") == "VERIFIED_CLOSED_INVENTORY"]
         incomplete += len(all_rows)-len(closed)
-        for row in closed:
+        unverified_closed += len(nominally_closed)-len(closed)
+        for row in nominally_closed:
             identity = row["lifecycle_id"]
             if not identity or _stamp(row["last_sell"]) < _stamp(row["first_buy"]):
                 raise ValueError("BASELINE_INVALID_LIFECYCLE")
             if identity in identities:
                 raise ValueError("BASELINE_DUPLICATE_LIFECYCLE")
             identities.add(identity)
-        if not closed:
+        if not nominally_closed:
             empty.append(name)
             continue
-        ordered.append((min(_stamp(row["first_buy"]) for row in closed),
-                        max(_stamp(row["last_sell"]) for row in closed),name,closed))
+        # Retain the original chronological boundary even if none of a day's
+        # closed fills qualify. Never substitute an earlier day as holdout.
+        ordered.append((min(_stamp(row["first_buy"]) for row in nominally_closed),
+                        max(_stamp(row["last_sell"]) for row in nominally_closed),name,closed))
     ordered.sort(key=lambda item: item[0])
     for earlier,later in zip(ordered,ordered[1:]):
         if earlier[1] >= later[0]:
@@ -148,22 +162,33 @@ def build_baseline(sessions, *, configured_warrior_families):
                 groups[(row["strategy"],row["strategy_family"])].append(row)
         return groups
     before,after=group(development),group(holdout)
-    keys=set(before)|set(after)|{("WARRIOR_MOMENTUM",family) for family in configured_warrior_families}
+    catalog.update(recorded_catalog)
+    keys=set(before)|set(after)|catalog
+    owners = defaultdict(set)
+    for owner, family in catalog:
+        owners[owner].add(family)
     return dict(scope="CONTROLLED_PAPER_CHRONOLOGICAL_BASELINE_V1",
         development_sessions=[item[2] for item in development],
         holdout_sessions=[item[2] for item in holdout], empty_sessions=empty,
         incomplete_lifecycles_excluded=incomplete,
-        configured_warrior_family_count=len(set(configured_warrior_families)),
+        unverified_closed_lifecycles_excluded=unverified_closed,
+        configured_warrior_family_count=len(owners.get("WARRIOR_MOMENTUM", ())),
+        configured_families_by_owner={owner:len(families) for owner,families in sorted(owners.items())},
         exit_reference_replay_development=summarize_replays(
             row for *_,rows in development for row in rows),
         exit_reference_replay_holdout=summarize_replays(
             row for *_,rows in holdout for row in rows),
-        strategies=[dict(strategy=key[0],family=key[1],development=_metrics(before[key]),
+        strategies=[dict(strategy=key[0],family=key[1],
+                          listed_in_baseline_catalog=key in catalog,
+                          listed_in_recorded_config=key in recorded_catalog,
+                          development=_metrics(before[key]),
                           holdout=_metrics(after[key])) for key in sorted(keys)],
         learning_status="DESCRIPTIVE_BASELINE_ONLY",
         execution_authorized=False,policy_changes_applied=False,
         limitations=["Zero observations means untested, not unprofitable.",
+            "Only verified closed inventory contributes to performance; unverified fills are excluded.",
             "Returns are per lifecycle on recorded purchase cost, not account returns.",
+            "Catalog membership reflects recorded configurations or the caller-supplied Warrior list, not admission or validation.",
             "Missing fees produce unknown net returns. No automatic selection, training or promotion."])
 
 
@@ -186,10 +211,7 @@ def main():
             raise ValueError("BASELINE_DUPLICATE_ROOT")
         sessions=[(str(root),review(root)) for root in roots]
         # Families come from recorded configuration, not current dispatch flags.
-        configured=sorted({f["family"] for _,r in sessions
-            for f in r["strategy_baseline"]["families"]
-            if f["owner"]=="WARRIOR_MOMENTUM" and f["listed_in_recorded_config"] is True})
-        print(json.dumps(build_baseline(sessions, configured_warrior_families=configured),indent=2))
+        print(json.dumps(build_baseline(sessions),indent=2))
         return 0
     except (OSError,ValueError,TypeError,KeyError,ArithmeticError):
         print("STRATEGY_BASELINE_UNVERIFIED")
