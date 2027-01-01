@@ -83,6 +83,7 @@ def read_ledger(path):
                            'stake_amount','enter_tag') if n in columns]
         sql=','.join('"'+n+'"' for n in fields)
         result['holdings']=[dict(r) for r in db.execute(f'SELECT {sql} FROM trades WHERE is_open=1 ORDER BY id DESC LIMIT 50')]
+        result['native_trade_rows']=db.execute('SELECT COUNT(*) FROM trades').fetchone()[0]
         # Trade IDs track creation, not closure. An older position may close
         # after a newer one. Preserve a bounded recent history by close time.
         closed_order = 'close_date DESC, id DESC' if 'close_date' in columns else 'id DESC'
@@ -93,9 +94,13 @@ def read_ledger(path):
         fields=[n for n in ('order_id','ft_trade_id','ft_order_side','symbol','order_type','status',
                            'price','average','amount','filled','remaining','order_date',
                            'order_filled_date','order_update_date') if n in order_columns]
-        result['working_orders']=None;result['orders']=[];result['recent_orders']=[]
+        result['working_orders']=None;result['terminal_orders']=None;result['native_order_rows']=None
+        result['orders']=[];result['recent_orders']=[]
+        result['recent_orders_complete']=None
         if fields and 'ft_is_open' in order_columns:
             result['working_orders']=db.execute('SELECT COUNT(*) FROM orders WHERE ft_is_open=1').fetchone()[0]
+            result['terminal_orders']=db.execute('SELECT COUNT(*) FROM orders WHERE ft_is_open=0').fetchone()[0]
+            result['native_order_rows']=db.execute('SELECT COUNT(*) FROM orders').fetchone()[0]
             sql=','.join('"'+n+'"' for n in fields)
             result['orders']=[dict(r) for r in db.execute(f'SELECT {sql} FROM orders WHERE ft_is_open=1 LIMIT 50')]
             dates=[n for n in ('order_update_date','order_filled_date','order_date') if n in order_columns]
@@ -109,6 +114,7 @@ def read_ledger(path):
             result['recent_orders']=[dict(r) for r in db.execute(
                 f'SELECT {sql} FROM orders WHERE ft_is_open=0{order_by} LIMIT ?',
                 (MAX_RECENT_ORDERS,))]
+            result['recent_orders_complete']=result['terminal_orders']==len(result['recent_orders'])
         return result
     finally:db.close()
 

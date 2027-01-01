@@ -36,6 +36,8 @@ def test_independent_wallets_and_no_open_wins(tmp_path):
         assert row['average_closed_win_usd']==12 and row['average_closed_loss_usd']==-3
         assert row['open_positions']==1 and row['unrealized_usd'] is None
         assert row['working_orders']==1
+        assert row['terminal_orders']==0 and row['recent_orders_complete'] is True
+        assert row['native_order_rows']==1 and row['native_trade_rows']==3
     assert report['orders_sent']==0
     assert read_ledger(tmp_path/'missing.sqlite3')['ledger_present'] is False
     assert not (tmp_path/'missing.sqlite3').exists()
@@ -108,6 +110,9 @@ def test_bounded_history_uses_recorded_close_and_order_update_times(tmp_path):
     assert len(result['closed'])==MAX_CLOSED_HISTORY and result['closed'][0]['id']==1
     assert result['working_orders']==1 and result['orders'][0]['order_id']=='working'
     assert len(result['recent_orders'])==MAX_RECENT_ORDERS
+    assert result['terminal_orders']==MAX_RECENT_ORDERS+5
+    assert result['recent_orders_complete'] is False
+    assert result['native_order_rows']==MAX_RECENT_ORDERS+6
     assert result['recent_orders'][0]['order_id']=='1'
     assert result['recent_orders'][0]['average']==5
     assert all(row['order_id']!='working' for row in result['recent_orders'])
